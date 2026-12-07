@@ -1,0 +1,337 @@
+"""Automated PCR primer pair design and 5′-tail builders (Restriction, Gibson, Golden Gate)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from itertools import groupby
+
+from Bio.Data.IUPACData import ambiguous_dna_values
+
+from openplasmid.domain.catalogues import EnzymeRecord
+from openplasmid.domain.primers import (
+    PrimerChemistry, PrimerEntry, PrimerRevision, recommendedAnnealingC,
+)
+from openplasmid.domain.sequence import SequenceRevision
+from openplasmid.domain.validation import DEFINITE_DNA_BASES
+from openplasmid.operations.conversion import reverseComplementBases
+from openplasmid.operations.pcr import (
+    PcrSettings, findNearMatchOffTargetSites, previewPrimerBindings,
+)
+from openplasmid.operations.primer_structures import (
+    assessPrimerStructures, estimatePrimerMelting,
+)
+
+
+_CONCRETE_PREFERENCE = "GCAT"
+
+
+@dataclass(frozen=True, slots=True)
+class PrimerDesignOptions:
+    """Constraints and target chemistry for automated PCR primer pair selection."""
+
+    targetTmC: float = 60.0
+    minTmC: float = 55.0
+    maxTmC: float = 68.0
+    maxTmDiffC: float = 3.0
+    minLength: int = 18
+    maxLength: int = 30
+    minGcPercent: float = 35.0
+    maxGcPercent: float = 65.0
+    requireThreePrimeGcClamp: bool = False
+    maxHomopolymer: int = 4
+    chemistry: PrimerChemistry = PrimerChemistry()
+    maxCandidates: int = 5
+
+    def __post_init__(self) -> None:
+        if not 10 <= self.minLength <= self.maxLength <= 60:
+            raise ValueError("Primer length bounds must lie within 10–60 nt.")
+        if not 0.0 <= self.minTmC <= self.targetTmC <= self.maxTmC <= 95.0:
+            raise ValueError("Primer Tm bounds must satisfy minTmC <= targetTmC <= maxTmC.")
+        if self.maxCandidates < 1:
+            raise ValueError("maxCandidates must be at least 1.")
+
+
+@dataclass(frozen=True, slots=True)
+class DesignedPrimerPair:
+    """One ranked candidate primer pair with thermal, structure, and uniqueness metrics."""
+
+    forward: PrimerRevision
+    reverse: PrimerRevision
+    forwardTmC: float
+    reverseTmC: float
+    recommendedTaC: float
+    productSizeBp: int
+    score: float
+    warnings: tuple[str, ...] = ()
+
+
+def _extractRegion(sequence: str, start: int, end: int, *, circular: bool) -> str:
+    length = len(sequence)
+    if not circular:
+        if not 0 <= start < end <= length:
+            raise ValueError("Target bounds must lie inside the linear template.")
+        return sequence[start:end]
+    start %= length
+    end %= length
+    if end <= start:
+        return sequence[start:] + sequence[:end]
+    return sequence[start:end]
+
+
+def _singlePrimerScore(
+    sequence: str, options: PrimerDesignOptions, template: SequenceRevision, *,
+    role: str,
+) -> tuple[float, float, tuple[str, ...]] | None:
+    if set(sequence) - DEFINITE_DNA_BASES:
+        return None
+    entry = PrimerEntry(role, sequence, "")
+    est = estimatePrimerMelting(entry, options.chemistry)
+    if est.tmC is None:
+        return None
+    tmC = est.tmC
+    gc = 100.0 * (sequence.count("G") + sequence.count("C")) / len(sequence)
+    longestRun = max(sum(1 for _ in g) for _, g in groupby(sequence))
+
+    penalty = abs(tmC - options.targetTmC) * 2.0
+    warnings: list[str] = []
+    if tmC < options.minTmC:
+        penalty += (options.minTmC - tmC) * 4.0
+        warnings.append(f"{role} Tm ({tmC:.1f} °C) is below {options.minTmC:.1f} °C.")
+    elif tmC > options.maxTmC:
+        penalty += (tmC - options.maxTmC) * 4.0
+        warnings.append(f"{role} Tm ({tmC:.1f} °C) is above {options.maxTmC:.1f} °C.")
+    if gc < options.minGcPercent or gc > options.maxGcPercent:
+        penalty += 3.0
+        warnings.append(f"{role} GC ({gc:.1f}%) outside {options.minGcPercent:.0f}–{options.maxGcPercent:.0f}%.")
+    if longestRun > options.maxHomopolymer:
+        penalty += 4.0 * (longestRun - options.maxHomopolymer)
+        warnings.append(f"{role} has a {longestRun}-nt homopolymer run.")
+    if options.requireThreePrimeGcClamp and not entry.hasThreePrimeGcClamp:
+        penalty += 5.0
+        warnings.append(f"{role} lacks a 3′ GC clamp.")
+
+    # Evaluate hairpin and self-dimer on the candidate oligo.
+    partner = PrimerEntry("Reverse" if role == "Forward" else "Forward", "ACGTACGTACGTACGTAC", "")
+    pairArgs = (entry, partner) if role == "Forward" else (partner, entry)
+    checks = assessPrimerStructures(*pairArgs, options.chemistry)
+    hp, sd = (checks[0], checks[1]) if role == "Forward" else (checks[2], checks[3])
+    if hp.predicted:
+        penalty += 8.0
+        warnings.append(f"{role} hairpin ({hp.tmC:.1f} °C).")
+    if sd.predicted:
+        penalty += 15.0 if sd.threePrimeExtendable else 8.0
+        warnings.append(
+            f"{role} {'3′ extendable ' if sd.threePrimeExtendable else ''}self-dimer ({sd.tmC:.1f} °C)."
+        )
+
+    # Check whole-template uniqueness (exact + near-match off-target binding).
+    rev = PrimerRevision(role, sequence)
+    exactPreview = previewPrimerBindings(template, rev, PcrSettings(chemistry=options.chemistry))
+    if len(exactPreview.sites) != 1:
+        penalty += 25.0 * abs(len(exactPreview.sites) - 1)
+        warnings.append(f"{role} has {len(exactPreview.sites)} exact template sites.")
+    nearSites = findNearMatchOffTargetSites(template, rev, PcrSettings(chemistry=options.chemistry))
+    if nearSites:
+        penalty += 5.0 * min(len(nearSites), 4)
+        warnings.append(f"{role} has {len(nearSites)} near-match off-target site(s).")
+
+    return penalty, tmC, tuple(warnings)
+
+
+def designPcrPrimers(
+    template: SequenceRevision, targetStart: int, targetEnd: int, *,
+    options: PrimerDesignOptions | None = None,
+    forwardName: str = "Forward", reverseName: str = "Reverse",
+) -> tuple[DesignedPrimerPair, ...]:
+    """Design ranked forward/reverse PCR primer pairs flanking ``[targetStart, targetEnd)``."""
+    opts = options if options is not None else PrimerDesignOptions()
+    if template.moleculeType != "DNA" or template.topology not in ("linear", "circular"):
+        raise ValueError("Primer design requires DNA with linear or circular topology.")
+    region = _extractRegion(
+        template.sequence.upper(), targetStart, targetEnd, circular=template.topology == "circular",
+    )
+    if len(region) < opts.minLength:
+        raise ValueError(f"Target region ({len(region)} bp) is shorter than minLength ({opts.minLength} nt).")
+
+    fwdCandidates: list[tuple[float, str, float, tuple[str, ...]]] = []
+    revCandidates: list[tuple[float, str, float, tuple[str, ...]]] = []
+    maxLen = min(opts.maxLength, len(region))
+    for length in range(opts.minLength, maxLen + 1):
+        fwdSeq = region[:length]
+        scoredFwd = _singlePrimerScore(fwdSeq, opts, template, role="Forward")
+        if scoredFwd is not None:
+            fwdCandidates.append((scoredFwd[0], fwdSeq, scoredFwd[1], scoredFwd[2]))
+        revSeq = reverseComplementBases(region[-length:], "DNA")
+        scoredRev = _singlePrimerScore(revSeq, opts, template, role="Reverse")
+        if scoredRev is not None:
+            revCandidates.append((scoredRev[0], revSeq, scoredRev[1], scoredRev[2]))
+
+    fwdCandidates.sort(key=lambda item: item[0])
+    revCandidates.sort(key=lambda item: item[0])
+    topFwd = fwdCandidates[:8]
+    topRev = revCandidates[:8]
+
+    pairs: list[DesignedPrimerPair] = []
+    for fPen, fSeq, fTm, fWarn in topFwd:
+        for rPen, rSeq, rTm, rWarn in topRev:
+            tmDiff = abs(fTm - rTm)
+            pairPenalty = fPen + rPen + tmDiff * 2.5
+            warnings = list(fWarn) + list(rWarn)
+            if tmDiff > opts.maxTmDiffC:
+                pairPenalty += (tmDiff - opts.maxTmDiffC) * 5.0
+                warnings.append(f"Primer ΔTm ({tmDiff:.1f} °C) exceeds {opts.maxTmDiffC:.1f} °C.")
+            het = assessPrimerStructures(
+                PrimerEntry("Forward", fSeq, ""), PrimerEntry("Reverse", rSeq, ""), opts.chemistry,
+            )[-1]
+            if het.predicted:
+                pairPenalty += 18.0 if het.threePrimeExtendable else 9.0
+                warnings.append(
+                    f"Pair {'3′ extendable ' if het.threePrimeExtendable else ''}dimer ({het.tmC:.1f} °C)."
+                )
+            taC = recommendedAnnealingC(fTm, rTm, opts.chemistry)
+            pairs.append(DesignedPrimerPair(
+                forward=PrimerRevision(forwardName, fSeq),
+                reverse=PrimerRevision(reverseName, rSeq),
+                forwardTmC=fTm,
+                reverseTmC=rTm,
+                recommendedTaC=taC,
+                productSizeBp=len(region),
+                score=pairPenalty,
+                warnings=tuple(dict.fromkeys(warnings)),
+            ))
+    pairs.sort(key=lambda item: item.score)
+    return tuple(pairs[:opts.maxCandidates])
+
+
+def _concreteMotif(motif: str) -> str:
+    """Resolve IUPAC recognition motif to a concrete DNA string preferring G > C > A > T."""
+    resolved = []
+    for symbol in motif.upper():
+        options = ambiguous_dna_values.get(symbol, symbol)
+        chosen = next((base for base in _CONCRETE_PREFERENCE if base in options), options[0])
+        resolved.append(chosen)
+    return "".join(resolved)
+
+
+def _motifMatchesRegion(motif: str, sequence: str) -> int:
+    """Count occurrences of an IUPAC motif on either strand of an unmethylated dsDNA amplicon."""
+    seq = sequence.upper()
+    revSeq = reverseComplementBases(seq, "DNA")
+    m = motif.upper()
+    mLen = len(m)
+    if mLen == 0 or "|" in m or len(seq) < mLen:
+        return 0
+    if any(ch not in ambiguous_dna_values for ch in m):
+        return 0
+    allowed = [frozenset(ambiguous_dna_values[ch]) for ch in m]
+    palindromic = reverseComplementBases(m, "DNA") == m
+    hits = 0
+    for strandSeq in (seq,) if palindromic else (seq, revSeq):
+        for pos in range(len(strandSeq) - mLen + 1):
+            if all(strandSeq[pos + k] in allowed[k] for k in range(mLen)):
+                hits += 1
+    return hits
+
+
+def buildRestrictionTail(
+    enzyme: EnzymeRecord, *, clampBases: str = "TAAGCA", ampliconSequence: str = "",
+) -> tuple[str, tuple[str, ...]]:
+    """Build a 5′ restriction-site tail (clamp + site) and screen the unmethylated amplicon."""
+    motif = enzyme.recognitionSite.upper()
+    tail = clampBases.upper() + _concreteMotif(motif)
+    warnings: list[str] = []
+    if ampliconSequence:
+        internalHits = _motifMatchesRegion(motif, ampliconSequence)
+        if internalHits > 0:
+            warnings.append(
+                f"{enzyme.name} ({motif}) cuts internally {internalHits} time(s) inside the "
+                "unmethylated PCR amplicon."
+            )
+    return tail, tuple(warnings)
+
+
+def buildGibsonTails(
+    vectorSequence: str, cutIndex: int, *, circular: bool = True,
+    targetOverlapTmC: float = 60.0, minOverlap: int = 15, maxOverlap: int = 40,
+    chemistry: PrimerChemistry | None = None,
+) -> tuple[str, str]:
+    """Build 5′ Gibson/NEB HiFi homology tails (forwardTail, reverseTail) around a vector cut site."""
+    seq = vectorSequence.upper()
+    length = len(seq)
+    if minOverlap < 1 or minOverlap > maxOverlap:
+        raise ValueError("Overlap limits must satisfy 1 <= minOverlap <= maxOverlap.")
+    if length < minOverlap:
+        raise ValueError("Vector sequence is shorter than minOverlap.")
+    if not circular and not (minOverlap <= cutIndex <= length - minOverlap):
+        raise ValueError("Linear cutIndex must leave at least minOverlap bases on both flanking arms.")
+    armLimit = min(maxOverlap, length)
+    conditions = chemistry if chemistry is not None else PrimerChemistry()
+
+    def growArm(bases5to3: str, *, fromEnd: bool = False) -> str:
+        chosen = bases5to3[-minOverlap:] if fromEnd else bases5to3[:minOverlap]
+        for size in range(minOverlap, min(armLimit, len(bases5to3)) + 1):
+            cand = bases5to3[-size:] if fromEnd else bases5to3[:size]
+            est = estimatePrimerMelting(PrimerEntry("Overlap", cand, ""), conditions)
+            chosen = cand
+            if est.tmC is not None and est.tmC >= targetOverlapTmC:
+                break
+        return chosen
+
+    # Left flank ends at cutIndex -> forward 5' tail matches top strand immediately upstream of cutIndex.
+    if circular:
+        leftRaw = "".join(seq[(cutIndex - armLimit + k) % length] for k in range(armLimit))
+        rightRaw = "".join(seq[(cutIndex + k) % length] for k in range(armLimit))
+    else:
+        leftRaw = seq[max(0, cutIndex - armLimit):cutIndex]
+        rightRaw = seq[cutIndex:min(length, cutIndex + armLimit)]
+    # Grow left flank outward from cutIndex (suffix of leftRaw) and right flank from cutIndex (prefix of rightRaw).
+    fwdTail = growArm(leftRaw, fromEnd=True)
+    revTail = reverseComplementBases(growArm(rightRaw), "DNA")
+    return fwdTail, revTail
+
+
+def buildGoldenGateTails(
+    enzyme: EnzymeRecord, leftOverhang: str, rightOverhang: str, *,
+    clampBases: str = "TAAGCA", ampliconSequence: str = "",
+) -> tuple[str, str, tuple[str, ...]]:
+    """Build inward-facing Type IIS Golden Gate 5′ tails exposing leftOverhang and rightOverhang."""
+    motif = enzyme.recognitionSite.upper()
+    if "|" in motif:
+        raise ValueError(f"{enzyme.name} uses a bipartite recognition motif unsupported by Golden Gate tails.")
+    concrete = _concreteMotif(motif)
+    leftOh = leftOverhang.upper()
+    rightOh = rightOverhang.upper()
+    validBases = frozenset("ACGT")
+    if not leftOh or not rightOh or (set(leftOh) - validBases) or (set(rightOh) - validBases):
+        raise ValueError("Golden Gate overhangs must use nonempty definite DNA bases (A, C, G, T).")
+    if enzyme.overhangLength and (
+        len(leftOh) != enzyme.overhangLength or len(rightOh) != enzyme.overhangLength
+    ):
+        raise ValueError(
+            f"{enzyme.name} expects {enzyme.overhangLength}-nt overhangs "
+            f"(got {len(leftOh)} and {len(rightOh)})."
+        )
+    # Determine spacer length downstream of recognition motif from the closer strand cut.
+    spacerLen = 1
+    if enzyme.cleavagePairs:
+        if len(enzyme.cleavagePairs) != 1:
+            raise ValueError(f"{enzyme.name} uses multiple cleavage pairs incompatible with single-cut Golden Gate tails.")
+        firstPair = enzyme.cleavagePairs[0]
+        minCut = min(firstPair.topOffset, firstPair.bottomOffset)
+        if minCut < len(motif):
+            raise ValueError(
+                f"{enzyme.name} cuts inside or upstream of its recognition motif and cannot expose a downstream overhang."
+            )
+        spacerLen = minCut - len(motif)
+    spacer = "A" * spacerLen
+    fwdTail = clampBases.upper() + concrete + spacer + leftOh
+    revTail = clampBases.upper() + concrete + spacer + reverseComplementBases(rightOh, "DNA")
+    warnings: list[str] = []
+    if ampliconSequence:
+        internalHits = _motifMatchesRegion(motif, ampliconSequence)
+        if internalHits > 0:
+            warnings.append(
+                f"Type IIS enzyme {enzyme.name} ({motif}) cuts internally {internalHits} time(s) "
+                "inside the unmethylated PCR amplicon."
+            )
+    return fwdTail, revTail, tuple(warnings)

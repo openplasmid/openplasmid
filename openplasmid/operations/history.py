@@ -1,0 +1,200 @@
+"""Pure provenance DAG value models and coordinate tracing for sequence ancestry."""
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Literal
+
+from openplasmid.domain.coordinates import SelectionSegment
+from openplasmid.domain.provenance import OutputReference
+from openplasmid.domain.sequence import SequenceRevision
+from openplasmid.operations.assembly import AssemblyRun, JunctionEvaluation
+from openplasmid.operations.pcr import PcrRun, PcrSourceRole
+from openplasmid.operations.restriction import RestrictionDigest
+
+
+HistoryStatus = Literal["source", "recorded", "missing", "malformed", "cycle", "unsupported"]
+HistoryOperation = Literal["digest", "pcr", "assembly", "annotation", "name"]
+HistoryRole = PcrSourceRole | Literal["parent", "backbone", "insert"]
+RecordedRun = RestrictionDigest | PcrRun | AssemblyRun
+
+
+class HistoryCanceled(Exception):
+    """Stop a history request before returning a partial view."""
+
+
+class HistoryEvidenceChanged(ValueError):
+    """The project no longer corroborates a previously displayed ancestry claim."""
+
+
+@dataclass(frozen=True, slots=True)
+class HistorySpan:
+    """One ordered half-open mapping in the stored source and product axes."""
+
+    sourceSpan: SelectionSegment
+    productSpan: SelectionSegment
+    orientation: Literal[1, -1]
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryInput:
+    """One source role and its ordered spans, including overlaps in PCR evidence."""
+
+    role: HistoryRole
+    sourceRevisionId: str
+    sourceName: str
+    spans: tuple[HistorySpan, ...]
+    occurrenceId: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryTrace:
+    """A terminal contribution mapped onto the requested product's stored axis."""
+
+    role: HistoryRole
+    sourceRevisionId: str
+    sourceName: str
+    span: HistorySpan
+    status: HistoryStatus
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryNode:
+    """A recorded revision and the operation that produced it or the reason tracing stopped."""
+
+    revision: SequenceRevision
+    reference: OutputReference | None
+    status: HistoryStatus
+    detail: str
+    isPersisted: bool
+    operation: HistoryOperation | None = None
+    inputs: tuple[HistoryInput, ...] = ()
+    candidateRevisionId: str | None = None
+    engineVersion: str | None = None
+    createdAt: str | None = None
+    settings: tuple[tuple[str, str], ...] = ()
+    canOpenSnapshot: bool = True
+    checkStoredEvidence: bool = False
+    originOffset: int | None = None
+    junctions: tuple[JunctionEvaluation, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class RecordedHistory:
+    """Sequence revisions in ancestor-first order. Primer uses are attached to their operations."""
+
+    rootRevisionId: str
+    nodes: tuple[HistoryNode, ...]
+    _verifier: Callable[..., None] | None = field(default=None, repr=False, compare=False)
+
+    def node(self, revisionId: str) -> HistoryNode:
+        """Look up an exact sequence snapshot; raise KeyError for an absent revision."""
+        for node in self.nodes:
+            if node.revision.revisionId == revisionId:
+                return node
+        raise KeyError(revisionId)
+
+    def verifyStoredEvidence(
+        self, project: object, *, isCanceled: Callable[[], bool] | None = None,
+    ) -> None:
+        """Recheck the displayed project relationships before using them for navigation or export."""
+        _checkCancellation(isCanceled)
+        if self._verifier is not None:
+            self._verifier(self, project, isCanceled=isCanceled)
+            return
+        if any(node.checkStoredEvidence for node in self.nodes):
+            raise RuntimeError("No stored-evidence verifier was attached to this history.")
+
+    def trace(
+        self, revisionId: str, productSpan: SelectionSegment,
+        *, isCanceled: Callable[[], bool] | None = None,
+    ) -> tuple[HistoryTrace, ...]:
+        """Compose recorded intervals through earlier generations onto one product axis.
+
+        ``productSpan`` is a nonempty zero-based half-open interval on the specified
+        revision. Primer and template evidence can overlap. Gaps end at the last
+        recorded snapshot and retain its evidence status. Cancellation raises
+        HistoryCanceled without returning partial intervals.
+        """
+        _checkCancellation(isCanceled)
+        start = self.node(revisionId)
+        if type(productSpan) is not tuple or len(productSpan) != 2:
+            raise ValueError("Trace interval needs two product boundaries.")
+        lower, upper = productSpan
+        length = len(start.revision)
+        if type(lower) is not int or type(upper) is not int or lower == upper:
+            raise ValueError("Trace interval must be nonempty and within the selected revision.")
+        if 0 <= lower < upper <= length:
+            initialSpans = ((lower, upper),)
+        elif (
+            start.revision.topology == "circular"
+            and 0 <= lower < length and 0 < upper <= length and lower > upper
+        ):
+            initialSpans = ((lower, length), (0, upper))
+        else:
+            raise ValueError("Trace interval must be nonempty and within the selected revision.")
+        byRevision = {node.revision.revisionId: node for node in self.nodes}
+        rootIds = frozenset((start.revision.revisionId,))
+        pending = [(start, HistorySpan(segment, segment, 1), rootIds) for segment in initialSpans]
+        terminal = []
+        while pending:
+            _checkCancellation(isCanceled)
+            node, projection, branchIds = pending.pop()
+            if node.status != "recorded":
+                terminal.append(HistoryTrace(
+                    "template", node.revision.revisionId, node.revision.name, projection, node.status,
+                ))
+                continue
+            for source in node.inputs:
+                for mapping in source.spans:
+                    span = _intersectMapping(projection, mapping)
+                    if span is None:
+                        continue
+                    if source.role in ("template", "parent", "backbone", "insert"):
+                        parent = byRevision.get(source.sourceRevisionId)
+                        if parent is None:
+                            terminal.append(HistoryTrace(
+                                source.role, source.sourceRevisionId, source.sourceName, span, "missing",
+                            ))
+                        elif source.sourceRevisionId in branchIds:
+                            terminal.append(HistoryTrace(
+                                source.role, source.sourceRevisionId, source.sourceName, span, "cycle",
+                            ))
+                        else:
+                            pending.append((parent, span, branchIds | {source.sourceRevisionId}))
+                    else:
+                        terminal.append(HistoryTrace(
+                            source.role, source.sourceRevisionId, source.sourceName, span, "recorded",
+                        ))
+        traces = tuple(sorted(terminal, key=lambda source: source.span.productSpan))
+        _checkCancellation(isCanceled)
+        return traces
+
+
+def _checkCancellation(isCanceled: Callable[[], bool] | None) -> None:
+    if isCanceled is not None and isCanceled():
+        raise HistoryCanceled()
+
+
+def _intersectMapping(projection: HistorySpan, mapping: HistorySpan) -> HistorySpan | None:
+    """Compose two mappings over the interval where their shared coordinates overlap."""
+    start = max(projection.sourceSpan[0], mapping.productSpan[0])
+    end = min(projection.sourceSpan[1], mapping.productSpan[1])
+    if start >= end:
+        return None
+    sourceSpan = _correspondingSpan(
+        start, end, mapping.productSpan[0], mapping.sourceSpan, mapping.orientation,
+    )
+    productSpan = _correspondingSpan(
+        start, end, projection.sourceSpan[0], projection.productSpan, projection.orientation,
+    )
+    orientation = 1 if projection.orientation == mapping.orientation else -1
+    return HistorySpan(sourceSpan, productSpan, orientation)
+
+
+def _correspondingSpan(
+    start: int, end: int, origin: int, corresponding: SelectionSegment, orientation: Literal[1, -1],
+) -> SelectionSegment:
+    lower, upper = corresponding
+    if orientation == 1:
+        return lower + start - origin, lower + end - origin
+    return upper - (end - origin), upper - (start - origin)

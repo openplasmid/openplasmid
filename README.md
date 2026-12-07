@@ -1,0 +1,343 @@
+<div align="center">
+
+<a href="https://www.openplasmid.org">
+  <img src="openplasmid/data/icons/icon_openplasmid_gui.svg" alt="OpenPlasmid icon" width="84" height="84">
+</a>
+
+# OpenPlasmid
+
+<p><strong>Free, offline molecular biology &amp; plasmid design software</strong></p>
+
+<p>
+  Plasmid maps, restriction digests, PCR simulation, virtual gels, sequence alignment, and circular assembly —<br>
+  <strong>free, 100% local, with zero accounts or license keys.</strong>
+</p>
+
+<br>
+
+<p>
+  <a href="https://www.openplasmid.org">
+    <img src="https://img.shields.io/badge/Download_Free-www.openplasmid.org_%E2%86%92-0F62FE?style=for-the-badge&labelColor=0F172A" alt="Download OpenPlasmid free at www.openplasmid.org" height="40">
+  </a>
+</p>
+
+<p>
+  <a href="https://github.com/openplasmid/openplasmid/releases"><img src="https://img.shields.io/badge/release-v0.0.1-0F62FE?style=flat-square" alt="Release v0.0.1"></a>
+  <a href="#download-and-install"><img src="https://img.shields.io/badge/platforms-macOS%2014.4%2B%20%7C%20Windows%2010%2F11-0F172A?style=flat-square" alt="macOS 14.4+ and Windows 10/11"></a>
+  <a href="docs/installation/PRIVACY.md"><img src="https://img.shields.io/badge/privacy-100%25%20offline-0F172A?style=flat-square" alt="100% offline"></a>
+  <a href="#python-api"><img src="https://img.shields.io/badge/python-3.12%2B-334155?style=flat-square" alt="Python 3.12+"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-BSD%203--Clause-334155?style=flat-square" alt="BSD 3-Clause License"></a>
+</p>
+
+<p>
+  <a href="https://www.openplasmid.org"><strong>www.openplasmid.org</strong></a>
+  &nbsp;·&nbsp;
+  <a href="#download-and-install">Download</a>
+  &nbsp;·&nbsp;
+  <a href="#features">Features</a>
+  &nbsp;·&nbsp;
+  <a href="#workspace-gallery">Gallery</a>
+  &nbsp;·&nbsp;
+  <a href="#python-api">Python</a>
+  &nbsp;·&nbsp;
+  <a href="#frequently-asked-questions">FAQ</a>
+</p>
+
+<br>
+
+<a href="https://www.openplasmid.org">
+  <img src="docs/images/openplasmid-tour.gif" alt="15-second walkthrough of OpenPlasmid showing plasmid maps, digests, PCR, alignments, virtual gels, assembly, and history" width="100%">
+</a>
+
+<p><sub>Linked circular maps, restriction digests, PCR primers, alignments, virtual gels, assembly planning, and history — all offline.</sub></p>
+
+</div>
+
+---
+
+## Why OpenPlasmid?
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Free</strong><br>
+      Unlimited use for students, academic labs, non-profits, and commercial R&amp;D. Zero seat limits or paywalls.
+    </td>
+    <td width="50%" valign="top">
+      <strong>No accounts or license keys</strong><br>
+      Download, install, and open your plasmids immediately. No sign-ups, trials, or activation servers.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>100% local DNA privacy</strong><br>
+      Sequences, primers, digests, and SQLite project folders stay strictly on your computer. Zero telemetry.
+    </td>
+    <td width="50%" valign="top">
+      <strong>Open engine &amp; standard formats</strong><br>
+      BSD 3-Clause Python engine, independent open catalogues, GenBank/FASTA/read-only <code>.dna</code>, and SVG/PNG exports.
+    </td>
+  </tr>
+</table>
+
+---
+
+<a id="install-and-launch"></a>
+
+## Download and install
+
+Get official macOS and Windows installers — along with visual guides and updates — at **[www.openplasmid.org](https://www.openplasmid.org)**.
+
+<p align="center">
+  <a href="https://www.openplasmid.org">
+    <img src="https://img.shields.io/badge/Get_OpenPlasmid-www.openplasmid.org_%E2%86%92-0F62FE?style=for-the-badge&labelColor=0F172A" alt="Get OpenPlasmid at www.openplasmid.org" height="36">
+  </a>
+  &nbsp;
+  <a href="https://github.com/openplasmid/openplasmid/releases">
+    <img src="https://img.shields.io/badge/GitHub_Releases-v0.0.1-334155?style=for-the-badge&labelColor=1E293B" alt="GitHub Releases v0.0.1" height="36">
+  </a>
+</p>
+
+| Platform | Requirement | Installer |
+| :--- | :--- | :--- |
+| **Mac (Apple Silicon)** | macOS `14.4+` · M-series (`arm64`) | `OpenPlasmid-0.0.1-macOS-arm64.dmg` |
+| **Mac (Intel)** | macOS `14.4+` · Intel (`x86_64`) | `OpenPlasmid-0.0.1-macOS-x86_64.dmg` |
+| **Windows (64-bit)** | Windows `10` or `11` (`x64`) | `OpenPlasmid-0.0.1-Windows-x64-Setup.exe` |
+
+> [!TIP]
+> **Not sure which Mac installer to pick?** Click **Apple menu () → About This Mac**: **Chip: Apple M-series** uses Apple Silicon (`arm64`); **Processor: Intel** uses Intel (`x86_64`).
+
+<a id="macos-blocks-openplasmid-on-first-launch"></a>
+
+<details>
+<summary><strong>First-launch tips (macOS Gatekeeper, Windows SmartScreen &amp; SHA-256 verification)</strong></summary>
+
+Early `0.0.1` desktop installers ship unsigned while signing certificates are being finalized. Verify the matching `-SHA256SUMS.txt` file first, then approve the one-time OS prompt:
+
+- **macOS:** Drag **OpenPlasmid** into **Applications**, try opening it once, then go to **System Settings → Privacy &amp; Security → Security → Open Anyway**.
+  ```sh
+  shasum -a 256 -c OpenPlasmid-0.0.1-macOS-arm64-SHA256SUMS.txt   # or x86_64
+  ```
+- **Windows:** In SmartScreen, click **More info → Run anyway** to run Setup.
+  ```powershell
+  Get-FileHash .\OpenPlasmid-0.0.1-Windows-x64-Setup.exe -Algorithm SHA256
+  ```
+- **Upgrading:** Quit OpenPlasmid and back up project folders before installing a newer version. Local settings stay intact automatically. See the [Installation Guide](docs/installation/README.md) for full details.
+
+</details>
+
+---
+
+<a id="what-you-can-do"></a>
+
+## Features
+
+- **Plasmid Maps & Sequence** — Linked circular and linear maps, scrollable bases, translations, ORF scanning, motif search, and right-click annotation editing.
+- **Restriction Digest** — **260** canonical commercial enzymes + **395** aliases (independent of NEB REBASE), exact 5′/3′/blunt ends, and Dam-methylated `DpnI`.
+- **PCR & Primer Design** — Binding sites, 5′ tails, **SantaLucia nearest-neighbor** `Tm` / `ΔTm`, hairpin and dimer checks, and predicted amplicons.
+- **Virtual Gel** — Compare digest and PCR lanes beside **12 built-in DNA ladders**; click any band to inspect every fragment.
+- **Sequence Alignment** — Pairwise DNA/RNA/protein alignment and 3–9 sequence multiple alignment powered by bundled **Kalign 4**.
+- **Assembly, History & Exports** — Circular restriction-ligation assembly, multi-parent construct lineage, portable **SQLite** projects, and **SVG / PNG** figure exports.
+
+---
+
+<a id="workspace-gallery"></a>
+
+## Workspace gallery
+
+Click any image to view full resolution.
+
+<p align="center">
+  <a href="docs/images/sequence-workspace.png">
+    <img src="docs/images/sequence-workspace.png" alt="OpenPlasmid Sequence workspace showing pUC19 circular map and base tracks" width="100%">
+  </a>
+</p>
+
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/images/digest.png"><img src="docs/images/digest.png" alt="Restriction Digest view" width="100%"></a><br>
+      <strong>Restriction Digest</strong> · <sub>260 enzymes, overhangs &amp; fragments</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/images/pcr.png"><img src="docs/images/pcr.png" alt="PCR Simulation view" width="100%"></a><br>
+      <strong>PCR Simulation</strong> · <sub>SantaLucia-NN Tm, hairpins &amp; amplicons</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/images/alignment.png"><img src="docs/images/alignment.png" alt="Sequence Alignment view" width="100%"></a><br>
+      <strong>Sequence Alignment</strong> · <sub>Pairwise &amp; Kalign 4 alignments</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/images/gel.png"><img src="docs/images/gel.png" alt="Virtual Gel view" width="100%"></a><br>
+      <strong>Virtual Gel</strong> · <sub>12 DNA ladders &amp; band tracing</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/images/assembly.png"><img src="docs/images/assembly.png" alt="Assembly Planning view" width="100%"></a><br>
+      <strong>Assembly Planning</strong> · <sub>Junction checks &amp; circular preview</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/images/history.png"><img src="docs/images/history.png" alt="Construct History view" width="100%"></a><br>
+      <strong>Construct History</strong> · <sub>Full parent lineage &amp; JSON export</sub>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <a href="docs/images/pUC19.svg">
+    <img src="docs/images/pUC19.svg" alt="Vector SVG circular plasmid map of pUC19 exported directly from OpenPlasmid" width="480">
+  </a>
+</p>
+<p align="center"><sub>Vector <strong>SVG</strong> map of <code>pUC19</code> exported directly from OpenPlasmid for manuscripts and slides.</sub></p>
+
+---
+
+<a id="supported-file-formats"></a>
+
+## Supported formats & catalogues
+
+| Format | Extensions | Support |
+| :--- | :--- | :--- |
+| **GenBank** | `.gb`, `.gbk` | Import & export (topology, features, strands, qualifiers, citations) |
+| **FASTA** | `.fasta`, `.fa`, `.fas`, `.fna`, `.faa`, `.frn` | Import & export DNA, RNA, protein, and aligned records |
+| **Plain text** | `.txt` or clipboard paste | Import & export typed DNA, RNA, or protein sequences |
+| **Binary `.dna`** | `.dna` | Read-only import; original files stay untouched |
+| **Figures & Projects** | `.svg`, `.png`, local SQLite folders | Publication figures and portable projects with full history |
+
+**Included open catalogues:** [260 Restriction Enzymes (+395 aliases)](databases/enzymes/README.md) · [12 DNA Size Ladders](databases/ladders/README.md) · [Feature Fingerprints](databases/features/README.md) · [Example Plasmids (`pUC19`, GFP reporters)](databases/plasmids/README.md) · [Format Fidelity Guide](docs/importing_sequences.md)
+
+---
+
+<a id="python-api"></a>
+
+## Python scientific engine
+
+Use the **BSD 3-Clause** Python `3.12+` library directly in scripts or notebooks (zero Qt dependencies required):
+
+```python
+from pathlib import Path
+from openplasmid.io.formats import readSequence
+from openplasmid.operations.restriction import digestRestriction
+from openplasmid.storage.catalogues import RestrictionCatalogue
+
+plasmid = readSequence(Path("databases/plasmids/maps/pUC19.gb")).records[0]
+
+with RestrictionCatalogue(Path("databases/enzymes/restriction_enzymes.sqlite3")) as catalogue:
+    digest = digestRestriction(plasmid, catalogue, ["EcoRI", "HindIII"])
+
+print([(f.referenceLength, f.leftEnd.overhangSequence) for f in digest.fragments])
+# [(55, 'AGCT'), (2639, 'AATT')]
+```
+
+<details>
+<summary><strong>Install from source (Python 3.12) &amp; build the offline enzyme catalogue</strong></summary>
+
+```sh
+git clone https://github.com/openplasmid/openplasmid.git
+cd openplasmid
+python3.12 -m venv .venv
+source .venv/bin/activate                      # Windows: .\.venv\Scripts\Activate.ps1
+python -m pip install -r docs/installation/requirements.txt
+python -m databases.enzymes.build_catalogue --output databases/enzymes/restriction_enzymes.sqlite3
+```
+
+See the [Installation Guide](docs/installation/README.md) for Conda setup and wheel builds, or the [Python Engine Guide](docs/development.md) for the module overview.
+
+</details>
+
+<details>
+<summary><strong>More Python examples (PCR primer design &amp; SVG map rendering)</strong></summary>
+
+**Design PCR primers &amp; simulate amplification (`bla / AmpR`):**
+```python
+from pathlib import Path
+from openplasmid.io.formats import readSequence
+from openplasmid.operations.primer_design import designPcrPrimers
+from openplasmid.operations.pcr import simulatePcr
+
+plasmid = readSequence(Path("databases/plasmids/maps/pUC19.gb")).records[0]
+pair = designPcrPrimers(plasmid, 884, 1745)[0]
+run = simulatePcr(plasmid, pair.forward, pair.reverse)
+
+print(f"F: {pair.forward.sequence} ({pair.forwardTmC:.1f} °C)")
+print(f"R: {pair.reverse.sequence} ({pair.reverseTmC:.1f} °C) | Amplicon: {run.products[0].sizeBp} bp")
+# F: ATGAGTATTCAACATTTCCGTGTC (59.9 °C)
+# R: TTACCAATGCTTAATCAGTGAGG (59.0 °C) | Amplicon: 861 bp
+```
+
+**Export a vector SVG circular plasmid map:**
+```python
+from pathlib import Path
+from openplasmid.application.session import DocumentSession
+from openplasmid.io.formats import readSequence
+from openplasmid.rendering.maps import plasmidMapSvg
+
+plasmid = readSequence(Path("databases/plasmids/maps/pUC19.gb")).records[0]
+Path("pUC19_map.svg").write_text(plasmidMapSvg(DocumentSession(plasmid)), encoding="utf-8")
+```
+
+</details>
+
+---
+
+## Frequently asked questions
+
+<details>
+<summary><strong>Is OpenPlasmid really free for both academia and industry?</strong></summary>
+
+Yes — free for students, academic labs, teaching, non-profits, and commercial R&amp;D, with zero accounts, license keys, or seat limits. See [www.openplasmid.org/pledge](https://www.openplasmid.org/pledge/).
+
+</details>
+
+<details>
+<summary><strong>Does OpenPlasmid upload my DNA or collect telemetry?</strong></summary>
+
+**No.** Zero accounts, analytics, crash telemetry, or sequence uploads. Desktop builds optionally check `https://openplasmid.org/releases/latest.json` for new versions on startup (turn it off via **Help → Check for updates automatically on startup** or `OPENPLASMID_DISABLE_UPDATE_CHECK=1` to run with zero network requests). Read [PRIVACY.md](docs/installation/PRIVACY.md).
+
+</details>
+
+<details>
+<summary><strong>Should I double-check predictions before bench work?</strong></summary>
+
+**Yes — always.** OpenPlasmid is research and educational software provided **"AS IS"** without warranty ([Terms of Use](docs/installation/TERMS.md)). Always independently verify sequences, primers, reading frames, and overhang ends before ordering oligos or reagents.
+
+</details>
+
+<details>
+<summary><strong>How do I report a bug or request a feature?</strong></summary>
+
+Open a ticket at [GitHub Issues](https://github.com/openplasmid/openplasmid/issues) or email [`service@openplasmid.org`](mailto:service@openplasmid.org). Please avoid posting confidential sequences on public GitHub Issues.
+
+</details>
+
+---
+
+<div align="center">
+
+<p>
+  <a href="https://www.openplasmid.org">
+    <img src="https://img.shields.io/badge/Visit-www.openplasmid.org_%E2%86%92-0F62FE?style=for-the-badge&labelColor=0F172A" alt="Visit www.openplasmid.org" height="36">
+  </a>
+</p>
+
+<p>
+  <a href="https://www.openplasmid.org">Website &amp; Guides</a> ·
+  <a href="docs/installation/README.md">Installation</a> ·
+  <a href="docs/importing_sequences.md">Formats &amp; Projects</a> ·
+  <a href="databases/README.md">Reference Catalogues</a> ·
+  <a href="docs/development.md">Python Guide</a> ·
+  <a href="docs/licensing.md">Licensing &amp; Privacy</a>
+</p>
+
+<p><sub>Created and maintained by <a href="https://www.openplasmid.org/developer/">Luis Aguilera, PhD</a> (<a href="https://github.com/luisub">@luisub</a>) · <a href="mailto:service@openplasmid.org">service@openplasmid.org</a></sub></p>
+
+</div>
+
+## License
+
+Copyright (c) 2026 OpenPlasmid. Repository source code is licensed under the **[BSD 3-Clause License](LICENSE)**. Compiled desktop installers are free under the [Terms of Use](docs/installation/TERMS.md). Third-party libraries (**LGPLv3** Qt 6 / PySide6 / Shiboken6, **Apache-2.0** Kalign 4) and open datasets (**MIT**, **CC BY 4.0**, **CC0 1.0**) retain their own licenses ([Data Notices](docs/installation/DATA-NOTICES.md)). Provided **"AS IS"** without warranty.
+
+[License](LICENSE) · [Terms of Use](docs/installation/TERMS.md) · [Privacy Notice](docs/installation/PRIVACY.md) · [Data Notices](docs/installation/DATA-NOTICES.md)

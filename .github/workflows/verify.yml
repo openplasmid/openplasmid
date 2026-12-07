@@ -1,0 +1,142 @@
+# Continuous verification for the OpenPlasmid Python scientific engine,
+# open catalogues, and distribution wheel/sdist packages.
+
+name: Verify Package
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Engine, catalogues & wheel checks (Ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: |
+            docs/installation/requirements.txt
+            docs/installation/runtime-requirements.txt
+
+      - name: Install runtime and packaging dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r docs/installation/requirements.txt
+          python -m pip install "build>=1.2" "twine>=6.0"
+          python -m pip check
+
+      - name: Build local restriction enzyme catalogue
+        run: |
+          python -m databases.enzymes.build_catalogue \
+            --output databases/enzymes/restriction_enzymes.sqlite3
+
+      - name: Run offline scientific engine smoke verification
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from uuid import uuid4
+
+          from openplasmid.application.session import DocumentSession
+          from openplasmid.io.formats import readSequence
+          from openplasmid.operations.orfs import scanOrfs
+          from openplasmid.operations.pcr import simulatePcr
+          from openplasmid.operations.primer_design import designPcrPrimers
+          from openplasmid.operations.restriction import digestRestriction
+          from openplasmid.rendering.maps import plasmidMapSvg
+          from openplasmid.storage.catalogues import RestrictionCatalogue, loadDnaLadders
+          from openplasmid.storage.feature_catalogue import FeatureCatalogue
+          from openplasmid.storage.projects import ProjectRepository
+
+          capture = readSequence(Path("databases/plasmids/maps/pUC19.gb"))
+          plasmid = capture.records[0]
+          assert len(plasmid) == 2686 and plasmid.topology == "circular"
+
+          with RestrictionCatalogue(Path("databases/enzymes/restriction_enzymes.sqlite3")) as catalogue:
+              digest = digestRestriction(plasmid, catalogue, ["EcoRI", "HindIII"])
+          assert sorted(f.referenceLength for f in digest.fragments) == [55, 2639]
+
+          pair = designPcrPrimers(plasmid, 884, 1745)[0]
+          pcr = simulatePcr(plasmid, pair.forward, pair.reverse)
+          assert pcr.status == "completed" and pcr.products[0].sizeBp == 861
+
+          assert len(scanOrfs(plasmid).candidates) > 0
+          svg = plasmidMapSvg(DocumentSession(plasmid))
+          assert svg.startswith("<svg") and "pUC19" in svg
+          assert len(loadDnaLadders(Path("databases/ladders/ladders.sqlite3"))) == 12
+
+          with FeatureCatalogue(Path("databases/features/features.sqlite3")) as features:
+              assert len(list(features)) == 8
+
+          with TemporaryDirectory() as tmp:
+              projectDir = Path(tmp) / "smoke_project"
+              project = ProjectRepository.create(projectDir)
+              intake = project.acceptImport(capture, requestId=str(uuid4()))
+              project.saveRevision(intake.records[0], "pUC19", requestId=str(uuid4()))
+              reopened = ProjectRepository.open(projectDir)
+              assert reopened.getNamedRevision("pUC19").recordId == intake.records[0].recordId
+
+          print("OpenPlasmid scientific engine verification passed.")
+          PY
+
+      - name: Build, validate, and smoke-test wheel in a fresh venv
+        run: |
+          python -m build
+          python -m twine check --strict dist/*
+          WHEEL_VENV="$(mktemp -d)"
+          trap 'rm -rf "$WHEEL_VENV"' EXIT
+          python -m venv "$WHEEL_VENV"
+          "$WHEEL_VENV/bin/python" -m pip install --upgrade pip
+          "$WHEEL_VENV/bin/python" -m pip install dist/openplasmid-*.whl
+          "$WHEEL_VENV/bin/python" -m pip check
+          "$WHEEL_VENV/bin/python" -c "import openplasmid, openplasmid.operations.restriction, openplasmid.operations.pcr, openplasmid.rendering.maps; print(openplasmid.__version__)"
+
+  verify-windows:
+    name: Windows runtime & storage checks
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: docs/installation/runtime-requirements.txt
+
+      - name: Install runtime dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r docs/installation/runtime-requirements.txt
+          python -m pip check
+
+      - name: Build local restriction enzyme catalogue
+        run: |
+          python -m databases.enzymes.build_catalogue --output databases/enzymes/restriction_enzymes.sqlite3
+
+      - name: Run Windows smoke verification
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -c "from pathlib import Path; from tempfile import TemporaryDirectory; from uuid import uuid4; from openplasmid.io.formats import readSequence; from openplasmid.operations.restriction import digestRestriction; from openplasmid.storage.catalogues import RestrictionCatalogue; from openplasmid.storage.projects import ProjectRepository; cap = readSequence(Path('databases/plasmids/maps/pUC19.gb')); seq = cap.records[0]; cat = RestrictionCatalogue(Path('databases/enzymes/restriction_enzymes.sqlite3')); d = digestRestriction(seq, cat, ['EcoRI', 'HindIII']); cat.close(); assert sorted(f.referenceLength for f in d.fragments) == [55, 2639]; tmp = TemporaryDirectory(); p = ProjectRepository.create(Path(tmp.name) / 'proj'); i = p.acceptImport(cap, requestId=str(uuid4())); p.saveRevision(i.records[0], 'pUC19', requestId=str(uuid4())); assert ProjectRepository.open(Path(tmp.name) / 'proj').getNamedRevision('pUC19').recordId == i.records[0].recordId; tmp.cleanup(); print('Windows verification passed.')"

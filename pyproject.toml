@@ -1,0 +1,74 @@
+[build-system]
+requires = ["hatchling>=1.27,<2", "hatch-requirements-txt>=0.4,<1"]
+build-backend = "hatchling.build"
+
+[project]
+name = "openplasmid"
+version = "0.0.1"
+description = "Open-source bioinformatics engine for DNA, RNA, and protein sequence analysis and plasmid visualization"
+readme = {content-type = "text/markdown", text = """
+# OpenPlasmid
+
+Open-source (BSD 3-Clause) Python bioinformatics engine for molecular cloning and
+plasmid analysis: immutable sequence models, restriction digestion across 260 canonical
+enzymes, PCR simulation and SantaLucia nearest-neighbor primer design, virtual gel sizing,
+pairwise and Kalign 4 multiple alignment, circular assembly planning, SVG figure rendering,
+GenBank/FASTA/read-only `.dna` I/O, and local SQLite project storage.
+
+Free ($0) compiled desktop installers for Apple Silicon macOS (14.4+), Intel macOS (14.4+),
+and Windows 10/11 x64 are published at https://openplasmid.org/download/ and
+https://github.com/openplasmid/openplasmid/releases.
+"""}
+requires-python = ">=3.12"
+authors = [{name = "OpenPlasmid"}]
+license = "BSD-3-Clause AND CC-BY-4.0 AND CC0-1.0 AND MIT"
+license-files = [
+    "LICENSE",
+    "databases/enzymes/TESELAGEN-LICENSE.txt",
+    "databases/plasmids/maps/SB2CL-LICENSE.txt",
+    "docs/installation/DATA-NOTICES.md",
+    "docs/installation/PRIVACY.md",
+    "docs/installation/TERMS.md",
+]
+dynamic = ["dependencies"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: BSD License",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+
+[project.urls]
+Homepage = "https://openplasmid.org"
+Repository = "https://github.com/openplasmid/openplasmid"
+Issues = "https://github.com/openplasmid/openplasmid/issues"
+
+[tool.hatch.metadata.hooks.requirements_txt]
+files = ["docs/installation/runtime-requirements.txt"]
+
+[tool.hatch.build]
+include = [
+    "/openplasmid/**/*.py",
+    "/openplasmid/data/examples/pReporter_demo.gb",
+    "/databases/enzymes/references.json",
+    "/databases/features/features.sqlite3",
+    "/databases/ladders/ladders.sqlite3",
+    "/databases/plasmids/maps/pBH4-His-SUMO-GFP-LPETGG.gb",
+]
+
+[tool.hatch.build.targets.wheel]
+core-metadata-version = "2.4"
+
+[tool.hatch.build.targets.wheel.sources]
+"databases" = "openplasmid/data/databases"
+
+[tool.hatch.build.targets.sdist]
+core-metadata-version = "2.4"
+
+[tool.hatch.build.targets.sdist.hooks.custom]
+path = "docs/installation/sdist_hook.py"
+
+[tool.hatch.build.targets.sdist.force-include]
+"docs/installation/runtime-requirements.txt" = "docs/installation/runtime-requirements.txt"
+"docs/installation/sdist_hook.py" = "docs/installation/sdist_hook.py"
