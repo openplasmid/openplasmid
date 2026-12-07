@@ -5,9 +5,10 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from openplasmid.domain.coordinates import SelectionSegment
+from openplasmid.domain.fragments import FragmentEnd
 from openplasmid.domain.provenance import OutputReference
 from openplasmid.domain.sequence import SequenceRevision
-from openplasmid.operations.assembly import AssemblyRun, JunctionEvaluation
+from openplasmid.operations.assembly import AssemblyRun, AssemblyTargetTopology, JunctionEvaluation
 from openplasmid.operations.pcr import PcrRun, PcrSourceRole
 from openplasmid.operations.restriction import RestrictionDigest
 
@@ -44,6 +45,9 @@ class HistoryInput:
     sourceName: str
     spans: tuple[HistorySpan, ...]
     occurrenceId: str | None = None
+    primerSequence: str | None = None
+    primerTailLength: int = 0
+    primerFivePrimePhosphate: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +80,10 @@ class HistoryNode:
     checkStoredEvidence: bool = False
     originOffset: int | None = None
     junctions: tuple[JunctionEvaluation, ...] = ()
+    operationSummary: str = ""
+    targetTopology: AssemblyTargetTopology | None = None
+    pcrEndMode: str | None = None
+    notes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,9 +178,104 @@ class RecordedHistory:
         return traces
 
 
-def _checkCancellation(isCanceled: Callable[[], bool] | None) -> None:
+def checkCancellation(isCanceled: Callable[[], bool] | None) -> None:
+    """Raise ``HistoryCanceled`` when cooperative cancellation has been requested."""
     if isCanceled is not None and isCanceled():
         raise HistoryCanceled()
+
+
+def _checkCancellation(isCanceled: Callable[[], bool] | None) -> None:
+    checkCancellation(isCanceled)
+
+
+def sequenceUnit(revision: SequenceRevision) -> str:
+    """Return the coordinate/length unit ('aa', 'nt', or 'bp') for a sequence snapshot."""
+    if revision.moleculeType == "protein":
+        return "aa"
+    if revision.moleculeType == "RNA" or revision.strandState == "single":
+        return "nt"
+    return "bp"
+
+
+def formatFragmentEndText(end: FragmentEnd | None, *, includeChemistry: bool = False) -> str:
+    """Format a duplex fragment terminus, optionally including 5′/3′ end chemistry."""
+    if end is None:
+        return "—"
+    if end.kind == "5-prime-overhang":
+        base = f"5′-{end.overhangSequence}"
+    elif end.kind == "3-prime-overhang":
+        base = f"3′-{end.overhangSequence}"
+    else:
+        base = end.kind
+    if not includeChemistry:
+        return base
+    chemistry: list[str] = []
+    if end.fivePrimeChemistry == "phosphate":
+        chemistry.append("5′-PO4")
+    elif end.fivePrimeChemistry == "hydroxyl":
+        chemistry.append("5′-OH")
+    if end.threePrimeChemistry == "hydroxyl":
+        chemistry.append("3′-OH")
+    return f"{base} ({' / '.join(chemistry)})" if chemistry else base
+
+
+def formatFivePrimeStatus(hasPhosphate: bool | None) -> str:
+    """Format a 5′ phosphorylation state for display."""
+    if hasPhosphate is True:
+        return "5′-PO4"
+    if hasPhosphate is False:
+        return "5′-OH"
+    return "unspecified"
+
+
+def isLinearAssemblyNode(node: HistoryNode) -> bool:
+    """Return whether ``node`` represents a linear DNA assembly."""
+    if node.operation != "assembly":
+        return False
+    if node.targetTopology == "linear" or node.revision.topology == "linear":
+        return True
+    return dict(node.settings).get("Target topology") == "linear"
+
+
+_ROLE_LABELS = {
+    "template": "Template",
+    "parent": "Previous revision",
+    "backbone": "Backbone",
+    "insert": "Insert",
+    "forwardPrimer": "Forward primer",
+    "reversePrimer": "Reverse primer",
+}
+_CONCISE_ROLE_LABELS = {
+    "template": "Template",
+    "parent": "Parent",
+    "backbone": "Backbone",
+    "insert": "Insert",
+    "forwardPrimer": "Fwd",
+    "reversePrimer": "Rev",
+}
+
+
+def formatAssemblyRoleLabel(
+    role: str,
+    index: int,
+    *,
+    isLinear: bool = False,
+    insertCount: int = 1,
+    concise: bool = False,
+    insertOrdinal: int | None = None,
+) -> str:
+    """Format an operation input role, numbering linear fragments or multiple inserts clearly."""
+    if isLinear and role in ("backbone", "insert"):
+        return f"Frag {index + 1}" if concise else f"Fragment {index + 1}"
+    if role == "backbone":
+        return "Backbone"
+    if role == "insert":
+        if insertCount <= 1:
+            return "Insert"
+        ordinal = index if insertOrdinal is None else insertOrdinal
+        return f"Ins {ordinal}" if concise else f"Insert {ordinal}"
+    labels = _CONCISE_ROLE_LABELS if concise else _ROLE_LABELS
+    return labels.get(role, role.capitalize())
 
 
 def _intersectMapping(projection: HistorySpan, mapping: HistorySpan) -> HistorySpan | None:

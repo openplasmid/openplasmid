@@ -11,7 +11,7 @@ By downloading, installing, or running OpenPlasmid, you agree to these Terms of 
 OpenPlasmid is distributed under an open-core model (`LICENSE`):
 
 - **OpenPlasmid Desktop application (Free Forever):** Compiled macOS and Windows desktop installers are free ($0) forever for academic research, teaching, non-profit use, and commercial R&D on unlimited computers, with no accounts, license keys, or seat caps. OpenPlasmid retains all rights to the desktop graphical user interface source code and installer packaging; you may not rebrand, repackage, sell, or redistribute compiled installers without prior written permission (except as permitted by mandatory law or LGPLv3 relinking rights for Qt).
-- **OpenPlasmid Scientific Core (BSD 3-Clause):** The open-source scientific engine, file parsers, rendering engine, catalogues, and verification tests published at `https://github.com/openplasmid/openplasmid` are licensed under the **BSD 3-Clause License**. You may inspect, audit, modify, and redistribute the scientific core in accordance with `LICENSE`.
+- **OpenPlasmid Scientific Core (BSD 3-Clause):** The open-source scientific engine, file parsers, rendering engine, and curated open reference catalogues published at `https://github.com/openplasmid/openplasmid` are licensed under the **BSD 3-Clause License**. You may inspect, audit, modify, and redistribute the scientific core in accordance with `LICENSE`.
 
 If any conflict arises between these Terms of Use and `LICENSE`, `LICENSE` governs.
 

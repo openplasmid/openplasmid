@@ -215,7 +215,7 @@ def gelProductStatus(placement: GelProductPlacement) -> str:
         "single-stranded": "Single-stranded DNA · no modeled dsDNA band",
     }
     labelsForProduct = [labels[placement.status]]
-    if placement.outsideMarkerRange:
+    if placement.outsideMarkerRange and placement.status != "outside-display-range":
         labelsForProduct.append("Outside marker range")
     return " · ".join(filter(None, labelsForProduct))
 

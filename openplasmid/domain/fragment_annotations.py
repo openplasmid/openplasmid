@@ -382,7 +382,7 @@ def mapDigestAnnotations(
 
 def _mapAssemblyPart(
     part: SimpleLocation, partIndex: int, geometry: "DuplexGeometry", orientation: int,
-    unrotatedOffset: int, originOffset: int, productLength: int,
+    unrotatedOffset: int, originOffset: int, productLength: int, *, circular: bool = True,
 ) -> list[AnnotationPlacement]:
     occupied = {1: geometry.forwardSpan, -1: geometry.reverseSpan}.get(part.strand)
     sourceStart, sourceEnd = int(part.start), int(part.end)
@@ -397,6 +397,32 @@ def _mapAssemblyPart(
     else:
         unrotatedStart = unrotatedOffset + (geometry.reverseSpan.end - sourceEnd)
     width = sourceEnd - sourceStart
+    if not circular:
+        productStart = unrotatedStart
+        productEnd = unrotatedStart + width
+        clippedStart = max(0, productStart)
+        clippedEnd = min(productLength, productEnd)
+        if clippedStart >= clippedEnd:
+            return []
+        leftTrim = clippedStart - productStart
+        rightTrim = productEnd - clippedEnd
+        if orientation == 1:
+            sourceStart += leftTrim
+            sourceEnd -= rightTrim
+        else:
+            sourceStart += rightTrim
+            sourceEnd -= leftTrim
+        return [AnnotationPlacement(
+            partIndex, sourceStart, sourceEnd,
+            SimpleLocation(clippedStart, clippedEnd, strand=productStrand),
+        )]
+    if width > productLength:
+        # Unstranded features spanning sticky overhangs on a 1-fragment circle cannot exceed one turn.
+        if orientation == 1:
+            sourceEnd = sourceStart + productLength
+        else:
+            sourceStart = sourceEnd - productLength
+        width = productLength
     productStart = (unrotatedStart - originOffset) % productLength
     if productStart + width <= productLength:
         return [AnnotationPlacement(
@@ -429,7 +455,7 @@ def _mapAssemblyPart(
 def _projectAssemblyFeature(
     feature: SeqFeature, label: str, geometry: "DuplexGeometry", orientation: int,
     unrotatedOffset: int, originOffset: int, productLength: int, *,
-    unverifiedTraversal: bool, preserveCdsEvidence: bool,
+    unverifiedTraversal: bool, preserveCdsEvidence: bool, circular: bool = True,
 ) -> tuple[SeqFeature | None, bool, tuple[str, ...]]:
     location = feature.location
     parts = exactLocalParts(location)
@@ -441,6 +467,7 @@ def _projectAssemblyFeature(
     perPart = [
         _mapAssemblyPart(
             part, partIndex, geometry, orientation, unrotatedOffset, originOffset, productLength,
+            circular=circular,
         )
         for partIndex, part in enumerate(parts)
     ]
@@ -483,17 +510,21 @@ def mapAssemblyAnnotations(
     originOffset: int,
     makeFeatureId: Callable[[str, str, int], str],
     preserveCdsEvidence: bool = True,
+    circular: bool = True,
 ) -> tuple[tuple[AssemblyFeatureMapping, ...], tuple[str, ...]]:
-    """Project annotations from ordered circular assembly occurrences onto the product.
+    """Project annotations from ordered circular or linear assembly occurrences onto the product.
 
     Stranded features follow their physical strand on each occurrence and flip
-    strand when the occurrence is placed in reverse orientation. Features that
-    cross the rotated circular origin are represented as ordered compound joins
-    without marking them partial. Features clipped at a physical strand boundary
-    receive ``vibegene_partial="assembly"`` and retire stale CDS evidence.
+    strand when the occurrence is placed in reverse orientation. In circular mode,
+    features that cross the rotated origin are represented as ordered compound
+    joins without marking them partial. Features clipped at a physical strand
+    boundary receive ``vibegene_partial="assembly"`` and retire stale CDS evidence.
     """
-    if productLength <= 0 or not 0 <= originOffset < productLength:
-        raise ValueError("Assembly annotation projection requires valid circular bounds.")
+    if circular:
+        if productLength <= 0 or not 0 <= originOffset < productLength:
+            raise ValueError("Assembly annotation projection requires valid circular bounds.")
+    elif productLength <= 0 or originOffset != 0:
+        raise ValueError("Assembly annotation projection requires valid linear bounds.")
     outputFeatures: list[SeqFeature] = []
     mappings: list[AssemblyFeatureMapping] = []
     warnings: list[str] = []
@@ -520,6 +551,7 @@ def mapAssemblyAnnotations(
                 placement.unrotatedOffset, originOffset, productLength,
                 unverifiedTraversal=revision.hasUnverifiedFeatureTraversal(projection),
                 preserveCdsEvidence=preserveCdsEvidence,
+                circular=circular,
             )
             warnings.extend(featureWarnings)
             if child is None:

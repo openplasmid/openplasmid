@@ -1,6 +1,6 @@
 <div align="center">
 
-<a href="https://www.openplasmid.org">
+<a href="https://openplasmid.org">
   <img src="openplasmid/data/icons/icon_openplasmid_gui.svg" alt="OpenPlasmid icon" width="84" height="84">
 </a>
 
@@ -9,15 +9,15 @@
 <p><strong>Free, offline molecular biology &amp; plasmid design software</strong></p>
 
 <p>
-  Plasmid maps, restriction digests, PCR simulation, virtual gels, sequence alignment, and circular assembly —<br>
+  Plasmid maps, restriction digests, PCR simulation, virtual gels, sequence alignment, and circular and linear assembly —<br>
   <strong>free, 100% local, with zero accounts or license keys.</strong>
 </p>
 
 <br>
 
 <p>
-  <a href="https://www.openplasmid.org">
-    <img src="https://img.shields.io/badge/Download_Free-www.openplasmid.org_%E2%86%92-0F62FE?style=for-the-badge&labelColor=0F172A" alt="Download OpenPlasmid free at www.openplasmid.org" height="40">
+  <a href="https://openplasmid.org">
+    <img src="https://img.shields.io/badge/Download_Free-openplasmid.org_%E2%86%92-0F62FE?style=for-the-badge&labelColor=0F172A" alt="Download OpenPlasmid free at openplasmid.org" height="40">
   </a>
 </p>
 
@@ -30,7 +30,7 @@
 </p>
 
 <p>
-  <a href="https://www.openplasmid.org"><strong>www.openplasmid.org</strong></a>
+  <a href="https://openplasmid.org"><strong>openplasmid.org</strong></a>
   &nbsp;·&nbsp;
   <a href="#download-and-install">Download</a>
   &nbsp;·&nbsp;
@@ -45,7 +45,7 @@
 
 <br>
 
-<a href="https://www.openplasmid.org">
+<a href="https://openplasmid.org">
   <img src="docs/images/openplasmid-tour.gif" alt="15-second walkthrough of OpenPlasmid showing plasmid maps, digests, PCR, alignments, virtual gels, assembly, and history" width="100%">
 </a>
 
@@ -86,11 +86,11 @@
 
 ## Download and install
 
-Get official macOS and Windows installers — along with visual guides and updates — at **[www.openplasmid.org](https://www.openplasmid.org)**.
+Get official macOS and Windows installers — along with visual guides and updates — at **[openplasmid.org](https://openplasmid.org)**.
 
 <p align="center">
-  <a href="https://www.openplasmid.org">
-    <img src="https://img.shields.io/badge/Get_OpenPlasmid-www.openplasmid.org_%E2%86%92-0F62FE?style=for-the-badge&labelColor=0F172A" alt="Get OpenPlasmid at www.openplasmid.org" height="36">
+  <a href="https://openplasmid.org">
+    <img src="https://img.shields.io/badge/Get_OpenPlasmid-openplasmid.org_%E2%86%92-0F62FE?style=for-the-badge&labelColor=0F172A" alt="Get OpenPlasmid at openplasmid.org" height="36">
   </a>
   &nbsp;
   <a href="https://github.com/openplasmid/openplasmid/releases">
@@ -134,10 +134,10 @@ Early `0.0.1` desktop installers ship unsigned while signing certificates are be
 
 - **Plasmid Maps & Sequence** — Linked circular and linear maps, scrollable bases, translations, ORF scanning, motif search, and right-click annotation editing.
 - **Restriction Digest** — **260** canonical commercial enzymes + **395** aliases (independent of NEB REBASE), exact 5′/3′/blunt ends, and Dam-methylated `DpnI`.
-- **PCR & Primer Design** — Binding sites, 5′ tails, **SantaLucia nearest-neighbor** `Tm` / `ΔTm`, hairpin and dimer checks, and predicted amplicons.
+- **PCR & Primer Design** — Automated primer design, 5′ cloning tails (restriction, Golden Gate, Gibson), mutagenesis oligos, **SantaLucia nearest-neighbor** `Tm` / `ΔTm`, hairpin and dimer checks, and predicted amplicons.
 - **Virtual Gel** — Compare digest and PCR lanes beside **12 built-in DNA ladders**; click any band to inspect every fragment.
 - **Sequence Alignment** — Pairwise DNA/RNA/protein alignment and 3–9 sequence multiple alignment powered by bundled **Kalign 4**.
-- **Assembly, History & Exports** — Circular restriction-ligation assembly, multi-parent construct lineage, portable **SQLite** projects, and **SVG / PNG** figure exports.
+- **Assembly, History & Exports** — Circular & linear restriction-ligation assembly (with auto-orientation and multi-orientation support), interactive multi-parent construct history (with Markdown summary and SVG/PNG/JSON export), portable **SQLite** projects, and **SVG / PNG** figure exports.
 
 ---
 
@@ -177,11 +177,11 @@ Click any image to view full resolution.
   <tr>
     <td width="50%" align="center" valign="top">
       <a href="docs/images/assembly.png"><img src="docs/images/assembly.png" alt="Assembly Planning view" width="100%"></a><br>
-      <strong>Assembly Planning</strong> · <sub>Junction checks &amp; circular preview</sub>
+      <strong>Assembly Planning</strong> · <sub>Click regions or + to assemble, sticky/blunt ends &amp; live preview</sub>
     </td>
     <td width="50%" align="center" valign="top">
       <a href="docs/images/history.png"><img src="docs/images/history.png" alt="Construct History view" width="100%"></a><br>
-      <strong>Construct History</strong> · <sub>Full parent lineage &amp; JSON export</sub>
+      <strong>Construct History</strong> · <sub>Multi-parent lineage, badges &amp; JSON/SVG export</sub>
     </td>
   </tr>
 </table>
@@ -288,7 +288,7 @@ Path("pUC19_map.svg").write_text(plasmidMapSvg(DocumentSession(plasmid)), encodi
 <details>
 <summary><strong>Is OpenPlasmid really free for both academia and industry?</strong></summary>
 
-Yes — free for students, academic labs, teaching, non-profits, and commercial R&amp;D, with zero accounts, license keys, or seat limits. See [www.openplasmid.org/pledge](https://www.openplasmid.org/pledge/).
+Yes — free for students, academic labs, teaching, non-profits, and commercial R&amp;D, with zero accounts, license keys, or seat limits. See [openplasmid.org/pledge](https://openplasmid.org/pledge/).
 
 </details>
 
@@ -318,13 +318,13 @@ Open a ticket at [GitHub Issues](https://github.com/openplasmid/openplasmid/issu
 <div align="center">
 
 <p>
-  <a href="https://www.openplasmid.org">
-    <img src="https://img.shields.io/badge/Visit-www.openplasmid.org_%E2%86%92-0F62FE?style=for-the-badge&labelColor=0F172A" alt="Visit www.openplasmid.org" height="36">
+  <a href="https://openplasmid.org">
+    <img src="https://img.shields.io/badge/Visit-openplasmid.org_%E2%86%92-0F62FE?style=for-the-badge&labelColor=0F172A" alt="Visit openplasmid.org" height="36">
   </a>
 </p>
 
 <p>
-  <a href="https://www.openplasmid.org">Website &amp; Guides</a> ·
+  <a href="https://openplasmid.org">Website &amp; Guides</a> ·
   <a href="docs/installation/README.md">Installation</a> ·
   <a href="docs/importing_sequences.md">Formats &amp; Projects</a> ·
   <a href="databases/README.md">Reference Catalogues</a> ·
@@ -332,7 +332,7 @@ Open a ticket at [GitHub Issues](https://github.com/openplasmid/openplasmid/issu
   <a href="docs/licensing.md">Licensing &amp; Privacy</a>
 </p>
 
-<p><sub>Created and maintained by <a href="https://www.openplasmid.org/developer/">Luis Aguilera, PhD</a> (<a href="https://github.com/luisub">@luisub</a>) · <a href="mailto:service@openplasmid.org">service@openplasmid.org</a></sub></p>
+<p><sub>Created and maintained by <a href="https://openplasmid.org/developer/">Luis Aguilera, PhD</a> (<a href="https://github.com/luisub">@luisub</a>) · <a href="mailto:service@openplasmid.org">service@openplasmid.org</a></sub></p>
 
 </div>
 

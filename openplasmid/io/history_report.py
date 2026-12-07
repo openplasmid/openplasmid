@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, TextIO
 
 from openplasmid.domain.sequence import SequenceRevision
 from openplasmid.io.atomic_io import (
@@ -121,10 +121,16 @@ def _validateAssemblySnapshots(
     for node in history.nodes:
         if node.operation != "assembly" or node.status != "recorded":
             continue
+        isValidCircular = node.revision.topology == "circular" and len(node.inputs) >= 1
+        isValidLinear = (
+            node.revision.topology == "linear"
+            and len(node.inputs) >= 2
+            and node.originOffset == 0
+        )
         if (
             node.reference is None
-            or node.revision.topology != "circular"
-            or len(node.inputs) < 2
+            or not (isValidCircular or isValidLinear)
+            or (node.targetTopology is not None and node.targetTopology != node.revision.topology)
             or node.inputs[0].role != "backbone"
             or any(item.role != "insert" for item in node.inputs[1:])
         ):
@@ -180,6 +186,53 @@ def _checkHistoryReportTarget(
         project.checkFigureDestination(target)
 
 
+_UNSET_VERSION = object()
+
+
+def writeVerifiedFigureArtifact(
+    destination: str | Path,
+    payload: bytes,
+    *,
+    allowedSuffixes: tuple[str, ...],
+    suffixError: str,
+    stagedFilename: str,
+    project: HistoryReportRepository | None = None,
+    protectedPaths: tuple[Path, ...] = (),
+    approvedVersion: tuple[int, ...] | None | object = _UNSET_VERSION,
+    ensureCurrent: Callable[[], None] | None = None,
+    errorLabel: str = "diagram",
+) -> Path:
+    """Validate destination protections and atomically publish a binary/vector figure artifact."""
+    target = resolveExportDestination(destination)
+    if target.suffix.lower() not in allowedSuffixes:
+        raise ValueError(suffixError)
+    expectedVersion = (
+        exportDestinationVersion(target)
+        if approvedVersion is _UNSET_VERSION
+        else approvedVersion
+    )
+    _checkHistoryReportTarget(target, protectedPaths, project, ensureCurrent)
+    with TemporaryDirectory(
+        dir=target.parent,
+        prefix=".openplasmid-figure-",
+        ignore_cleanup_errors=(sys.platform == "win32"),
+    ) as directory:
+        staged = Path(directory) / stagedFilename
+        with staged.open("wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            syncDescriptor(handle.fileno())
+        _checkHistoryReportTarget(target, protectedPaths, project, ensureCurrent)
+        publishStagedExport(staged, target, expectedVersion)
+    try:
+        syncDirectory(target.parent)
+    except OSError as error:
+        raise OSError(
+            f"The {errorLabel} was written. The destination folder sync failed. {error}"
+        ) from error
+    return target
+
+
 def _collectReportedRevisions(
     history: RecordedHistory,
     automatic: dict[str, SequenceRevision],
@@ -231,10 +284,11 @@ def _buildHistoryReportDocument(
     }
 
 
-def _publishHistoryReport(
+def _publishHistoryArtifact(
     target: Path,
     approvedVersion: tuple[int, ...] | None,
-    document: dict,
+    stagedFilename: str,
+    writePayload: Callable[[TextIO], None],
     *,
     history: RecordedHistory,
     automatic: dict[str, SequenceRevision],
@@ -244,16 +298,16 @@ def _publishHistoryReport(
     project: HistoryReportRepository | None,
     protected: tuple[Path, ...],
     ensureCurrent: Callable[[], None] | None,
+    errorLabel: str = "report",
 ) -> None:
     with TemporaryDirectory(
         dir=target.parent,
         prefix=".openplasmid-history-",
         ignore_cleanup_errors=(sys.platform == "win32"),
     ) as directory:
-        staged = Path(directory) / "report.json"
+        staged = Path(directory) / stagedFilename
         with staged.open("w", encoding="utf-8") as handle:
-            json.dump(document, handle, indent=2, ensure_ascii=False)
-            handle.write("\n")
+            writePayload(handle)
             handle.flush()
             syncDescriptor(handle.fileno())
         _checkHistoryReportTarget(target, protected, project, ensureCurrent)
@@ -265,8 +319,60 @@ def _publishHistoryReport(
         syncDirectory(target.parent)
     except OSError as error:
         raise OSError(
-            f"The report was written. The destination folder sync failed. {error}"
+            f"The {errorLabel} was written. The destination folder sync failed. {error}"
         ) from error
+
+
+def exportVerifiedHistoryArtifact(
+    history: RecordedHistory,
+    destination: str | Path,
+    *,
+    allowedSuffixes: tuple[str, ...],
+    suffixError: str,
+    stagedFilename: str,
+    buildPayload: Callable[
+        [RecordedHistory, dict[str, tuple[DeclaredParent, ...]], list[dict]],
+        Callable[[TextIO], None],
+    ],
+    project: HistoryReportRepository | None = None,
+    protectedPaths: tuple[Path, ...] = (),
+    ensureCurrent: Callable[[], None] | None = None,
+    errorLabel: str = "report",
+) -> Path:
+    """Verify stored provenance evidence and atomically publish a read-only history artifact."""
+    target = resolveExportDestination(destination)
+    if target.suffix.lower() not in allowedSuffixes:
+        raise ValueError(suffixError)
+    approvedVersion = exportDestinationVersion(target)
+    automatic = {node.revision.revisionId: node.revision for node in history.nodes}
+    originals = {revision.sourcePath for revision in automatic.values() if revision.sourcePath}
+    storedSnapshots = {
+        node.revision.revisionId: node.revision for node in history.nodes
+        if node.isPersisted and node.canOpenSnapshot
+    }
+    _checkStoredSnapshots(history, automatic, storedSnapshots, project)
+    available, declared, reported = _collectReportedRevisions(
+        history, automatic, originals, storedSnapshots, project,
+    )
+    protected = (*originals, *protectedPaths)
+    _checkHistoryReportTarget(target, protected, project, ensureCurrent)
+    writePayload = buildPayload(history, declared, reported)
+    _publishHistoryArtifact(
+        target,
+        approvedVersion,
+        stagedFilename,
+        writePayload,
+        history=history,
+        automatic=automatic,
+        storedSnapshots=storedSnapshots,
+        available=available,
+        declared=declared,
+        project=project,
+        protected=protected,
+        ensureCurrent=ensureCurrent,
+        errorLabel=errorLabel,
+    )
+    return target
 
 
 def writeHistoryReport(
@@ -284,34 +390,28 @@ def writeHistoryReport(
     project snapshots and reported parent links must still match. Original
     source paths and managed project files are protected from replacement.
     """
-    target = resolveExportDestination(destination)
-    if target.suffix.lower() != ".json":
-        raise ValueError("Use a .json filename for the provenance report.")
-    approvedVersion = exportDestinationVersion(target)
-    automatic = {node.revision.revisionId: node.revision for node in history.nodes}
-    originals = {revision.sourcePath for revision in automatic.values() if revision.sourcePath}
-    storedSnapshots = {
-        node.revision.revisionId: node.revision for node in history.nodes
-        if node.isPersisted and node.canOpenSnapshot
-    }
-    _checkStoredSnapshots(history, automatic, storedSnapshots, project)
-    available, declared, reported = _collectReportedRevisions(
-        history, automatic, originals, storedSnapshots, project,
-    )
-    protected = (*originals, *protectedPaths)
-    _checkHistoryReportTarget(target, protected, project, ensureCurrent)
-    document = _buildHistoryReportDocument(history, declared, reported)
-    _publishHistoryReport(
-        target,
-        approvedVersion,
-        document,
-        history=history,
-        automatic=automatic,
-        storedSnapshots=storedSnapshots,
-        available=available,
-        declared=declared,
+    def _buildJsonWriter(
+        resolvedHistory: RecordedHistory,
+        declared: dict[str, tuple[DeclaredParent, ...]],
+        reported: list[dict],
+    ) -> Callable[[TextIO], None]:
+        document = _buildHistoryReportDocument(resolvedHistory, declared, reported)
+
+        def _writeJson(handle: TextIO) -> None:
+            json.dump(document, handle, indent=2, ensure_ascii=False)
+            handle.write("\n")
+
+        return _writeJson
+
+    return exportVerifiedHistoryArtifact(
+        history,
+        destination,
+        allowedSuffixes=(".json",),
+        suffixError="Use a .json filename for the provenance report.",
+        stagedFilename="report.json",
+        buildPayload=_buildJsonWriter,
         project=project,
-        protected=protected,
+        protectedPaths=protectedPaths,
         ensureCurrent=ensureCurrent,
+        errorLabel="report",
     )
-    return target

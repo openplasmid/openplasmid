@@ -1,11 +1,11 @@
-"""Trace recorded digestions, PCR runs, and circular assemblies into a sequence ancestry view."""
+"""Trace recorded digestions, PCR runs, and circular and linear assemblies into a sequence ancestry view."""
 
 from collections.abc import Callable
 from dataclasses import replace
 
 from openplasmid.domain.fragments import DNAFragment
-from openplasmid.domain.primers import PrimerRevision
-from openplasmid.domain.sequence import SequenceRevision
+from openplasmid.domain.primers import PrimerRevision, isSupportedPrimerModification
+from openplasmid.domain.sequence import MethylationState, SequenceRevision
 from openplasmid.operations.assembly import AssemblyRun
 from openplasmid.operations.history import (
     HistoryCanceled,
@@ -19,6 +19,8 @@ from openplasmid.operations.history import (
     HistoryTrace,
     RecordedHistory,
     RecordedRun,
+    checkCancellation,
+    formatFragmentEndText,
 )
 from openplasmid.operations.pcr import PcrProduct, PcrRun, PcrSourceRole
 from openplasmid.operations.restriction import RestrictionDigest
@@ -45,11 +47,6 @@ __all__ = [
 ]
 
 
-def _checkCancellation(isCanceled: Callable[[], bool] | None) -> None:
-    if isCanceled is not None and isCanceled():
-        raise HistoryCanceled()
-
-
 def _digestInput(run: RestrictionDigest, product: DNAFragment) -> tuple[HistoryInput, ...]:
     if product.sourceRevisionId != run.template.revisionId:
         raise ValueError("The fragment source differs from its run's template revision.")
@@ -70,6 +67,10 @@ def _pcrInputs(run: PcrRun, product: PcrProduct) -> tuple[HistoryInput, ...]:
         ("forwardPrimer", run.forwardPrimer, len(run.forwardPrimer.sequence)),
         ("reversePrimer", run.reversePrimer, len(run.reversePrimer.sequence)),
     )
+    bindings = {
+        "forwardPrimer": product.forwardBinding,
+        "reversePrimer": product.reverseBinding,
+    }
     inputs = []
     for role, source, size in sources:
         spans = []
@@ -85,7 +86,22 @@ def _pcrInputs(run: PcrRun, product: PcrProduct) -> tuple[HistoryInput, ...]:
             spans.append(HistorySpan(mapping.sourceSpan, mapping.productSpan, mapping.orientation))
         if not spans:
             raise ValueError(f"The PCR product has no mapping for the {role} role.")
-        inputs.append(HistoryInput(role, source.revisionId, source.name, tuple(spans)))
+        if role == "template":
+            inputs.append(HistoryInput(role, source.revisionId, source.name, tuple(spans)))
+        else:
+            assert isinstance(source, PrimerRevision)
+            binding = bindings[role]
+            inputs.append(HistoryInput(
+                role,
+                source.revisionId,
+                source.name,
+                tuple(spans),
+                primerSequence=source.sequence,
+                primerTailLength=len(binding.tailSequence),
+                primerFivePrimePhosphate=any(
+                    isSupportedPrimerModification(mod) for mod in source.modifications
+                ),
+            ))
     extraA = 1 if run.settings.endMode == "taq_3prime_a" else 0
     covered = extraA
     for start, end in sorted(span.productSpan for source in inputs for span in source.spans):
@@ -140,13 +156,71 @@ def _assemblyInputs(run: AssemblyRun) -> tuple[HistoryInput, ...]:
     return tuple(inputs)
 
 
+def _formatMethylation(methylation: MethylationState | None) -> str:
+    if methylation is None:
+        return ""
+    parts = []
+    for label, flag in (("Dam", methylation.dam), ("Dcm", methylation.dcm), ("CpG", methylation.cpg)):
+        if flag is True:
+            parts.append(f"{label}+")
+        elif flag is False:
+            parts.append(f"{label}-")
+    return " / ".join(parts)
+
+
+def _formatPcrEndMode(endMode: str) -> str:
+    return {
+        "unknown": "uncharacterized",
+        "blunt": "blunt",
+        "taq_3prime_a": "3′-A overhang",
+    }.get(endMode, endMode)
+
+
+def _assemblySummary(run: AssemblyRun) -> str:
+    count = len(run.plan.occurrences)
+    if run.plan.targetTopology == "linear":
+        return f"Linear ligation · {count} fragments"
+    if count == 1:
+        return "Circular self-ligation"
+    return f"Circular ligation · {count} parts"
+
+
+def _pcrSummary(run: PcrRun) -> str:
+    summary = f"{len(run.forwardPrimer.sequence)} / {len(run.reversePrimer.sequence)} nt primers"
+    if run.settings.endMode == "blunt":
+        return f"{summary} · blunt"
+    if run.settings.endMode == "taq_3prime_a":
+        return f"{summary} · 3′-A"
+    return summary
+
+
+def _annotationSummary(parent: SequenceRevision, revision: SequenceRevision, nameOnly: bool) -> str:
+    if nameOnly:
+        return f"Renamed from {parent.name}"
+    parentIds = {feature.featureId for feature in parent.features}
+    childIds = {feature.featureId for feature in revision.features}
+    added = len(childIds - parentIds)
+    removed = len(parentIds - childIds)
+    if added > 0 and removed == 0:
+        return f"+{added:,} feature" if added == 1 else f"+{added:,} features"
+    if removed > 0 and added == 0:
+        return f"-{removed:,} feature" if removed == 1 else f"-{removed:,} features"
+    if added > 0 and removed > 0:
+        return f"+{added:,} / -{removed:,} features"
+    return "Annotations edited"
+
+
 def _describeRun(run: RecordedRun) -> tuple[tuple[str, str], ...]:
     if isinstance(run, RestrictionDigest):
-        return (
+        settings: list[tuple[str, str]] = [
             ("Enzymes", " + ".join(enzyme.name for enzyme in run.enzymes)),
             ("Catalogue", f"Biopython {run.catalogueRelease.biopythonVersion}"),
             ("Matching policy", run.matchingPolicy),
-        )
+            ("Cuts", str(len(run.cuts))),
+        ]
+        if methylation := _formatMethylation(run.template.methylation):
+            settings.append(("Methylation", methylation))
+        return tuple(settings)
     if isinstance(run, AssemblyRun):
         return (
             ("Model", run.plan.modelVersion),
@@ -154,57 +228,99 @@ def _describeRun(run: RecordedRun) -> tuple[tuple[str, str], ...]:
             ("Target topology", run.plan.targetTopology),
             ("Inputs", str(len(run.plan.occurrences))),
         )
-    return (
+    settings: list[tuple[str, str]] = [
         ("Binding mode", run.settings.bindingMode),
         ("Product size range", f"{run.settings.minProductBp:,}–{run.settings.maxProductBp:,} bp"),
-    )
+        ("End mode", _formatPcrEndMode(run.settings.endMode)),
+        ("Forward primer", f"{len(run.forwardPrimer.sequence):,} nt"),
+        ("Reverse primer", f"{len(run.reversePrimer.sequence):,} nt"),
+    ]
+    if run.settings.maxMismatches > 0:
+        settings.append(("Max mismatches", str(run.settings.maxMismatches)))
+    if run.settings.autoSplitTail:
+        settings.append(("Auto-split 5′ tail", f"Yes (min {run.settings.minSeedBp} bp 3′ seed)"))
+    if run.settings.allowDegenerate:
+        settings.append(("Degenerate bases", "Allowed"))
+    if run.products:
+        if methylation := _formatMethylation(run.products[0].revision.methylation):
+            settings.append(("Product methylation", methylation))
+    return tuple(settings)
 
 
-def _projectNode(
-    node: HistoryNode, run: RecordedRun, isRunPersisted: bool,
+def _validateRunOutputStatus(
+    node: HistoryNode,
+    status: str,
+    *,
+    hasCompletedProduct: bool = True,
+    actualOutputKey: str | None = None,
+    expectedOutputKey: str | None = None,
+) -> HistoryNode | None:
+    if status == "unsupported":
+        detail = "The recorded operation was unsupported and has no verified product."
+        return replace(node, status="unsupported", detail=detail)
+    if status != "completed" or not hasCompletedProduct:
+        detail = f"The recorded operation has status {status!r} and has no completed product."
+        return replace(node, status="malformed", detail=detail)
+    if expectedOutputKey is not None and actualOutputKey != expectedOutputKey:
+        detail = f"The operation does not resolve to one output with key {expectedOutputKey!r}."
+        return replace(node, status="malformed", detail=detail)
+    return None
+
+
+def _projectAssemblyNode(
+    node: HistoryNode, run: AssemblyRun, isRunPersisted: bool,
 ) -> tuple[HistoryNode, tuple[SequenceRevision, ...]]:
     reference = node.reference
     assert reference is not None
-    if isinstance(run, AssemblyRun):
-        node = replace(
-            node, operation="assembly", engineVersion=str(run.engineVersion),
-            createdAt=run.createdAt, settings=_describeRun(run),
-        )
-        if run.status == "unsupported":
-            detail = "The recorded operation was unsupported and has no verified product."
-            return replace(node, status="unsupported", detail=detail), ()
-        if run.status != "completed" or run.product is None:
-            detail = f"The recorded operation has status {run.status!r} and has no completed product."
-            return replace(node, status="malformed", detail=detail), ()
-        if run.outputKey != reference.outputKey:
-            detail = f"The operation does not resolve to one output with key {reference.outputKey!r}."
-            return replace(node, status="malformed", detail=detail), ()
-        try:
-            if run.operationId != reference.operationId or not matchesRecordedProduct(
-                node.revision, run.product,
-            ):
-                raise ValueError("The revision differs from the recorded output snapshot.")
-            inputs = _assemblyInputs(run)
-        except (TypeError, ValueError) as error:
-            return replace(node, status="malformed", detail=str(error)), ()
-        detail = "Stored project evidence." if isRunPersisted else "Session evidence."
-        return replace(
-            node, status="recorded", detail=detail, inputs=inputs,
-            candidateRevisionId=run.product.revisionId,
-            originOffset=run.originOffset, junctions=run.junctions,
-        ), tuple(spec.inputRevision for spec in run.plan.occurrences)
+    node = replace(
+        node, operation="assembly", engineVersion=str(run.engineVersion),
+        createdAt=run.createdAt, settings=_describeRun(run),
+        operationSummary=_assemblySummary(run),
+        targetTopology=run.plan.targetTopology,
+        notes=run.warnings,
+    )
+    if invalid := _validateRunOutputStatus(
+        node, run.status,
+        hasCompletedProduct=(run.product is not None),
+        actualOutputKey=run.outputKey,
+        expectedOutputKey=reference.outputKey,
+    ):
+        return invalid, ()
+    assert run.product is not None
+    try:
+        if run.operationId != reference.operationId or not matchesRecordedProduct(
+            node.revision, run.product,
+        ):
+            raise ValueError("The revision differs from the recorded output snapshot.")
+        if run.plan.targetTopology == "linear" and run.originOffset != 0:
+            raise ValueError("A linear assembly run must have originOffset == 0.")
+        inputs = _assemblyInputs(run)
+    except (TypeError, ValueError) as error:
+        return replace(node, status="malformed", detail=str(error)), ()
+    detail = "Stored project evidence." if isRunPersisted else "Session evidence."
+    return replace(
+        node, status="recorded", detail=detail, inputs=inputs,
+        candidateRevisionId=run.product.revisionId,
+        originOffset=run.originOffset, junctions=run.junctions,
+    ), tuple(spec.inputRevision for spec in run.plan.occurrences)
 
+
+def _projectDigestOrPcrNode(
+    node: HistoryNode, run: RestrictionDigest | PcrRun, isRunPersisted: bool,
+) -> tuple[HistoryNode, tuple[SequenceRevision, ...]]:
+    reference = node.reference
+    assert reference is not None
     isDigest = isinstance(run, RestrictionDigest)
+    summary = " + ".join(enzyme.name for enzyme in run.enzymes) if isDigest else _pcrSummary(run)
     node = replace(
         node, operation="digest" if isDigest else "pcr", engineVersion=run.engineVersion,
         createdAt=run.createdAt, settings=_describeRun(run),
+        operationSummary=summary,
+        pcrEndMode=None if isDigest else run.settings.endMode,
+        notes=() if isDigest else run.warnings,
     )
-    if run.status == "unsupported":
-        detail = "The recorded operation was unsupported and has no verified product."
-        return replace(node, status="unsupported", detail=detail), ()
-    if run.status != "completed":
-        detail = f"The recorded operation has status {run.status!r} and has no completed product."
-        return replace(node, status="malformed", detail=detail), ()
+    if invalid := _validateRunOutputStatus(node, run.status):
+        return invalid, ()
     products = run.fragments if isDigest else run.products
     outputs = [product for product in products if product.outputKey == reference.outputKey]
     if len(outputs) != 1:
@@ -219,16 +335,35 @@ def _projectNode(
         if isinstance(run, RestrictionDigest):
             assert isinstance(product, DNAFragment)
             inputs = _digestInput(run, product)
+            extraSettings = ()
+            if product.leftEnd is not None and product.rightEnd is not None:
+                extraSettings = (
+                    ("Left end", formatFragmentEndText(product.leftEnd)),
+                    ("Right end", formatFragmentEndText(product.rightEnd)),
+                )
+            settings = (*node.settings, *extraSettings)
+            notes = product.warnings
         else:
             assert isinstance(product, PcrProduct)
             inputs = _pcrInputs(run, product)
+            settings = node.settings
+            notes = tuple(dict.fromkeys((*run.warnings, *product.warnings)))
     except (TypeError, ValueError) as error:
         return replace(node, status="malformed", detail=str(error)), ()
     detail = "Stored project evidence." if isRunPersisted else "Session evidence."
     return replace(
         node, status="recorded", detail=detail, inputs=inputs,
         candidateRevisionId=product.revision.revisionId,
+        settings=settings, notes=notes,
     ), (run.template,)
+
+
+def _projectNode(
+    node: HistoryNode, run: RecordedRun, isRunPersisted: bool,
+) -> tuple[HistoryNode, tuple[SequenceRevision, ...]]:
+    if isinstance(run, AssemblyRun):
+        return _projectAssemblyNode(node, run, isRunPersisted)
+    return _projectDigestOrPcrNode(node, run, isRunPersisted)
 
 
 def _inspectAnnotation(
@@ -264,7 +399,9 @@ def _inspectAnnotation(
     )
     return replace(
         node, reference=None, status="recorded", operation="name" if nameOnly else "annotation",
-        inputs=(source,), detail="The DNA or residue sequence is unchanged.", checkStoredEvidence=storedStep,
+        inputs=(source,), detail="The DNA or residue sequence is unchanged.",
+        operationSummary=_annotationSummary(parent, revision, nameOnly),
+        checkStoredEvidence=storedStep,
     ), (parent,)
 
 
@@ -321,7 +458,7 @@ def _verifyStoredEvidence(
 ) -> None:
     """Recheck the displayed project relationships before using them for navigation or export."""
     def checkpoint() -> None:
-        _checkCancellation(isCanceled)
+        checkCancellation(isCanceled)
 
     for node in history.nodes:
         checkpoint()
@@ -348,7 +485,7 @@ def resolveHistory(
     branch. Cancellation raises HistoryCanceled without returning a partial view.
     """
     def checkpoint() -> None:
-        _checkCancellation(isCanceled)
+        checkCancellation(isCanceled)
 
     rootRevisionId = revision.revisionId
     sessionRuns = {run.operationId: run for run in runs}

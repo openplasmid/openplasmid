@@ -1,7 +1,7 @@
 # OpenPlasmid Licensing, Terms of Use, Updates & Privacy
 
 - **Python scientific engine & open catalogues (this repository):** Open-source software licensed under the **[BSD 3-Clause License](../LICENSE)**.
-- **OpenPlasmid Desktop installers (macOS `arm64` / `x86_64` and Windows `x64`):** Permanently free (`$0`) for students, academic groups, non-profits, and commercial R&D under the [Terms of Use](installation/TERMS.md) — no account, registration, or license key required.
+- **OpenPlasmid Desktop installers (macOS `arm64` / `x86_64` and Windows `x64`):** Free for students, academic groups, non-profits, and commercial R&D under the [Terms of Use](installation/TERMS.md) — no account, registration, or license key required.
 
 All software and reference catalogues are provided **"AS IS"** without warranty under the [Terms of Use](installation/TERMS.md).
 

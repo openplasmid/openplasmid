@@ -5,7 +5,7 @@ Use ``openplasmid.io.formats`` to read and export immutable sequence revisions,
 ``openplasmid.rendering`` for plasmid map, gel, and alignment figures, and
 ``openplasmid.storage`` / ``openplasmid.application`` for local SQLite projects.
 
-Free ($0) compiled OpenPlasmid Desktop installers for macOS and Windows are distributed
+Free compiled OpenPlasmid Desktop installers for macOS and Windows are distributed
 at https://openplasmid.org/download/ and https://github.com/openplasmid/openplasmid/releases.
 """
 

@@ -383,6 +383,8 @@ def _collectMismatchBindings(
         seedLen = min(settings.minSeedBp, qLen)
         if seedLen < 1 or seedLen > length:
             continue
+        if circular and qLen > length and not settings.autoSplitTail:
+            continue
         seedPlus = query[-seedLen:]
         seedHasDegenerate = bool(set(seedPlus) - DEFINITE_DNA_BASES)
         for strand in (1, -1):
@@ -402,8 +404,9 @@ def _collectMismatchBindings(
                     # Extract up to qLen bases ending at seedStart + seedLen.
                     endPos = seedStart + seedLen
                     if circular:
-                        window = "".join(sequence[(endPos - qLen + k) % length] for k in range(qLen))
-                        availQuery = query
+                        availLen = min(qLen, length)
+                        window = "".join(sequence[(endPos - availLen + k) % length] for k in range(availLen))
+                        availQuery = query[qLen - availLen:]
                     else:
                         availLen = min(qLen, endPos)
                         if availLen < seedLen:
@@ -445,9 +448,10 @@ def _collectMismatchBindings(
                 for seedStart in candidateStarts:
                     checkpoint()
                     if circular:
-                        rawWindow = "".join(sequence[(seedStart + k) % length] for k in range(qLen))
+                        availLen = min(qLen, length)
+                        rawWindow = "".join(sequence[(seedStart + k) % length] for k in range(availLen))
                         window = reverseComplementBases(rawWindow, "DNA")
-                        availQuery = query
+                        availQuery = query[qLen - availLen:]
                     else:
                         availLen = min(qLen, length - seedStart)
                         if availLen < seedLen:

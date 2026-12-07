@@ -1,4 +1,4 @@
-"""Encode circular assembly runs independently from the engine and revision payloads."""
+"""Encode circular and linear assembly runs independently from the engine and revision payloads."""
 
 from __future__ import annotations
 
@@ -265,7 +265,7 @@ def _validateCompletedRun(run: AssemblyRun) -> None:
     expectedReference = OutputReference(run.operationId, run.outputKey)
     if (
         product.outputReference != expectedReference
-        or product.topology != "circular"
+        or product.topology != run.plan.targetTopology
         or product.sourceArtifactId is not None
     ):
         raise ValueError("The assembled product revision has invalid provenance or topology.")

@@ -15,6 +15,7 @@ from openplasmid.operations.assembly import (
     AssemblyPlan,
     AssemblyRole,
     AssemblySlotInput,
+    AssemblyTargetTopology,
     JunctionEvaluation,
     areOrientedEndsCompatible,
     evaluateAssemblyInputs,
@@ -127,15 +128,28 @@ class AssemblyOccurrence:
 
 
 class AssemblySession:
-    """Maintain one backbone and an ordered list of insert slots in memory."""
+    """Maintain one primary slot and an ordered list of insert slots in memory."""
 
     def __init__(self) -> None:
+        self._targetTopology: AssemblyTargetTopology = "circular"
         self._backbone = self._emptySlot()
         self._inserts = [self._emptySlot()]
 
     @staticmethod
     def _emptySlot() -> AssemblyOccurrence:
         return AssemblyOccurrence(uuid4().hex)
+
+    @property
+    def targetTopology(self) -> AssemblyTargetTopology:
+        return self._targetTopology
+
+    def setTargetTopology(self, topology: AssemblyTargetTopology) -> None:
+        """Switch between circular and linear assembly topology."""
+        if topology not in ("circular", "linear"):
+            raise ValueError("Assembly targetTopology must be 'circular' or 'linear'.")
+        self._targetTopology = topology
+        if topology == "linear" and not self._inserts:
+            self._inserts.append(self._emptySlot())
 
     @property
     def backbone(self) -> AssemblyOccurrence:
@@ -151,8 +165,15 @@ class AssemblySession:
 
     @property
     def plannedJunctions(self) -> tuple[tuple[AssemblyOccurrence, AssemblyOccurrence], ...]:
-        """List adjacent slots in circular order, including empty slots and the last-to-first pair."""
-        return tuple(pairwise((*self.occurrences, self.backbone)))
+        """List adjacent slots in planned topology order, including empty slots."""
+        occurrences = self.occurrences
+        if self._targetTopology == "circular":
+            if len(occurrences) == 1:
+                return ((occurrences[0], occurrences[0]),)
+            return tuple(pairwise((*occurrences, self.backbone)))
+        if len(occurrences) < 2:
+            return ()
+        return tuple(pairwise(occurrences))
 
     def assign(self, source: AssemblySource, occurrenceId: str | None) -> AssemblyOccurrence:
         """Pin a source in an existing slot, or append a new insert when ID is absent."""
@@ -164,13 +185,17 @@ class AssemblySession:
         self._replaceOccurrence(occurrence)
         return occurrence
 
+    def moveInsert(self, occurrenceId: str, destinationIndex: int) -> None:
+        """Move an insert to a zero-based destination index in the insert list."""
+        index = self._insertIndex(occurrenceId)
+        if not 0 <= destinationIndex < len(self._inserts):
+            raise ValueError("The destination must be within the current insert list.")
+        self._inserts.insert(destinationIndex, self._inserts.pop(index))
+
     def reorder(self, occurrenceId: str, offset: int) -> None:
         """Move an insert relative to its current position."""
         index = self._insertIndex(occurrenceId)
-        destination = index + offset
-        if not 0 <= destination < len(self._inserts):
-            raise ValueError("The destination must be within the current insert list.")
-        self._inserts.insert(destination, self._inserts.pop(index))
+        self.moveInsert(occurrenceId, index + offset)
 
     def flip(self, occurrenceId: str) -> None:
         """Reverse a pinned orientation choice while preserving its recorded input."""
@@ -182,13 +207,42 @@ class AssemblySession:
         orientation = "reverse" if occurrence.orientation == "forward" else "forward"
         self._replaceOccurrence(replace(occurrence, orientation=orientation))
 
+    def applyOrientations(self, orientations: tuple[AssemblyOrientation, ...]) -> None:
+        """Apply an orientation tuple across all staged occurrences."""
+        occurrences = self.occurrences
+        if len(orientations) != len(occurrences):
+            raise ValueError("Orientation count must match the staged occurrences.")
+        if any(ori not in ("forward", "reverse") for ori in orientations):
+            raise ValueError("Each orientation must be 'forward' or 'reverse'.")
+        for occ, ori in zip(occurrences, orientations, strict=True):
+            if occ.source is None and ori != occ.orientation:
+                raise ValueError("Choose a source before setting its orientation.")
+        self._backbone = replace(self._backbone, orientation=orientations[0])
+        self._inserts = [
+            replace(occ, orientation=ori)
+            for occ, ori in zip(self._inserts, orientations[1:], strict=True)
+        ]
+
+    def setSelfLigation(self, enabled: bool) -> None:
+        """Toggle single-fragment circular self-ligation mode."""
+        if enabled:
+            if self._targetTopology != "circular" or self._backbone.source is None:
+                raise ValueError(
+                    "Self-ligation requires circular topology with an assigned backbone."
+                )
+            self._inserts = []
+        elif not self._inserts:
+            self._inserts.append(self._emptySlot())
+
     def remove(self, occurrenceId: str) -> None:
         """Remove an insert or release the backbone pin."""
         if occurrenceId == self._backbone.occurrenceId:
             self._backbone = self._emptySlot()
+            if not self._inserts:
+                self._inserts.append(self._emptySlot())
             return
         self._inserts.pop(self._insertIndex(occurrenceId))
-        if not self._inserts:
+        if not self._inserts and (self._targetTopology != "circular" or self._backbone.source is None):
             self._inserts.append(self._emptySlot())
 
     def replaceArrangement(self, inserts: tuple[AssemblyOccurrence, ...]) -> None:
@@ -202,8 +256,23 @@ class AssemblySession:
             raise ValueError("Rearranged inserts must keep the exact staged insert slots.")
         self._inserts = list(inserts)
 
-    def clear(self) -> None:
-        """Release all pins and return to the two empty starting roles."""
+    def replaceLinearArrangement(self, occurrences: tuple[AssemblyOccurrence, ...]) -> None:
+        """Replace full slot order and orientations for linear assembly while keeping IDs and sources."""
+        existingById = {item.occurrenceId: item for item in self.occurrences}
+        if (
+            len(occurrences) != len(existingById)
+            or len(occurrences) < 2
+            or {item.occurrenceId for item in occurrences} != set(existingById)
+            or any(item.source != existingById[item.occurrenceId].source for item in occurrences)
+        ):
+            raise ValueError("Rearranged linear occurrences must keep the exact staged slots.")
+        self._backbone = occurrences[0]
+        self._inserts = list(occurrences[1:])
+
+    def clear(self, *, preserveTopology: bool = False) -> None:
+        """Release all pins and return to two empty starting roles (optionally keeping topology)."""
+        if not preserveTopology:
+            self._targetTopology = "circular"
         self._backbone = self._emptySlot()
         self._inserts = [self._emptySlot()]
 
@@ -231,14 +300,18 @@ def sessionSlotInputs(session: AssemblySession) -> tuple[AssemblySlotInput, ...]
 
 
 def evaluateSessionJunctions(session: AssemblySession) -> tuple[JunctionEvaluation, ...]:
-    """Evaluate live circular junctions directly from an AssemblySession, including empty slots."""
-    return evaluateAssemblyInputs(sessionSlotInputs(session))
+    """Evaluate live junctions directly from an AssemblySession, including empty slots."""
+    return evaluateAssemblyInputs(
+        sessionSlotInputs(session),
+        targetTopology=session.targetTopology,
+    )
 
 
 def buildPlanFromSession(session: AssemblySession) -> AssemblyPlan | None:
     """Convert a fully occupied AssemblySession into an AssemblyPlan, or None if incomplete."""
     occurrences = session.occurrences
-    if len(occurrences) < 2 or any(item.source is None for item in occurrences):
+    minCount = 1 if session.targetTopology == "circular" else 2
+    if len(occurrences) < minCount or any(item.source is None for item in occurrences):
         return None
     specs = []
     for index, occurrence in enumerate(occurrences):
@@ -257,20 +330,68 @@ def buildPlanFromSession(session: AssemblySession) -> AssemblyPlan | None:
             outputReference=source.outputReference,
             sourceOriginOffsets=originOffsets,
         ))
-    return AssemblyPlan(occurrences=tuple(specs))
+    return AssemblyPlan(occurrences=tuple(specs), targetTopology=session.targetTopology)
 
 
 _MAX_AUTO_ARRANGE_INSERTS = 8
 _MAX_AUTO_ARRANGE_VISITS = 50_000
 
 
-def autoArrangeInserts(session: AssemblySession) -> bool:
-    """Reorder and orient staged inserts for a compatible circular junction chain.
+def _autoArrangeLinear(session: AssemblySession) -> bool:
+    occurrences = session.occurrences
+    if (
+        not 2 <= len(occurrences) <= _MAX_AUTO_ARRANGE_INSERTS + 1
+        or any(item.source is None for item in occurrences)
+    ):
+        return False
+    if all(j.status == "compatible" for j in evaluateSessionJunctions(session)):
+        return False
+    revisions = tuple(occ.source.revision for occ in occurrences if occ.source is not None)
+    fullMask = (1 << len(occurrences)) - 1
+    chosen: list[AssemblyOccurrence] = []
+    failedStates: set[tuple[int, int, AssemblyOrientation]] = set()
+    visits = 0
 
-    Keeps the backbone slot fixed and searches permutations/orientations of up to
-    8 inserts using exact junction compatibility, memoization, and a hard visit
-    budget. Returns True only if the arrangement changed.
+    def search(
+        usedMask: int, prevIdx: int, prevRev: SequenceRevision | None, prevOri: AssemblyOrientation,
+    ) -> bool:
+        nonlocal visits
+        if usedMask == fullMask:
+            return True
+        stateKey = (usedMask, prevIdx, prevOri)
+        if stateKey in failedStates or visits >= _MAX_AUTO_ARRANGE_VISITS:
+            return False
+        visits += 1
+        for index, (occ, rev) in enumerate(zip(occurrences, revisions, strict=True)):
+            bit = 1 << index
+            if usedMask & bit:
+                continue
+            for orientation in ("forward", "reverse"):
+                if prevRev is None or areOrientedEndsCompatible(prevRev, prevOri, rev, orientation):
+                    chosen.append(replace(occ, orientation=orientation))
+                    if search(usedMask | bit, index, rev, orientation):
+                        return True
+                    chosen.pop()
+                    if visits >= _MAX_AUTO_ARRANGE_VISITS:
+                        return False
+        failedStates.add(stateKey)
+        return False
+
+    if not search(0, -1, None, "forward"):
+        return False
+    session.replaceLinearArrangement(tuple(chosen))
+    return True
+
+
+def autoArrangeInserts(session: AssemblySession) -> bool:
+    """Reorder and orient staged fragments for a compatible junction chain.
+
+    In circular mode, keeps the backbone slot fixed and searches permutations and
+    orientations of up to 8 inserts. In linear mode, searches permutations and
+    orientations across all staged fragments. Returns True only if the arrangement changed.
     """
+    if session.targetTopology == "linear":
+        return _autoArrangeLinear(session)
     backbone = session.backbone
     inserts = session.inserts
     if (

@@ -1,4 +1,4 @@
-"""Commit and reopen circular DNA assembly runs with atomic multi-parent provenance."""
+"""Commit and reopen circular and linear DNA assembly runs with atomic multi-parent provenance."""
 
 from __future__ import annotations
 
@@ -88,7 +88,7 @@ def verifyAssemblyRunEvidence(result: AssemblyRun, *, requireCompleted: bool = T
 
 @dataclass(frozen=True, slots=True, init=False)
 class CertifiedAssemblyRun:
-    """A completed circular assembly run verified offline with rebuildAssemblyRun."""
+    """A completed assembly run verified offline with rebuildAssemblyRun."""
 
     result: AssemblyRun
 
@@ -250,7 +250,7 @@ class _CertifiedAssemblySave:
 
 
 class ProjectAssemblyMixin:
-    """Persist and reopen circular DNA assembly runs and their multi-parent provenance."""
+    """Persist and reopen DNA assembly runs and their multi-parent provenance."""
 
     def registerAssemblyRun(
         self: ProjectStoreProtocol,
@@ -266,7 +266,7 @@ class ProjectAssemblyMixin:
         ancestorAnnotations: tuple[AnnotationEvidence, ...] = (),
         timeout: float = 30.0,
     ) -> AssemblyRun:
-        """Atomically commit a certified assembly run and its exact named circular product.
+        """Atomically commit a certified assembly run and its exact named product.
 
         Every pinned input revision (and its generating preparation run, if any) must
         already exist in the project with an identical snapshot, or be supplied via
@@ -318,7 +318,7 @@ class ProjectAssemblyMixin:
         if requestId is not None:
             self._validateRequestId(requestId)
         if result.status != "completed" or result.product is None:
-            raise ProjectError("Only completed assembly runs with a circular product can be saved.")
+            raise ProjectError("Only completed assembly runs with an assembled product can be saved.")
 
         if certification is not None:
             if type(certification) is not CertifiedAssemblyRun or certification.result is not result:
@@ -337,8 +337,8 @@ class ProjectAssemblyMixin:
         product = result.product
         assert product is not None
         expectedReference = OutputReference(result.operationId, result.outputKey)
-        if product.outputReference != expectedReference or product.topology != "circular":
-            raise ProjectError("The assembled product must be circular with its exact output reference.")
+        if product.outputReference != expectedReference or product.topology != result.plan.targetTopology:
+            raise ProjectError("The assembled product must match the plan topology with its exact output reference.")
 
         try:
             payload = encodeAssemblyRun(result)

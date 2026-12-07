@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import groupby
 
@@ -80,8 +81,11 @@ def _extractRegion(sequence: str, start: int, end: int, *, circular: bool) -> st
 
 def _singlePrimerScore(
     sequence: str, options: PrimerDesignOptions, template: SequenceRevision, *,
-    role: str,
+    role: str, isCanceled: Callable[[], bool] | None = None,
 ) -> tuple[float, float, tuple[str, ...]] | None:
+    canceled = isCanceled if isCanceled is not None else (lambda: False)
+    if canceled():
+        return None
     if set(sequence) - DEFINITE_DNA_BASES:
         return None
     entry = PrimerEntry(role, sequence, "")
@@ -113,7 +117,9 @@ def _singlePrimerScore(
     # Evaluate hairpin and self-dimer on the candidate oligo.
     partner = PrimerEntry("Reverse" if role == "Forward" else "Forward", "ACGTACGTACGTACGTAC", "")
     pairArgs = (entry, partner) if role == "Forward" else (partner, entry)
-    checks = assessPrimerStructures(*pairArgs, options.chemistry)
+    checks = assessPrimerStructures(*pairArgs, options.chemistry, isCanceled=canceled)
+    if canceled():
+        return None
     hp, sd = (checks[0], checks[1]) if role == "Forward" else (checks[2], checks[3])
     if hp.predicted:
         penalty += 8.0
@@ -127,10 +133,16 @@ def _singlePrimerScore(
     # Check whole-template uniqueness (exact + near-match off-target binding).
     rev = PrimerRevision(role, sequence)
     exactPreview = previewPrimerBindings(template, rev, PcrSettings(chemistry=options.chemistry))
+    if canceled():
+        return None
     if len(exactPreview.sites) != 1:
         penalty += 25.0 * abs(len(exactPreview.sites) - 1)
         warnings.append(f"{role} has {len(exactPreview.sites)} exact template sites.")
-    nearSites = findNearMatchOffTargetSites(template, rev, PcrSettings(chemistry=options.chemistry))
+    nearSites = findNearMatchOffTargetSites(
+        template, rev, PcrSettings(chemistry=options.chemistry), isCanceled=canceled,
+    )
+    if canceled():
+        return None
     if nearSites:
         penalty += 5.0 * min(len(nearSites), 4)
         warnings.append(f"{role} has {len(nearSites)} near-match off-target site(s).")
@@ -142,6 +154,7 @@ def designPcrPrimers(
     template: SequenceRevision, targetStart: int, targetEnd: int, *,
     options: PrimerDesignOptions | None = None,
     forwardName: str = "Forward", reverseName: str = "Reverse",
+    isCanceled: Callable[[], bool] | None = None,
 ) -> tuple[DesignedPrimerPair, ...]:
     """Design ranked forward/reverse PCR primer pairs flanking ``[targetStart, targetEnd)``."""
     opts = options if options is not None else PrimerDesignOptions()
@@ -157,12 +170,18 @@ def designPcrPrimers(
     revCandidates: list[tuple[float, str, float, tuple[str, ...]]] = []
     maxLen = min(opts.maxLength, len(region))
     for length in range(opts.minLength, maxLen + 1):
+        if isCanceled is not None and isCanceled():
+            return ()
         fwdSeq = region[:length]
-        scoredFwd = _singlePrimerScore(fwdSeq, opts, template, role="Forward")
+        scoredFwd = _singlePrimerScore(fwdSeq, opts, template, role="Forward", isCanceled=isCanceled)
+        if isCanceled is not None and isCanceled():
+            return ()
         if scoredFwd is not None:
             fwdCandidates.append((scoredFwd[0], fwdSeq, scoredFwd[1], scoredFwd[2]))
         revSeq = reverseComplementBases(region[-length:], "DNA")
-        scoredRev = _singlePrimerScore(revSeq, opts, template, role="Reverse")
+        scoredRev = _singlePrimerScore(revSeq, opts, template, role="Reverse", isCanceled=isCanceled)
+        if isCanceled is not None and isCanceled():
+            return ()
         if scoredRev is not None:
             revCandidates.append((scoredRev[0], revSeq, scoredRev[1], scoredRev[2]))
 
@@ -171,9 +190,12 @@ def designPcrPrimers(
     topFwd = fwdCandidates[:8]
     topRev = revCandidates[:8]
 
+    canceled = isCanceled if isCanceled is not None else (lambda: False)
     pairs: list[DesignedPrimerPair] = []
     for fPen, fSeq, fTm, fWarn in topFwd:
         for rPen, rSeq, rTm, rWarn in topRev:
+            if canceled():
+                return ()
             tmDiff = abs(fTm - rTm)
             pairPenalty = fPen + rPen + tmDiff * 2.5
             warnings = list(fWarn) + list(rWarn)
@@ -182,7 +204,10 @@ def designPcrPrimers(
                 warnings.append(f"Primer ΔTm ({tmDiff:.1f} °C) exceeds {opts.maxTmDiffC:.1f} °C.")
             het = assessPrimerStructures(
                 PrimerEntry("Forward", fSeq, ""), PrimerEntry("Reverse", rSeq, ""), opts.chemistry,
+                isCanceled=canceled,
             )[-1]
+            if canceled():
+                return ()
             if het.predicted:
                 pairPenalty += 18.0 if het.threePrimeExtendable else 9.0
                 warnings.append(
@@ -317,6 +342,10 @@ def buildGoldenGateTails(
         if len(enzyme.cleavagePairs) != 1:
             raise ValueError(f"{enzyme.name} uses multiple cleavage pairs incompatible with single-cut Golden Gate tails.")
         firstPair = enzyme.cleavagePairs[0]
+        if firstPair.topOffset >= firstPair.bottomOffset:
+            raise ValueError(
+                f"{enzyme.name} leaves a 3′ or blunt cut; Golden Gate 5′-tail design requires a 5′-overhang Type IIS enzyme."
+            )
         minCut = min(firstPair.topOffset, firstPair.bottomOffset)
         if minCut < len(motif):
             raise ValueError(

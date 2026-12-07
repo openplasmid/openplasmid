@@ -199,7 +199,7 @@ class MapFigureSource:
     def scene(
         self, width: int, height: int | None, *, native: bool = False,
         hoveredFeatureId: str | None = None, focusedSite: RecognitionSite | None = None,
-        inspector: bool = False, embeddedLinear: bool = False,
+        inspector: bool = False, embeddedLinear: bool = False, showTitle: bool = True,
     ) -> MapScene:
         """Project the map for a viewport, optionally omitting standalone linear map labels."""
         if self.isCircular:
@@ -212,7 +212,9 @@ class MapFigureSource:
                     else 580 / 760
                 )
                 height = max(280, round(width * ratio))
-            return _circularScene(self, width, height, hoveredFeatureId, focusedSite, inspector, native)
+            return _circularScene(
+                self, width, height, hoveredFeatureId, focusedSite, inspector, native, showTitle=showTitle,
+            )
         return _linearScene(
             self, width, height, native, hoveredFeatureId, focusedSite, inspector, embeddedLinear,
         )
@@ -508,9 +510,10 @@ def _circularCallouts(
 def _circularScene(
     source: MapFigureSource, width: int, height: int,
     hoveredFeatureId: str | None, focusedSite: RecognitionSite | None, inspector: bool, native: bool,
+    *, showTitle: bool = True,
 ) -> MapScene:
     scale = circularBaseRadius(width, height) / circularBaseRadius(source.viewportWidth, source.viewportHeight)
-    miniature = width < 460 and height < 280
+    miniature = not showTitle or (width < 460 and height < 280)
     showIntervals = width >= 540 and height >= 360 and not source.denseLabels and source.zoom <= 1.05
     footer = (64 if showIntervals else 52) if source.restrictionSites else (40 if showIntervals else 32)
     features = source.visibleFeatures
@@ -556,7 +559,7 @@ def _circularScene(
         source, shapes, width=width, height=height, circular=layout, focusedSite=focusedSite, native=native,
     )
 
-    titleBounds = _circularTitle(source, layout, shapes, miniature=miniature)
+    titleBounds = _circularTitle(source, layout, shapes, miniature=miniature) if showTitle else (0.0, 0.0, 0.0, 0.0)
     if not miniature:
         _restrictionLegend(source, shapes, width, height - 31)
     selection = _selectionSummaryLabel(source.selection, source.revision, source.unit)

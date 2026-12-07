@@ -11,7 +11,7 @@ from openplasmid.application.pcr_session import AssemblyPcrInput
 from openplasmid.domain.sequence import SequenceRevision
 from openplasmid.io.digestion import SavedDigestion
 from openplasmid.io.formats import SequenceImportResult
-from openplasmid.operations.assembly import AssemblyRun, assembleCircularPlan
+from openplasmid.operations.assembly import AssemblyRun, assemblePlan
 from openplasmid.operations.gel import GelViewSettings
 from openplasmid.operations.pcr import PcrRun
 from openplasmid.operations.restriction import RestrictionDigest
@@ -238,7 +238,7 @@ def commitAssemblyRun(
         if anySnapshotMatchesCapture(capture, snapshots)
     )
 
-    namedRun = assembleCircularPlan(
+    namedRun = assemblePlan(
         run.plan,
         name=cleanName,
         operationId=str(uuid5(NAMESPACE_URL, f"openplasmid:assembly-save:{requestId}")),
