@@ -16,6 +16,10 @@ DATA-NOTICES.md text eol=lf
 SB2CL-LICENSE.txt text eol=lf
 TESELAGEN-LICENSE.txt text eol=lf
 
+# Deposited and gallery GenBank records retain their byte-exact source fingerprints.
+/databases/plasmids/**/*.gb -text
+/databases/references/*.gb -text
+
 # Binary assets and databases.
 *.sqlite3 binary
 *.icns binary

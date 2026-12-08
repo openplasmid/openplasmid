@@ -78,12 +78,17 @@ def designSiteDirectedMutagenesis(
         raise ValueError("Replacement sequence must contain only A, C, G, and T.")
     if start == end and not rep:
         raise ValueError("Specify either a nonempty span to delete/substitute or a nonempty insertion.")
+    remaining = n - (end - start)
+    if remaining <= 0:
+        raise ValueError("Cannot delete the entire circular plasmid.")
 
     conditions = chemistry if chemistry is not None else PrimerChemistry()
     mutantSequence = seq[:start] + rep + seq[end:]
     warnings: list[str] = []
 
     if mode == "q5_back_to_back":
+        if remaining < 15:
+            raise ValueError("At least 15 bp of unaltered plasmid backbone is required to anchor Q5 primers.")
         # Forward primer binds immediately at `end` (3' annealing core) and carries mutation as 5' tail.
         # Reverse primer sits flush back-to-back immediately upstream of `start`.
         # Split long insertions (> 20 bp) evenly across both primers' 5' tails.
@@ -94,8 +99,9 @@ def designSiteDirectedMutagenesis(
         else:
             fwdTail = rep
             revTail = ""
-        rightWindow = _circularSlice(seq, end, min(40, n))
-        leftWindow = _circularSlice(seq, (start - min(40, n)) % n, min(40, n))
+        flankLen = min(40, remaining)
+        rightWindow = _circularSlice(seq, end, flankLen)
+        leftWindow = _circularSlice(seq, (start - flankLen) % n, flankLen)
         fwdAnneal, fwdTm = _growFlankToTm(rightWindow, targetTmC, conditions)
         revAnneal, revTm = _growFlankToTm(reverseComplementBases(leftWindow, "DNA"), targetTmC, conditions)
         forward = PrimerRevision(forwardName, fwdTail + fwdAnneal, tailLength=len(fwdTail))
@@ -114,8 +120,10 @@ def designSiteDirectedMutagenesis(
         )
 
     if mode == "quikchange_overlapping":
+        if remaining < 12:
+            raise ValueError("At least 12 bp of unaltered plasmid backbone is required to anchor QuikChange primers.")
         # Complementary overlapping primers centered on the edit with Tm-targeted wild-type arms.
-        maxFlank = min(25, n)
+        maxFlank = min(25, remaining)
         minFlank = min(12, maxFlank)
         rightArm, fwdTm = _growFlankToTm(
             _circularSlice(seq, end, maxFlank), targetTmC, conditions,

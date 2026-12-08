@@ -178,12 +178,22 @@ class AssemblySession:
     def assign(self, source: AssemblySource, occurrenceId: str | None) -> AssemblyOccurrence:
         """Pin a source in an existing slot, or append a new insert when ID is absent."""
         if occurrenceId is None:
+            if len(self.occurrences) >= 9:
+                raise ValueError("An Assembly plan supports at most 9 fragments.")
             occurrence = replace(self._emptySlot(), source=source)
             self._inserts.append(occurrence)
             return occurrence
         occurrence = AssemblyOccurrence(occurrenceId, source)
         self._replaceOccurrence(occurrence)
         return occurrence
+
+    def addEmptySlot(self) -> AssemblyOccurrence:
+        """Append a new empty insert/fragment slot (up to 9 total)."""
+        if len(self.occurrences) >= 9:
+            raise ValueError("An Assembly plan supports at most 9 fragments.")
+        slot = self._emptySlot()
+        self._inserts.append(slot)
+        return slot
 
     def moveInsert(self, occurrenceId: str, destinationIndex: int) -> None:
         """Move an insert to a zero-based destination index in the insert list."""

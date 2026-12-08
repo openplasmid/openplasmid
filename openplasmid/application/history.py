@@ -460,6 +460,18 @@ def _verifyStoredEvidence(
     def checkpoint() -> None:
         checkCancellation(isCanceled)
 
+    if project is not None:
+        roots = tuple(node.revision.revisionId for node in history.nodes if node.isPersisted and node.canOpenSnapshot)
+        current = project.gibsonRecordGraph(roots) if roots else {}
+        expected = {
+            child.revisionId: tuple(parent.revisionId for parent in parents)
+            for child, parents in history.gibsonPedigree
+        }
+        if {key: record.parentRevisionIds for key, record in current.items()} != expected:
+            raise HistoryEvidenceChanged("Reported Gibson parentage changed. Refresh History.")
+        if expected:
+            project.verifyRevisionSnapshots(tuple(history.gibsonSnapshots().values()))
+
     for node in history.nodes:
         checkpoint()
         if not node.checkStoredEvidence:
@@ -541,4 +553,14 @@ def resolveHistory(
             ordered.append(node)
 
     checkpoint()
-    return RecordedHistory(rootRevisionId, tuple(ordered), _verifier=_verifyStoredEvidence)
+    snapshots = {node.revision.revisionId: node.revision for node in ordered if node.isPersisted and node.canOpenSnapshot}
+    pedigree = []
+    if project is not None and snapshots:
+        records = project.gibsonRecordGraph(tuple(snapshots))
+        for childId, record in records.items():
+            for revisionId in (childId, *record.parentRevisionIds):
+                checkpoint()
+                if revisionId not in snapshots:
+                    snapshots[revisionId] = project.getRevision(revisionId)
+            pedigree.append((snapshots[childId], tuple(snapshots[key] for key in record.parentRevisionIds)))
+    return RecordedHistory(rootRevisionId, tuple(ordered), _verifier=_verifyStoredEvidence, gibsonPedigree=tuple(pedigree))

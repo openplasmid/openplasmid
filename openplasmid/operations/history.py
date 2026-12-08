@@ -17,6 +17,7 @@ HistoryStatus = Literal["source", "recorded", "missing", "malformed", "cycle", "
 HistoryOperation = Literal["digest", "pcr", "assembly", "annotation", "name"]
 HistoryRole = PcrSourceRole | Literal["parent", "backbone", "insert"]
 RecordedRun = RestrictionDigest | PcrRun | AssemblyRun
+GibsonPedigree = tuple[tuple[SequenceRevision, tuple[SequenceRevision, ...]], ...]
 
 
 class HistoryCanceled(Exception):
@@ -93,6 +94,15 @@ class RecordedHistory:
     rootRevisionId: str
     nodes: tuple[HistoryNode, ...]
     _verifier: Callable[..., None] | None = field(default=None, repr=False, compare=False)
+    gibsonPedigree: GibsonPedigree = ()
+
+    def gibsonSnapshots(self) -> dict[str, SequenceRevision]:
+        """Index the named snapshots in user-reported Gibson parentage."""
+        return {
+            revision.revisionId: revision
+            for product, parents in self.gibsonPedigree
+            for revision in (product, *parents)
+        }
 
     def node(self, revisionId: str) -> HistoryNode:
         """Look up an exact sequence snapshot; raise KeyError for an absent revision."""

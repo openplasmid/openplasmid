@@ -6,7 +6,8 @@ import sqlite3
 DATABASE_FILENAME = "project.sqlite3"
 APPLICATION_ID = 0x5647454E  # VGEN
 PROJECT_TABLE_VERSION = 9
-SCHEMA_VERSION = 12
+GIBSON_SCHEMA_VERSION = 14
+SCHEMA_VERSION = GIBSON_SCHEMA_VERSION
 READABLE_SCHEMA_VERSIONS = tuple(range(1, SCHEMA_VERSION + 1))
 
 PREFERRED_NAME_COLUMN = (
@@ -21,15 +22,28 @@ CREATE TABLE IF NOT EXISTS record_translation_preferences (
 )
 """
 
-CORE_SCHEMA = f"""
-CREATE TABLE artifacts (
+_ARTIFACTS_TABLE = """
+CREATE TABLE {table} (
     artifact_id TEXT PRIMARY KEY NOT NULL,
     filename TEXT NOT NULL,
     sha256 TEXT NOT NULL CHECK (length(sha256) = 64),
     byte_count INTEGER NOT NULL CHECK (byte_count > 0),
-    format TEXT NOT NULL CHECK (format IN ('fasta', 'genbank', 'snapgene', 'text')),
+    format TEXT NOT NULL CHECK ({formats}),
     kind TEXT NOT NULL CHECK (kind IN ('original', 'export'))
-);
+)
+"""
+_ARTIFACT_FORMATS = "format IN ('fasta', 'genbank', 'snapgene', 'text')"
+ARTIFACTS_V13_MIGRATION = (
+    _ARTIFACTS_TABLE.format(
+        table="artifacts_v13", formats=f"{_ARTIFACT_FORMATS} OR (format = 'abif' AND kind = 'original')",
+    ),
+    "INSERT INTO artifacts_v13 SELECT * FROM artifacts ORDER BY rowid",
+    "DROP TABLE artifacts",
+    "ALTER TABLE artifacts_v13 RENAME TO artifacts",
+)
+
+CORE_SCHEMA = f"""
+{_ARTIFACTS_TABLE.format(table="artifacts", formats=_ARTIFACT_FORMATS)};
 CREATE TABLE records (record_id TEXT PRIMARY KEY NOT NULL, {PREFERRED_NAME_COLUMN});
 CREATE TABLE revisions (
     revision_id TEXT PRIMARY KEY NOT NULL,
@@ -262,6 +276,36 @@ ASSEMBLY_SCHEMA = (
         output_ordinal INTEGER NOT NULL CHECK (typeof(output_ordinal) = 'integer' AND output_ordinal > 0),
         PRIMARY KEY (operation_id, output_key),
         UNIQUE (operation_id, output_ordinal)
+    )""",
+)
+
+
+SEQUENCING_SCHEMA = (
+    """CREATE TABLE trace_attachments (
+        revision_id TEXT NOT NULL REFERENCES revisions(revision_id),
+        ordinal INTEGER NOT NULL CHECK (typeof(ordinal) = 'integer' AND ordinal > 0),
+        artifact_id TEXT NOT NULL REFERENCES artifacts(artifact_id),
+        source_sha256 TEXT NOT NULL CHECK (length(source_sha256) = 64),
+        trace_index INTEGER NOT NULL CHECK (typeof(trace_index) = 'integer' AND trace_index >= 0),
+        placement TEXT NOT NULL,
+        placement_sha256 TEXT NOT NULL CHECK (length(placement_sha256) = 64),
+        PRIMARY KEY (revision_id, source_sha256, trace_index),
+        UNIQUE (revision_id, ordinal)
+    )""",
+    "CREATE INDEX trace_attachments_by_source ON trace_attachments (artifact_id)",
+)
+
+
+GIBSON_SCHEMA = (
+    """CREATE TABLE gibson_records (
+        revision_id TEXT PRIMARY KEY NOT NULL REFERENCES named_records(revision_id)
+    )""",
+    """CREATE TABLE gibson_record_parents (
+        revision_id TEXT NOT NULL REFERENCES gibson_records(revision_id),
+        ordinal INTEGER NOT NULL CHECK (typeof(ordinal) = 'integer' AND ordinal >= 0),
+        parent_revision_id TEXT NOT NULL REFERENCES named_records(revision_id),
+        PRIMARY KEY (revision_id, ordinal),
+        CHECK (revision_id <> parent_revision_id)
     )""",
 )
 

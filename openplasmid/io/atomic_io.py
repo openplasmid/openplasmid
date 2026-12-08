@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import errno
 import os
 from pathlib import Path, PurePath
@@ -15,6 +15,7 @@ import time
 from typing import BinaryIO, Literal
 import warnings as parserWarnings
 
+from openplasmid.domain.chromatogram import ChromatogramTrace
 from openplasmid.domain.provenance import SourceArtifact
 from openplasmid.domain.sequence import SequenceRevision
 from openplasmid.io.file_sync import syncFile
@@ -24,13 +25,14 @@ FASTA_EXTENSIONS = (".fasta", ".fa", ".fas", ".fna", ".faa", ".frn")
 GENBANK_EXTENSIONS = (".gb", ".gbk", ".gbff", ".genbank")
 GENBANK_IMPORT_EXTENSIONS = (*GENBANK_EXTENSIONS, ".ape")
 SNAPGENE_EXTENSIONS = (".dna",)
+ABIF_EXTENSIONS = (".ab1", ".abi")
 TEXT_EXTENSIONS = (".txt",)
 MAX_FILE_BYTES = 64 * 1024 * 1024
 MAX_RECORDS = 200
 BIO_WARNING_LOCK = RLock()
 
-SequenceFormat = Literal["fasta", "genbank", "snapgene", "text"]
-SUPPORTED_SEQUENCE_FORMATS: tuple[SequenceFormat, ...] = ("fasta", "genbank", "snapgene", "text")
+SequenceFormat = Literal["fasta", "genbank", "snapgene", "text", "abif"]
+SUPPORTED_SEQUENCE_FORMATS: tuple[SequenceFormat, ...] = ("fasta", "genbank", "snapgene", "text", "abif")
 ExportFormat = Literal["genbank", "fasta", "text"]
 EXPORT_EXTENSIONS: dict[ExportFormat, tuple[str, ...]] = {
     "genbank": GENBANK_EXTENSIONS,
@@ -60,6 +62,24 @@ class SequenceImportResult:
     captureBytes: bytes
     sourceOrigin: Path | None
     interpretation: str
+    traces: tuple[ChromatogramTrace, ...] = ()
+
+    def independentCopy(self) -> "SequenceImportResult":
+        """Give the captured file and each parsed record a fresh occurrence identity."""
+        source = SourceArtifact.fromCapture(self.source.filename, self.captureBytes)
+        records = []
+        for revision in self.records:
+            # A recapture has the same content and request fingerprint as its input.
+            # Rebind source evidence to the fresh identities after registration.
+            record = revision.toSeqRecord()
+            if revision.moleculeDeclaration is None:
+                del record.annotations["molecule_type"]
+            records.append(SequenceRevision.fromSeqRecord(
+                record, moleculeType=revision.moleculeType, sourceArtifactId=source.artifactId,
+                sourceOrdinal=revision.sourceOrdinal, sourcePath=revision.sourcePath,
+                sourceFormat=revision.sourceFormat,
+            ))
+        return replace(self, source=source, records=tuple(records))
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,7 +200,10 @@ def captureSourcePaths(
 
 def fileStatVersion(info: os.stat_result) -> tuple[int, ...]:
     """Identify the observed file and its content/metadata version."""
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    # Windows lstat and fstat report different meanings for st_ctime. They
+    # both expose creation time as st_birthtime_ns.
+    identityTime = info.st_birthtime_ns if sys.platform == "win32" else info.st_ctime_ns
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, identityTime
 
 
 _WINDOWS_RETRY_DELAYS = (0.02, 0.04, 0.08, 0.12, 0.16)
@@ -205,20 +228,22 @@ def isUnsupportedLinkError(error: OSError) -> bool:
     return error.errno in _UNSUPPORTED_LINK_ERRNOS or winError in _UNSUPPORTED_LINK_WINERRORS
 
 
-def retryWindowsReplace(source: Path, destination: Path) -> None:
-    """Replace destination with source, retrying transient Windows AV/Explorer locks."""
-    if sys.platform != "win32":
-        os.replace(source, destination)
-        return
-    for delay in _WINDOWS_RETRY_DELAYS:
+def retryWindowsReplace(
+    source: Path, destination: Path, *, expectedVersion: tuple[int, ...] | None = None,
+) -> None:
+    """Recheck an approved destination before each attempt to replace a locked file."""
+    delays = iter(_WINDOWS_RETRY_DELAYS)
+    while True:
+        if expectedVersion is not None:
+            checkExportDestinationVersion(destination, expectedVersion)
         try:
             os.replace(source, destination)
             return
         except PermissionError as error:
-            if getattr(error, "winerror", None) not in _WINDOWS_SHARING_WINERRORS:
+            delay = next(delays, None)
+            if delay is None or getattr(error, "winerror", None) not in _WINDOWS_SHARING_WINERRORS:
                 raise
             time.sleep(delay)
-    os.replace(source, destination)
 
 
 def publishFileNoReplace(
@@ -242,9 +267,13 @@ def publishFileNoReplace(
             shutil.copyfileobj(reader, writer)
             syncFile(writer)
         except BaseException:
-            writer.close()
             try:
-                destination.unlink(missing_ok=True)
+                partial = os.fstat(writer.fileno())
+                try:
+                    writer.close()
+                finally:
+                    if os.path.samestat(partial, destination.lstat()):
+                        destination.unlink()
             except OSError:
                 pass
             raise
@@ -264,16 +293,40 @@ def checkExportDestinationVersion(path: Path, expected: tuple[int, ...] | None) 
         raise ExportDestinationChangedError(path)
 
 
-def publishStagedExport(stagedPath: Path, destination: Path, version: tuple[int, ...] | None) -> None:
+CAPTURE_EXPORT_VERSION = False
+ExpectedExportVersion = tuple[int, ...] | None | Literal[False]
+
+
+def captureExportDestinationVersion(
+    path: Path, expectedVersion: ExpectedExportVersion = CAPTURE_EXPORT_VERSION,
+) -> tuple[int, ...] | None:
+    """Use the caller's approved version when supplied, including approved absence."""
+    currentVersion = exportDestinationVersion(path)
+    if expectedVersion is not CAPTURE_EXPORT_VERSION and currentVersion != expectedVersion:
+        raise ExportDestinationChangedError(path)
+    return currentVersion
+
+
+def publishStagedExport(
+    stagedPath: Path, destination: Path, version: tuple[int, ...] | None, *, requireAtomic: bool = False,
+) -> None:
     """Publish a validated file on the same filesystem using the approved destination state."""
     if version is None:
         try:
-            publishFileNoReplace(stagedPath, destination, link=os.link)
+            if not requireAtomic:
+                publishFileNoReplace(stagedPath, destination, link=os.link)
+            elif sys.platform == "win32":
+                os.rename(stagedPath, destination)
+            else:
+                os.link(stagedPath, destination)
         except FileExistsError as error:
             raise ExportDestinationChangedError(destination) from error
+        except OSError as error:
+            if requireAtomic and isUnsupportedLinkError(error):
+                raise OSError(f"The destination filesystem cannot atomically create {destination.name}.") from error
+            raise
     else:
-        checkExportDestinationVersion(destination, version)
-        retryWindowsReplace(stagedPath, destination)
+        retryWindowsReplace(stagedPath, destination, expectedVersion=version)
 
 
 def resolveExportDestination(path: str | Path) -> Path:

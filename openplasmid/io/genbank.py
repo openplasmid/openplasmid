@@ -315,19 +315,21 @@ def _genbankFeatures(
 
 
 def _genbankQualifierFlags(
-    parsed: dict[str, list[str]], raw: list[tuple[str, str | None]],
+    parsed: dict[str, str | None | list[str | None]], raw: list[tuple[str, str | None]],
 ) -> None:
-    """Restore repeated valueless qualifiers suppressed by the SeqIO consumer."""
+    """Restore valueless tokens using scanner evidence and SeqIO's cleaned text."""
     byKey: dict[str, list[bool]] = {}
     for key, value in raw:
         byKey.setdefault(key, []).append(value is None)
     for key, flags in byKey.items():
-        if not any(flags[1:]):
+        if not any(flags):
             continue
-        values = iter(parsed[key])
-        parsed[key] = [
-            "" if isFlag and index else next(values) for index, isFlag in enumerate(flags)
-        ]
+        values = parsed[key]
+        if not isinstance(values, list) or len(values) != flags.count(False) + flags[0]:
+            raise ValueError(f"The parser changed the number of values for qualifier /{key}.")
+        # SeqIO inserts one empty placeholder only when the first token is a flag.
+        texts = iter(values[int(flags[0]):])
+        parsed[key] = [None if isFlag else next(texts) for isFlag in flags] if len(flags) > 1 else None
 
 
 def _genbankRecord(lines: list[str], warnings: list[str]) -> SeqRecord:
@@ -354,7 +356,10 @@ def _genbankRecord(lines: list[str], warnings: list[str]) -> SeqRecord:
     ):
         if feature.type != key or feature.location != location:
             raise ValueError(f"Feature {index}: the parser changed its key or location semantics.")
-        _genbankQualifierFlags(feature.qualifiers, qualifiers)
+        try:
+            _genbankQualifierFlags(feature.qualifiers, qualifiers)
+        except (KeyError, ValueError) as error:
+            raise ValueError(f"Feature {index}: {error}") from error
     _genbankMetadata(record, fields, links, warnings)
     for key, value in (
         ("molecule_type", declaration), ("topology", topology),
@@ -586,6 +591,9 @@ class GenbankExportWriter(GenBankWriter):
     def _write_feature_qualifier(
         self, key: str, value: str | int | None = None, quote: bool | None = None,
     ) -> None:
+        if value == "":
+            super()._write_feature_qualifier(key, value, quote=True)
+            return
         if not isinstance(value, str) or key == "translation":
             super()._write_feature_qualifier(key, value, quote)
             return
@@ -689,12 +697,12 @@ def writeGenbankRecord(
     return record.name, tuple(f"Biopython: {item.message}" for item in capturedWarnings)
 
 
-def _qualifierValues(value: object) -> tuple[str, ...]:
-    """Project the supported textual representation of a GenBank qualifier."""
+def _qualifierValues(value: object) -> tuple[str | None, ...]:
+    """Project supported GenBank text values and valueless flags for comparison."""
     values = value if isinstance(value, (list, tuple)) else (value,)
     if not values or any(type(item) not in (str, int, type(None)) for item in values):
         raise ValueError("GenBank qualifiers require nonempty lists of strings, integers or flags.")
-    return tuple("" if item is None else str(item) for item in values)
+    return tuple(None if item is None else str(item) for item in values)
 
 
 def _validateGenbankFeatures(
@@ -713,12 +721,12 @@ def _validateGenbankFeatures(
             qualifiers = [(key, _qualifierValues(value)) for key, value in before.qualifiers.items()]
         except ValueError as error:
             raise ValueError(f"GenBank feature {ordinal}: {error}") from error
-        if qualifiers != [(key, tuple(value)) for key, value in after.qualifiers.items()]:
+        if qualifiers != [(key, _qualifierValues(value)) for key, value in after.qualifiers.items()]:
             raise ValueError(
                 f"Staged GenBank export changed feature {ordinal}'s qualifiers or their order."
             )
         if prior["qualifiers"] != emitted["qualifiers"]:
-            warnings.append(f"GenBank serializes feature {ordinal} qualifier values as text lists.")
+            warnings.append(f"GenBank uses its own representation for feature {ordinal} qualifier values.")
         if before.id != after.id:
             warnings.append(f"GenBank omits feature {ordinal}'s separate identifier {before.id!r}.")
 

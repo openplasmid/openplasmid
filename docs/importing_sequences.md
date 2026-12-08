@@ -1,6 +1,26 @@
 # Import and export sequences
 
-The shared importer reads GenBank, FASTA, explicitly typed text and binary SnapGene DNA files into isolated `SequenceRevision` objects. The shared writer exports a single revision to GenBank, FASTA or plain text. Python callers and the desktop workspace use the same adapter. The desktop opens files in independent record tabs and confirms a new multi-record batch before adding it. Native projects retain captured originals and exact named revisions. [Python project API](#save-and-reopen-a-project)
+The shared importer reads GenBank, FASTA, explicitly typed text, binary SnapGene DNA and ABIF chromatogram files into isolated `SequenceRevision` objects. The shared writer exports a single revision to GenBank, FASTA or plain text. Python callers and the desktop workspace use the same adapter. The desktop opens files in independent record tabs and confirms a new multi-record batch before adding it. Native projects retain captured originals and exact named revisions. [Python project API](#save-and-reopen-a-project)
+
+Use **File → Open sequence…** to select several files, or drag them together onto the workspace. You can mix supported sequence formats. Each record opens in its own tab, and reopening a sequence reuses its existing tab. Files that need review are presented in order. Cancel stops the remaining imports and keeps the tabs already opened. If a file cannot be read, the workspace continues with the others and shows the failed filenames.
+
+The desktop launcher also accepts multiple paths, for example `openplasmid plasmid.gb reads.fasta`.
+
+## Chromatograms and read quality
+
+Open an `.ab1` or `.abi` file to inspect the calls, four channel signals and available Phred scores. The viewer displays the signals supplied in the file. Consult the provider’s provenance to distinguish instrument fluorescence from a software-generated trace. For a reference and one or more reads, select the files together in **Open sequence…** or drop them together. For example, `Sample.gbk`, `Sample_consensus.fasta` and `Sample_forward.ab1` open as one annotated record when both reference files contain the same bases. The importer prefers GenBank, then SnapGene, then nucleotide FASTA. Matching uses the sample name and folder. Equal-priority references and differing sequences remain separate. Opening just one file can show a companion button. Click it to attach the read or open its reference.
+
+For reads with unrelated filenames, open the intended DNA record and use **File → Attach chromatograms…**. When placing a read on another record, OpenPlasmid uses modified Mott trimming with an error-probability cutoff of 0.05 when qualities are available. Opening an ABIF on its own displays every original call, including low-quality ends. The **Sequencing** tab also displays an ambiguously placed read in its own coordinates. On a mapped reverse read, the display reverses the scans and swaps complementary dye channels. A read insertion has no corresponding reference base.
+
+The **Chromatogram** and **Quality scores** layers control the sequence detail display and its figure exports. Hover over a mapped peak in Sequence or Alignment to inspect the base, Phred score, positive signal share of each channel and visible read coverage. In **Sequencing**, select **Low-quality calls (Q < 20)** and use the arrows to review them. Saving a named revision in a native project retains its attached captures and their placements.
+
+The reader uses analyzed channels when present and reports when it falls back to raw channels or lacks quality values. SnapGene intake checks for embedded ABIF data. If the map reports an unsupported alignment encoding, attach the original trace. An exported chromatogram preserves the original read orientation, calls, included quality scores, peak locations and channels. This also applies when you export a read shown on the reverse strand. The original capture retains additional instrument tags and alternate calls. [Applied Biosystems ABIF specification](https://archive.gfjc.fiu.edu/workshops/resources/literature/Genetic_Analysis_and_Interpretation/06_ABIF_File_Format.pdf) · [Biopython ABI reader](https://biopython.org/docs/latest/api/Bio.SeqIO.AbiIO.html)
+
+Use **Sequencing** to inspect uncompressed or gzip-compressed, four-line Phred+33 FASTQ files. You can open several files together, including alongside reference and trace files. Each FASTQ gets its own report with read and base counts, shortest and longest reads, mean read length, mean per-base Phred, and the fractions of base calls at or above Q20 and Q30. Select a report to export it as JSON or Markdown, or run the offline command directly.
+
+```sh
+python -m openplasmid.operations.read_quality reads.fastq.gz --output reads_qc.json
+```
 
 ## Environment and setup
 
@@ -39,12 +59,13 @@ Python interfaces below use camelCase. Biopython source keys such as `annotation
 
 | Interface | Behavior |
 | --- | --- |
-| `readSequence(path, *, moleculeType=None, formatName=None, confirmNormalization=None, ...)` | Recognize GenBank, FASTA or binary SnapGene and validate the entire batch. For headerless text, pass `formatName="text"` and a molecule type. Use the confirmation callback when removing whitespace. |
+| `readSequence(path, *, moleculeType=None, formatName=None, confirmNormalization=None, ...)` | Recognize GenBank, FASTA, binary SnapGene or ABIF and validate the entire batch. For headerless text, pass `formatName="text"` and a molecule type. Use the confirmation callback when removing whitespace. |
 | `readGenbank(path)` | Read one or more complete annotated DNA records in source order |
 | `readText(path, *, moleculeType, confirmNormalization=...)`, `readPastedText(text, ...)` | Read one explicitly typed literal sequence. Review grouping and line breaks before accepting normalized input |
 | `writeSequence(revision, path, *, formatName=None, header=None, confirm=None, protectedPaths=(), omitUnstrandedFeatures=False)` | Stage one export beside its destination, reopen it and present the fidelity report before replacement |
 | `readFasta(path, *, moleculeType=None)` | Read FASTA with automatic interpretation, or one explicit type override for every record |
 | `readSnapgene(path)` | Read one binary SnapGene DNA record |
+| `readAbif(path)`, `writeAbif(trace, path, protectedPaths=...)` | Read an ABIF trace, or export it with native and Biopython round-trip validation before publication. Pass source paths to protect existing captures. |
 | `SequenceImportResult` | `records`, `captureBytes`, `sourcePath`, `source` (original filename, byte count and SHA-256), `sourceOrigin`, `interpretation`, `warnings`, `biopythonVersion` and `formatName` |
 | `sequence.sequence`, `len(sequence)` | Stored letters (GenBank normalizes case) and order; nucleotide count or protein residue count |
 | `sequence.name`, `sourceId`, `description` | Imported identity/header; SnapGene missing/unknown identifiers fall back to the filename stem |
@@ -93,7 +114,7 @@ Open a GenBank file through **Open…**, the launcher or `readSequence`. The sha
 
 GenBank intake normalizes ORIGIN letters to uppercase. A `ds-DNA` declaration establishes duplex strand state. Bare `DNA` leaves that state unknown. Missing topology stays unknown. The snapshot preserves feature order, per-part strands and locations, repeated qualifiers, ordered citations with ranges and separate record-level cross-references. Fuzzy and remote locations can be inspected. A between-base site across a remote origin requires the other record’s length and topology, so intake reports that case as unsupported. Only resolved local intervals support exact sequence selection.
 
-For a standalone sequence or a saved project record, use **File → Export sequence…** to review the exchange file in the desktop. The top bar's **Export figure…** (or **File → Export sequence figure…**) saves an SVG or PNG. The Python writer also accepts revisions directly. The following example lets the caller review a staged annotated copy before publication.
+For a standalone sequence or a saved project record, use **File → Export sequence…** to review the exchange file in the desktop. The top bar's **Export figure…** (or **File → Export sequence figure…**) saves the selected map or tracks as SVG, PNG, or PDF. PDF fits the whole figure on one vector page. Very long tracks scale proportionally to fit a maximum page dimension of 200 inches. The Python writer also accepts revisions directly. The following example lets the caller review a staged annotated copy before publication.
 
 ```python
 from pathlib import Path

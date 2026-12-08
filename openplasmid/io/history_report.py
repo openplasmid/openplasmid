@@ -265,7 +265,7 @@ def _buildHistoryReportDocument(
     declared: dict[str, tuple[DeclaredParent, ...]],
     reported: list[dict],
 ) -> dict:
-    return {
+    document = {
         "file_kind": "vibegene.provenance-report",
         "schema_version": 1,
         "root_revision_id": history.rootRevisionId,
@@ -282,6 +282,18 @@ def _buildHistoryReportDocument(
             for childId, parents in declared.items()
         },
     }
+    if history.gibsonPedigree:
+        document["user_reported_gibson_records"] = [
+            {
+                "construct": _describeRevision(child),
+                "parents": [
+                    {"role": "backbone" if index == 0 else "insert", **_describeRevision(parent)}
+                    for index, parent in enumerate(parents)
+                ],
+            }
+            for child, parents in history.gibsonPedigree
+        ]
+    return document
 
 
 def _publishHistoryArtifact(
@@ -346,6 +358,7 @@ def exportVerifiedHistoryArtifact(
     approvedVersion = exportDestinationVersion(target)
     automatic = {node.revision.revisionId: node.revision for node in history.nodes}
     originals = {revision.sourcePath for revision in automatic.values() if revision.sourcePath}
+    originals.update(revision.sourcePath for revision in history.gibsonSnapshots().values() if revision.sourcePath)
     storedSnapshots = {
         node.revision.revisionId: node.revision for node in history.nodes
         if node.isPersisted and node.canOpenSnapshot

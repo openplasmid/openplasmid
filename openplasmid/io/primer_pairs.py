@@ -10,7 +10,9 @@ import sys
 from tempfile import TemporaryDirectory
 from textwrap import wrap
 
-from openplasmid.domain.primers import PrimerEntry, PrimerRevision, normalizePrimerPaste
+from openplasmid.domain.primers import (
+    PrimerEntry, PrimerRevision, isSupportedPrimerModification, normalizePrimerPaste,
+)
 from openplasmid.domain.sequence import SequenceRevision
 from openplasmid.io.atomic_io import captureBoundedFile, publishStagedExport
 from openplasmid.io.file_sync import syncDirectory, syncFile
@@ -43,6 +45,7 @@ class PairRecord:
 
 def _buildPairRecord(
     name: str, bases: str, tail: int, modifications: object, role: str | None,
+    *, allowDegenerate: bool = False,
 ) -> PairRecord:
     if not bases or tail >= len(bases):
         raise ValueError(f"{name}: A 5′ tail must leave at least one 3′ annealing base.")
@@ -51,54 +54,91 @@ def _buildPairRecord(
         bases[tail:],
         bases[:tail],
         modifications,
+        allowDegenerate=allowDegenerate,
     )
-    if entry.problem and not entry.hasDegenerateBases:
+    if entry.problem:
         raise ValueError(entry.problem)
     return PairRecord(
         PrimerRevision(
             name, entry.sequence, len(entry.tail), modifications,
-            allowDegenerate=entry.hasDegenerateBases,
+            allowDegenerate=allowDegenerate and entry.hasDegenerateBases,
         ),
         role,
     )
 
 
-def _parseTabularPrimers(text: str, *, delimiter: str) -> tuple[PairRecord, ...]:
-    rows = list(csv.reader(text.splitlines(), delimiter=delimiter))
-    rows = [[cell.strip() for cell in row] for row in rows if any(cell.strip() for cell in row)]
+_NUMERIC_TAIL_HEADERS = ("tail_length", "tail length")
+_LITERAL_TAIL_HEADERS = ("tail", "5' tail")
+
+
+def _parseTabularPrimers(
+    text: str, *, delimiter: str, allowDegenerate: bool = False,
+) -> tuple[PairRecord, ...]:
+    rawRows = list(enumerate(csv.reader(text.splitlines(), delimiter=delimiter), start=1))
+    rows = [
+        (lineNo, [cell.strip() for cell in row])
+        for lineNo, row in rawRows
+        if any(cell.strip() for cell in row)
+    ]
     if not rows:
         raise ValueError("The primer table is empty.")
-    header = [cell.lower() for cell in rows[0]]
+    header = [cell.lower() for cell in rows[0][1]]
     nameIdx = next((i for i, h in enumerate(header) if h in ("name", "primer", "id", "oligo", "oligo name", "primer name")), None)
     seqIdx = next((i for i, h in enumerate(header) if h in ("sequence", "seq", "bases", "oligo sequence", "primer sequence")), None)
-    tailIdx = next((i for i, h in enumerate(header) if h in ("tail", "5' tail", "tail_length", "tail length")), None)
+    tailIdx = next((i for i, h in enumerate(header) if h in (*_LITERAL_TAIL_HEADERS, *_NUMERIC_TAIL_HEADERS)), None)
     roleIdx = next((i for i, h in enumerate(header) if h in ("role", "strand", "direction")), None)
-    dataRows = rows[1:] if (nameIdx is not None and seqIdx is not None) else rows
-    if nameIdx is None or seqIdx is None:
-        if len(rows[0]) < 2:
+    hasHeader = nameIdx is not None and seqIdx is not None
+    tailIsNumeric = hasHeader and tailIdx is not None and header[tailIdx] in _NUMERIC_TAIL_HEADERS
+    dataRows = rows[1:] if hasHeader else rows
+    if not hasHeader:
+        if len(rows[0][1]) < 2:
             raise ValueError("A CSV/TSV primer table needs at least Name and Sequence columns.")
         nameIdx, seqIdx = 0, 1
 
     parsed: list[PairRecord] = []
     seenNames: set[str] = set()
-    for rowIndex, row in enumerate(dataRows, start=1):
+    for physicalRow, row in dataRows:
         if max(nameIdx, seqIdx) >= len(row):
-            continue
+            raise ValueError(f"Row {physicalRow}: missing required Name or Sequence column.")
         rawName = _sanitizeIdentifier(row[nameIdx])
         if not rawName:
-            raise ValueError(f"Row {rowIndex}: primer name is blank.")
-        if rawName in seenNames:
-            rawName = f"{rawName}_{rowIndex}"
+            raise ValueError(f"Row {physicalRow}: primer name is blank.")
+        candidate = rawName
+        suffix = physicalRow
+        while candidate in seenNames:
+            candidate = f"{rawName}_{suffix}"
+            suffix += 1
+        rawName = candidate
         seenNames.add(rawName)
         validatePrimerIdentifier(rawName)
         bases, _, mods, _ = normalizePrimerPaste(row[seqIdx])
         tail = 0
         if tailIdx is not None and tailIdx < len(row) and row[tailIdx]:
             rawTail = row[tailIdx]
-            if rawTail.isdigit():
+            if tailIsNumeric:
+                if not (rawTail.isascii() and rawTail.isdigit()):
+                    raise ValueError(
+                        f"Row {physicalRow}: tail length {rawTail!r} must be a non-negative integer."
+                    )
                 tail = int(rawTail)
+            elif rawTail.isascii() and rawTail.isdigit():
+                tail = int(rawTail)
+            elif rawTail.startswith("-") and rawTail[1:].isascii() and rawTail[1:].isdigit():
+                raise ValueError(
+                    f"Row {physicalRow}: tail length {rawTail!r} must be a non-negative integer."
+                )
             else:
-                tailBases, _, _, _ = normalizePrimerPaste(rawTail)
+                tailBases, _, tailMods, _ = normalizePrimerPaste(rawTail)
+                if not tailBases and not tailMods:
+                    raise ValueError(f"Row {physicalRow}: 5′ tail {rawTail!r} contains no DNA bases.")
+                if tailBases and any(
+                    isSupportedPrimerModification(m) or m.lower().startswith("/5")
+                    for m in mods
+                ):
+                    raise ValueError(
+                        f"Row {physicalRow}: place 5′ modification tokens on the 5′ tail rather than after it."
+                    )
+                mods = (*tailMods, *mods)
                 bases = tailBases + bases
                 tail = len(tailBases)
         role: str | None = None
@@ -108,13 +148,15 @@ def _parseTabularPrimers(text: str, *, delimiter: str) -> tuple[PairRecord, ...]
                 role = "forward"
             elif token in ("reverse", "rev", "r", "-", "-1"):
                 role = "reverse"
-        parsed.append(_buildPairRecord(rawName, bases, tail, mods, role))
+        parsed.append(_buildPairRecord(rawName, bases, tail, mods, role, allowDegenerate=allowDegenerate))
     if len(parsed) < 2:
         raise ValueError("Choose a primer file with at least two primers.")
     return tuple(parsed)
 
 
-def _parseFlexibleFastaPrimers(text: str) -> tuple[PairRecord, ...]:
+def _parseFlexibleFastaPrimers(
+    text: str, *, allowDegenerate: bool = False,
+) -> tuple[PairRecord, ...]:
     """Parse 2+ FASTA primer records, tolerating internal spaces and disambiguating multi-word headers."""
     rawEntries: list[tuple[str, str]] = []
     currentHeader: str | None = None
@@ -163,7 +205,7 @@ def _parseFlexibleFastaPrimers(text: str) -> tuple[PairRecord, ...]:
             raise ValueError("Choose FASTA records with different identifiers.")
         usedNames.add(sourceId)
         bases, _, mods, _ = normalizePrimerPaste(rawSeq)
-        parsed.append(_buildPairRecord(sourceId, bases, tail, mods, role))
+        parsed.append(_buildPairRecord(sourceId, bases, tail, mods, role, allowDegenerate=allowDegenerate))
     return tuple(parsed)
 
 
@@ -179,12 +221,12 @@ def readPrimerCollection(
     text = rawBytes.decode("utf-8-sig")
     suffix = filePath.suffix.lower()
     if suffix == ".csv":
-        return _parseTabularPrimers(text, delimiter=",")
+        return _parseTabularPrimers(text, delimiter=",", allowDegenerate=allowDegenerate)
     if suffix == ".tsv":
-        return _parseTabularPrimers(text, delimiter="\t")
+        return _parseTabularPrimers(text, delimiter="\t", allowDegenerate=allowDegenerate)
     if suffix in (".fa", ".fas", ".fasta", ".fna") or text.lstrip().startswith(">"):
         if allowMultiFasta:
-            return _parseFlexibleFastaPrimers(text)
+            return _parseFlexibleFastaPrimers(text, allowDegenerate=allowDegenerate)
         if len(rawBytes) > 64 * 1024:
             raise ValueError("Choose a primer FASTA file up to 64 KB.")
         resolved = filePath.resolve()
@@ -192,7 +234,7 @@ def readPrimerCollection(
         return _parseStrictPrimerPair(records, allowDegenerate=allowDegenerate)
     stripped = text.lstrip()
     delimiter = "\t" if stripped and "\t" in stripped.splitlines()[0] else ","
-    return _parseTabularPrimers(text, delimiter=delimiter)
+    return _parseTabularPrimers(text, delimiter=delimiter, allowDegenerate=allowDegenerate)
 
 
 def _parseStrictPrimerPair(

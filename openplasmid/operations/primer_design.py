@@ -202,12 +202,13 @@ def designPcrPrimers(
             if tmDiff > opts.maxTmDiffC:
                 pairPenalty += (tmDiff - opts.maxTmDiffC) * 5.0
                 warnings.append(f"Primer ΔTm ({tmDiff:.1f} °C) exceeds {opts.maxTmDiffC:.1f} °C.")
-            het = assessPrimerStructures(
+            checks = assessPrimerStructures(
                 PrimerEntry("Forward", fSeq, ""), PrimerEntry("Reverse", rSeq, ""), opts.chemistry,
                 isCanceled=canceled,
-            )[-1]
-            if canceled():
+            )
+            if canceled() or not checks:
                 return ()
+            het = checks[-1]
             if het.predicted:
                 pairPenalty += 18.0 if het.threePrimeExtendable else 9.0
                 warnings.append(
@@ -263,6 +264,10 @@ def buildRestrictionTail(
 ) -> tuple[str, tuple[str, ...]]:
     """Build a 5′ restriction-site tail (clamp + site) and screen the unmethylated amplicon."""
     motif = enzyme.recognitionSite.upper()
+    if "|" in motif or not motif or any(ch not in ambiguous_dna_values for ch in motif):
+        raise ValueError(
+            f"{enzyme.name} has an unsupported or bipartite recognition site ({enzyme.recognitionSite}) for 5′ restriction tails."
+        )
     tail = clampBases.upper() + _concreteMotif(motif)
     warnings: list[str] = []
     if ampliconSequence:

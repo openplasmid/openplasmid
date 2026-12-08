@@ -437,7 +437,7 @@ def _biopythonPath(
     # paths or scanning ties can overflow even for short, repetitive inputs.
     alignments = aligner.align(reference, query)
     score = alignments.score / _SCORE_SCALE
-    if fit and (score < 0 or (score == 0 and settings.matchScore > 0)):
+    if fit and score <= 0:
         return score, aligner.algorithm, ()
     alignment = next(alignments, None)
     path = () if alignment is None else tuple(

@@ -1,0 +1,165 @@
+"""Stream bounded, four-line FASTQ records with Phred+33 quality bytes."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+import gzip
+import os
+from pathlib import Path
+from typing import BinaryIO
+import zlib
+
+from openplasmid.io.atomic_io import (
+    fileStatVersion, openRegularInput, validateByteLimit, validateRecordLimit,
+)
+
+
+FASTQ_EXTENSIONS = (".fastq", ".fq", ".fastq.gz", ".fq.gz")
+MAX_COMPRESSED_BYTES = 256 * 1024 * 1024
+MAX_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024
+MAX_LINE_BYTES = 1024 * 1024
+MAX_RECORDS = 10_000_000
+PHRED_OFFSET = 33
+MAX_PHRED = 93
+
+_HEADER_BYTES = b"\t" + bytes(range(32, 127))
+_BASE_BYTES = b"ACGTURYSWKMBDHVNacgturyswkmbdhvn"
+_QUALITY_BYTES = bytes(range(PHRED_OFFSET, PHRED_OFFSET + MAX_PHRED + 1))
+
+
+class FastqFormatError(ValueError):
+    """The input is malformed, has changed during inspection, or exceeds a limit."""
+
+
+@dataclass(frozen=True, slots=True)
+class FastqRecord:
+    """One read with its full ASCII header (after @), bases, and Phred+33 bytes."""
+
+    header: bytes
+    sequence: bytes
+    quality: bytes
+
+
+def _checkCanceled(isCanceled: Callable[[], bool] | None) -> None:
+    if isCanceled is not None and isCanceled():
+        raise InterruptedError("FASTQ inspection was canceled.")
+
+
+def _checkByteLimit(size: int, maximum: int, kind: str) -> None:
+    if size > maximum:
+        raise FastqFormatError(f"FASTQ exceeds the {maximum:,}-byte {kind} limit.")
+
+
+class _BoundedGzipInput:
+    """Cap compressed bytes even when gzip reads headers or metadata without producing output."""
+
+    def __init__(
+        self, source: BinaryIO, maximum: int, isCanceled: Callable[[], bool] | None,
+    ) -> None:
+        self._source = source
+        self._maximum = maximum
+        self._remaining = maximum
+        self._isCanceled = isCanceled
+
+    def read(self, size: int) -> bytes:
+        _checkCanceled(self._isCanceled)
+        data = self._source.read(min(size, self._remaining + 1))
+        if len(data) > self._remaining:
+            _checkByteLimit(self._maximum + 1, self._maximum, "compressed input")
+        self._remaining -= len(data)
+        return data
+
+
+def _iterRecords(
+    source: BinaryIO, *, maxUncompressedBytes: int, maxLineBytes: int, maxRecords: int,
+    isCanceled: Callable[[], bool] | None,
+) -> Iterator[FastqRecord]:
+    remaining = maxUncompressedBytes
+
+    def readLine(ordinal: int) -> bytes | None:
+        nonlocal remaining
+        _checkCanceled(isCanceled)
+        raw = source.readline(min(remaining + 1, maxLineBytes + 3))
+        if not raw:
+            return None
+        if len(raw) > remaining:
+            _checkByteLimit(maxUncompressedBytes + 1, maxUncompressedBytes, "uncompressed input")
+        remaining -= len(raw)
+        if raw.endswith(b"\n"):
+            raw = raw[:-2] if raw.endswith(b"\r\n") else raw[:-1]
+        if len(raw) > maxLineBytes:
+            raise FastqFormatError(f"FASTQ record {ordinal:,} exceeds the {maxLineBytes:,}-byte line limit.")
+        return raw
+
+    ordinal = 1
+    while (header := readLine(ordinal)) is not None:
+        if ordinal > maxRecords:
+            raise FastqFormatError(f"FASTQ exceeds the {maxRecords:,}-record limit.")
+        title = header[1:]
+        if not header.startswith(b"@") or not title or title[:1].isspace() or title.translate(None, _HEADER_BYTES):
+            raise FastqFormatError(f"FASTQ record {ordinal:,} needs an @ header with an ASCII read identifier.")
+
+        sequence = readLine(ordinal)
+        separator = readLine(ordinal)
+        quality = readLine(ordinal)
+        if sequence is None or separator is None or quality is None:
+            raise FastqFormatError(f"FASTQ record {ordinal:,} is truncated. Expected four lines per record.")
+        if not sequence or sequence.translate(None, _BASE_BYTES):
+            raise FastqFormatError(f"FASTQ record {ordinal:,} needs one line of IUPAC nucleotide letters.")
+        if not separator.startswith(b"+") or separator[1:] not in (b"", title):
+            raise FastqFormatError(f"FASTQ record {ordinal:,} needs a + separator matching its header when repeated.")
+        if len(sequence) != len(quality):
+            raise FastqFormatError(f"FASTQ record {ordinal:,} has different sequence and quality lengths.")
+        if quality.translate(None, _QUALITY_BYTES):
+            raise FastqFormatError(f"FASTQ record {ordinal:,} has a quality byte outside ASCII 33–126 (Phred+33).")
+
+        yield FastqRecord(title, sequence, quality)
+        ordinal += 1
+
+    if ordinal == 1:
+        raise FastqFormatError("FASTQ input contains no reads.")
+
+
+def iterFastq(
+    path: str | Path, *, isCanceled: Callable[[], bool] | None = None,
+    maxCompressedBytes: int = MAX_COMPRESSED_BYTES, maxUncompressedBytes: int = MAX_UNCOMPRESSED_BYTES,
+    maxLineBytes: int = MAX_LINE_BYTES, maxRecords: int = MAX_RECORDS,
+    compressed: bool | None = None,
+) -> Iterator[FastqRecord]:
+    """Yield records from a regular file and check the complete input when exhausted.
+
+    Default compression detection uses the chosen filename's .gz suffix. The
+    explicit override is useful when opening a resolved target under another name.
+    Byte limits include line endings except for the per-line limit. The last
+    quality line may end at EOF. Earlier yielded records may precede a later error.
+    """
+    for limit in (maxCompressedBytes, maxUncompressedBytes, maxLineBytes):
+        validateByteLimit(limit)
+    validateRecordLimit(maxRecords)
+    sourcePath = Path(path)
+    if compressed is None:
+        compressed = sourcePath.suffix.lower() == ".gz"
+
+    _checkCanceled(isCanceled)
+    with openRegularInput(sourcePath) as source:
+        initial = os.fstat(source.fileno())
+        if compressed:
+            _checkByteLimit(initial.st_size, maxCompressedBytes, "compressed input")
+            try:
+                with gzip.GzipFile(fileobj=_BoundedGzipInput(source, maxCompressedBytes, isCanceled), mode="rb") as decoded:
+                    yield from _iterRecords(
+                        decoded, maxUncompressedBytes=maxUncompressedBytes, maxLineBytes=maxLineBytes,
+                        maxRecords=maxRecords, isCanceled=isCanceled,
+                    )
+            except (gzip.BadGzipFile, EOFError, zlib.error) as error:
+                raise FastqFormatError("FASTQ gzip data is invalid or truncated.") from error
+        else:
+            _checkByteLimit(initial.st_size, maxUncompressedBytes, "uncompressed input")
+            yield from _iterRecords(
+                source, maxUncompressedBytes=maxUncompressedBytes, maxLineBytes=maxLineBytes,
+                maxRecords=maxRecords, isCanceled=isCanceled,
+            )
+        if fileStatVersion(os.fstat(source.fileno())) != fileStatVersion(initial):
+            raise FastqFormatError("The FASTQ source changed during inspection.")
+    _checkCanceled(isCanceled)

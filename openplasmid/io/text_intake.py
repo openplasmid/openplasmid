@@ -12,6 +12,7 @@ from Bio.SeqRecord import SeqRecord
 from openplasmid.domain.provenance import SourceArtifact
 from openplasmid.domain.sequence import MoleculeType, SequenceRevision
 from openplasmid.io.atomic_io import (
+    ABIF_EXTENSIONS,
     FASTA_EXTENSIONS,
     GENBANK_IMPORT_EXTENSIONS,
     MAX_FILE_BYTES,
@@ -63,7 +64,9 @@ class PlainTextSource:
 
 
 def detectSequenceFormat(raw: bytes, *, literalProtein: bool = False) -> SequenceFormat | None:
-    """Detect structured SnapGene, GenBank, or FASTA framing from leading source bytes."""
+    """Detect structured sequence framing from leading source bytes."""
+    if raw.startswith(b"ABIF") and len(raw) >= 6 and raw[4] <= 1:
+        return "abif"
     if raw.startswith(_SNAPGENE_COOKIE):
         return "snapgene"
     start = raw.removeprefix(b"\xef\xbb\xbf").lstrip(b" \t\r\n")
@@ -81,7 +84,7 @@ def detectSequenceFormat(raw: bytes, *, literalProtein: bool = False) -> Sequenc
 def requireTextSource(sourcePath: Path | None, detectedFormat: SequenceFormat | None) -> None:
     """Reject structured sequence content or structured suffixes during literal text intake."""
     suffix = sourcePath.suffix.lower() if sourcePath is not None else ""
-    if detectedFormat or suffix in FASTA_EXTENSIONS + GENBANK_IMPORT_EXTENSIONS + SNAPGENE_EXTENSIONS:
+    if detectedFormat or suffix in FASTA_EXTENSIONS + GENBANK_IMPORT_EXTENSIONS + SNAPGENE_EXTENSIONS + ABIF_EXTENSIONS:
         raise ValueError("Plain text intake rejects structured sequence content or structured filenames.")
 
 

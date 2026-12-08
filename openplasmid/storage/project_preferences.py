@@ -239,14 +239,24 @@ def setGeneticCodePreference(
         storeGeneticCodePreference(connection, recordId, preference)
 
 
+def setRecordPreferenceChanges(
+    openWrite: Callable[..., AbstractContextManager[sqlite3.Connection]],
+    names: Mapping[str, str | None], codes: Mapping[str, GeneticCodePreference],
+) -> None:
+    """Persist a set of completed local edits together, including cleared preferences."""
+    cleanNames = {recordId: normalizePreferredName(name) for recordId, name in names.items()}
+    for code in codes.values():
+        checkGeneticCodePreference(code)
+    with openWrite() as connection:
+        for recordId, name in cleanNames.items():
+            storePreferredName(connection, recordId, name)
+        for recordId, code in codes.items():
+            storeGeneticCodePreference(connection, recordId, code)
+
+
 def setGeneticCodePreferences(
     openWrite: Callable[..., AbstractContextManager[sqlite3.Connection]],
     preferences: Mapping[str, GeneticCodePreference],
 ) -> None:
     """Apply all supplied preferences together to existing record IDs."""
-    items = dict(preferences)
-    for preference in items.values():
-        checkGeneticCodePreference(preference)
-    with openWrite() as connection:
-        for recordId, preference in items.items():
-            storeGeneticCodePreference(connection, recordId, preference)
+    setRecordPreferenceChanges(openWrite, {}, preferences)

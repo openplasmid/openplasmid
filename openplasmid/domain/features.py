@@ -1,7 +1,7 @@
 """Immutable feature projections and deterministic annotation fingerprints."""
 
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 import json
 import math
@@ -136,6 +136,12 @@ class FeaturePart:
     strand: int | None
     locationText: str
     isSelectable: bool
+    _recordedLocationText: str | None = field(default=None, compare=False, repr=False, kw_only=True)
+
+    @property
+    def recordedLocationText(self) -> str:
+        """Retain uncertainty markers and remote references in source location text."""
+        return self._recordedLocationText or self.locationText
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,7 +150,10 @@ class SequenceFeature:
 
     featureId is an opaque identity retained when naming the record; sourceId
     retains the imported identifier, including missing or duplicate source IDs.
-    Qualifiers here are display strings. toSeqRecord() preserves original types.
+    label retains the name used to verify recorded operations. displayLabel
+    includes repeated qualifier values when naming features in the UI.
+    Qualifiers here contain only the text of valued tokens. Flag positions
+    retain their order for display. toSeqRecord() preserves original types.
     """
 
     featureId: str
@@ -159,6 +168,17 @@ class SequenceFeature:
     color: str | None = None
     labelEvidence: LabelEvidence | None = None
     presenceOnlyQualifiers: frozenset[str] = frozenset()
+    qualifierFlagPositions: tuple[tuple[str, tuple[int, ...]], ...] = ()
+    _repeatedLabel: tuple[str, str] | None = None
+
+    @property
+    def displayLabel(self) -> str:
+        """Prefer the first nonblank name, including later values of a repeated qualifier."""
+        return self._repeatedLabel[1] if self._repeatedLabel else self.label
+
+    @property
+    def displayLabelSource(self) -> str | None:
+        return self._repeatedLabel[0] if self._repeatedLabel else self.labelSource
 
     def qualifierValues(self, key: str) -> tuple[str, ...]:
         """Return stored display values for a qualifier key without allocating a dict."""
@@ -173,10 +193,28 @@ class SequenceFeature:
 
     def qualifierDisplayItems(self) -> tuple[tuple[str, str], ...]:
         """Format annotations for inspection while preserving literal values."""
-        return tuple(
-            (key, "present" if key in self.presenceOnlyQualifiers else "; ".join(values))
-            for key, values in self.qualifiers
-        )
+        flags = {key: frozenset(positions) for key, positions in self.qualifierFlagPositions}
+        displayed = []
+        for key, values in self.qualifiers:
+            positions = flags.get(key, ())
+            texts = iter(values)
+            if not positions and key in self.presenceOnlyQualifiers:
+                displayed.append((key, "present"))
+                continue
+            text = "; ".join(
+                "present" if index in positions else next(texts) or '""'
+                for index in range(len(values) + len(positions))
+            )
+            displayed.append((key, text))
+        return tuple(displayed)
+
+
+    @property
+    def recordedLabelEvidence(self) -> LabelEvidence | None:
+        """Read the imported catalogue claim, including evidence stale for this snapshot."""
+        if self.labelEvidence is not None:
+            return self.labelEvidence
+        return _projectLabelEvidence(self.qualifierValues(LABEL_EVIDENCE_QUALIFIER))
 
     @property
     def snapgeneDirection(self) -> str | None:
@@ -434,6 +472,29 @@ def canonicalFeature(
     }
 
 
+def _recordedPositionText(position: Position) -> str:
+    if type(position) is UnknownPosition:
+        return "?"
+    if type(position) is UncertainPosition:
+        return f"?{int(position)}"
+    if type(position) is OneOfPosition:
+        return f"one-of({','.join(map(_recordedPositionText, position.position_choices))})"
+    return str(position)
+
+
+def _recordedPartText(part: SimpleLocation) -> str:
+    references = ":".join(value for value in (part.ref_db, part.ref) if value)
+    if type(part.start) is ExactPosition and type(part.end) is ExactPosition and part.start == part.end:
+        interval = f"after base {part.start}" if part.start else "before base 1"
+    else:
+        start = part.start if type(part.start) is UnknownPosition else part.start + 1
+        interval = f"{_recordedPositionText(start)}..{_recordedPositionText(part.end)}"
+    if references:
+        prefix = references if part.ref else f"database {references} (record unspecified)"
+        interval = f"{prefix}:{interval}"
+    return f"complement({interval})" if part.strand == -1 else interval
+
+
 def _projectPart(part: SimpleLocation) -> FeaturePart:
     start = None if type(part.start) is UnknownPosition else int(part.start)
     end = None if type(part.end) is UnknownPosition else int(part.end)
@@ -442,27 +503,51 @@ def _projectPart(part: SimpleLocation) -> FeaturePart:
         and type(part.start) is ExactPosition and type(part.end) is ExactPosition
         and start < end
     )
-    return FeaturePart(start, end, part.strand, str(part), isSelectable)
+    locationText = str(part)
+    recordedText = locationText
+    if not isSelectable:
+        rangePositions = (ExactPosition, BeforePosition, AfterPosition, WithinPosition, OneOfPosition)
+        if (part.ref is None and part.ref_db is None
+                and type(part.start) in rangePositions and type(part.end) in rangePositions and start < end):
+            # Biopython offsets preserve the inequality and the alternatives of a fuzzy position.
+            interval = f"{part.start + 1}..{part.end}"
+            locationText = f"complement({interval})" if part.strand == -1 else interval
+        else:
+            locationText += " (0-based, half-open)"
+        recordedText = _recordedPartText(part)
+    return FeaturePart(
+        start, end, part.strand, locationText, isSelectable,
+        _recordedLocationText=recordedText if recordedText != locationText else None,
+    )
 
 
 def projectFeature(feature: SeqFeature, featureId: str) -> SequenceFeature:
     """Project an already validated feature without exposing mutable payload values."""
     qualifiers = []
     presenceOnly = set()
+    flagPositions = []
     for key, value in sorted(feature.qualifiers.items()):
         values = value if isinstance(value, (list, tuple)) else (value,)
-        if values and all(item is None for item in values):
-            presenceOnly.add(key)
-        qualifiers.append((key, tuple(str(item) for item in values)))
+        flags = tuple(index for index, item in enumerate(values) if item is None)
+        if flags:
+            flagPositions.append((key, flags))
+            if len(flags) == len(values):
+                presenceOnly.add(key)
+        qualifiers.append((key, tuple(str(item) for item in values if item is not None)))
     displayValues = dict(qualifiers)
     label = ""
     labelSource = None
+    repeatedLabel = None
     for key in FEATURE_LABEL_QUALIFIERS:
         values = displayValues.get(key, ())
         if values and values[0].strip():
             label = values[0]
             labelSource = key
             break
+        # Recorded diagnostics use the first token of each qualifier. A later
+        # nonblank token can still supply the displayed name.
+        if repeatedLabel is None and len(values) > 1:
+            repeatedLabel = next(((key, value) for value in values[1:] if value.strip()), None)
     if not label:
         label = feature.id if feature.id not in ("", "<unknown id>") else feature.type or "Feature"
     location = feature.location
@@ -483,4 +568,5 @@ def projectFeature(feature: SeqFeature, featureId: str) -> SequenceFeature:
         qualifiers=tuple(qualifiers), sourceId=feature.id, labelSource=labelSource,
         color=color if isFeatureColor(color) else None, labelEvidence=evidence,
         presenceOnlyQualifiers=frozenset(presenceOnly),
+        qualifierFlagPositions=tuple(flagPositions), _repeatedLabel=repeatedLabel,
     )

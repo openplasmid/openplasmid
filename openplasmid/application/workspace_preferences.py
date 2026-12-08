@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Generic, TypeVar
 
 from openplasmid.io.formats import SequenceImportResult
 from openplasmid.operations.conversion import DEFAULT_GENETIC_CODE, GeneticCodePreference
@@ -23,23 +23,36 @@ class RecordPreferences:
     geneticCode: GeneticCodePreference = DEFAULT_GENETIC_CODE
 
 
+_Value = TypeVar("_Value")
+
+
+@dataclass(frozen=True, slots=True)
+class PreferenceEdit(Generic[_Value]):
+    """A local or persisted edit, ordered independently of the document revision."""
+
+    value: _Value
+    version: int
+    pending: bool
+
+
 class RecordPreferenceStore:
     """Manage local draft preferences and project-backed per-record preferences."""
 
     def __init__(self) -> None:
         self.projectRecordIds: set[str] = set()
         self.preferredNames: dict[str, str] = {}
-        self.localPreferredNames: dict[str, str] = {}
         self.geneticCodePreferences: dict[str, GeneticCodePreference] = {}
-        self.localGeneticCodePreferences: dict[str, GeneticCodePreference] = {}
+        self._nameEdits: dict[str, PreferenceEdit[str | None]] = {}
+        self._codeEdits: dict[str, PreferenceEdit[GeneticCodePreference]] = {}
+        self.version = 0
 
     def clear(self) -> None:
         """Reset all stored and local draft preferences when switching projects."""
         self.projectRecordIds.clear()
         self.preferredNames.clear()
-        self.localPreferredNames.clear()
         self.geneticCodePreferences.clear()
-        self.localGeneticCodePreferences.clear()
+        self._nameEdits.clear()
+        self._codeEdits.clear()
 
     @staticmethod
     def setName(names: dict[str, str], recordId: str, name: str | None) -> None:
@@ -90,10 +103,29 @@ class RecordPreferenceStore:
         values = self.readFromProject(project, recordId)
         return self.applyRefreshed(document, recordId, values)
 
+    def editVersionFor(self, recordId: str) -> int:
+        """Return the newest acknowledged change to either setting for this record."""
+        name = self._nameEdits.get(recordId)
+        code = self._codeEdits.get(recordId)
+        return max(name.version if name is not None else 0, code.version if code is not None else 0)
+
+    def pendingName(self, recordId: str) -> PreferenceEdit[str | None] | None:
+        edit = self._nameEdits.get(recordId)
+        return edit if edit is not None and edit.pending else None
+
+    def pendingCodeEdit(self, recordId: str) -> PreferenceEdit[GeneticCodePreference] | None:
+        edit = self._codeEdits.get(recordId)
+        return edit if edit is not None and edit.pending else None
+
+    def pendingCode(self, recordId: str) -> GeneticCodePreference | None:
+        edit = self.pendingCodeEdit(recordId)
+        return edit.value if edit is not None else None
+
     def preferredName(self, document: WorkspaceDocument) -> str | None:
         """Return display metadata shared by every open revision of the record."""
         recordId = document.revision.recordId
-        return self.localPreferredNames.get(recordId) or self.preferredNames.get(recordId)
+        pending = self.pendingName(recordId)
+        return pending.value if pending is not None else self.preferredNames.get(recordId)
 
     def displayName(self, document: WorkspaceDocument) -> str:
         """Resolve the full label used across workspace, map and figure output."""
@@ -132,16 +164,18 @@ class RecordPreferenceStore:
         if "\x00" in name:
             raise ValueError("A preferred name cannot contain a null character.")
         trimmed = name.strip() or None
-        if trimmed == self.preferredName(document):
+        canPersist = project is not None and recordId in self.projectRecordIds
+        pending = self.pendingName(recordId)
+        if trimmed == self.preferredName(document) and (not canPersist or pending is None):
             return False
-        if project is not None and recordId in self.projectRecordIds:
-            if expectedName is None or recordId in self.localPreferredNames:
+        if canPersist:
+            assert project is not None
+            if expectedName is None or pending is not None:
                 expectedName = self.preferredNames.get(recordId, "")
             project.setPreferredName(recordId, trimmed, expectedName=expectedName)
             self.setName(self.preferredNames, recordId, trimmed)
-            self.localPreferredNames.pop(recordId, None)
-        else:
-            self.setName(self.localPreferredNames, recordId, trimmed)
+        self.version += 1
+        self._nameEdits[recordId] = PreferenceEdit(trimmed, self.version, pending=not canPersist)
         return True
 
     def geneticCodePreference(self, document: WorkspaceDocument) -> GeneticCodePreference:
@@ -149,14 +183,12 @@ class RecordPreferenceStore:
         recordId = document.revision.recordId
         base = document.session.baseRevision
         if base is not None and base.recordId != recordId:
-            inherited = self.localGeneticCodePreferences.get(
-                base.recordId, self.geneticCodePreferences.get(base.recordId, DEFAULT_GENETIC_CODE),
+            inherited = self.pendingCode(base.recordId) or self.geneticCodePreferences.get(
+                base.recordId, DEFAULT_GENETIC_CODE,
             )
         else:
             inherited = DEFAULT_GENETIC_CODE
-        return self.localGeneticCodePreferences.get(
-            recordId, self.geneticCodePreferences.get(recordId, inherited),
-        )
+        return self.pendingCode(recordId) or self.geneticCodePreferences.get(recordId, inherited)
 
     def setGeneticCodePreference(
         self,
@@ -172,7 +204,7 @@ class RecordPreferenceStore:
             raise ValueError("Genetic codes apply to DNA and RNA records.")
         canPersist = project is not None and recordId in self.projectRecordIds
         if preference == self.geneticCodePreference(document) and (
-            not canPersist or recordId not in self.localGeneticCodePreferences
+            not canPersist or self.pendingCode(recordId) is None
         ):
             return False
         if canPersist:
@@ -182,9 +214,8 @@ class RecordPreferenceStore:
                 expected=self.geneticCodePreferences.get(recordId, DEFAULT_GENETIC_CODE),
             )
             self.geneticCodePreferences[recordId] = preference
-            self.localGeneticCodePreferences.pop(recordId, None)
-        else:
-            self.localGeneticCodePreferences[recordId] = preference
+        self.version += 1
+        self._codeEdits[recordId] = PreferenceEdit(preference, self.version, pending=not canPersist)
         return True
 
     def intakeGeneticCodePreferences(
@@ -194,34 +225,91 @@ class RecordPreferenceStore:
         if capture is None:
             return {}
         return {
-            ordinal: self.localGeneticCodePreferences[revision.recordId]
+            ordinal: code
             for ordinal, revision in enumerate(capture.records, start=1)
-            if revision.recordId in self.localGeneticCodePreferences
+            if (code := self.pendingCode(revision.recordId)) is not None
         }
+
+    @staticmethod
+    def _settleEdit(edits: dict[str, PreferenceEdit[_Value]], recordId: str, version: int | None) -> None:
+        edit = edits.get(recordId)
+        if edit is not None and edit.pending and edit.version == version:
+            edits[recordId] = replace(edit, pending=False)
 
     def adoptIntakeGeneticCodePreferences(
         self, capture: SequenceImportResult, preferences: Mapping[int, GeneticCodePreference],
+        *, committedVersions: Mapping[int, int] | None = None,
     ) -> None:
-        """Promote committed intake genetic code preferences from local to project cache."""
+        """Cache the code values committed by intake ordinal and settle their pending edits."""
         self.projectRecordIds.update(revision.recordId for revision in capture.records)
         for ordinal, preference in preferences.items():
             recordId = capture.records[ordinal - 1].recordId
             self.geneticCodePreferences[recordId] = preference
-            self.localGeneticCodePreferences.pop(recordId, None)
+            if committedVersions is None:
+                edit = self.pendingCodeEdit(recordId)
+                version = edit.version if edit is not None else None
+            else:
+                version = committedVersions.get(ordinal)
+            self._settleEdit(self._codeEdits, recordId, version)
+
+    @staticmethod
+    def _moveEdit(edits: dict[str, PreferenceEdit[_Value]], oldId: str, newId: str) -> None:
+        old = edits.get(oldId)
+        if old is None or not old.pending:
+            return
+        edits.pop(oldId)
+        new = edits.get(newId)
+        if new is None or old.version > new.version:
+            edits[newId] = old
 
     def rebindLocalPreferences(self, oldRecordId: str, newRecordId: str) -> None:
-        """Move any local draft preferences from a temporary intake record ID to the stored ID."""
-        localPreference = self.localPreferredNames.pop(oldRecordId, None)
-        if localPreference is not None:
-            self.setName(self.localPreferredNames, newRecordId, localPreference)
-        localCode = self.localGeneticCodePreferences.pop(oldRecordId, None)
-        if localCode is not None:
-            self.localGeneticCodePreferences[newRecordId] = localCode
+        """Move pending draft preferences to their stored identity, including a name clear."""
+        if oldRecordId != newRecordId:
+            self._moveEdit(self._nameEdits, oldRecordId, newRecordId)
+            self._moveEdit(self._codeEdits, oldRecordId, newRecordId)
+
+    def adoptNamedPreferences(
+        self, recordId: str, committed: RecordPreferences,
+        nameVersion: int | None, codeVersion: int | None,
+    ) -> None:
+        """Cache preferences from the named save and settle only its captured edits."""
+        self.store(recordId, committed)
+        self._settleEdit(self._nameEdits, recordId, nameVersion)
+        self._settleEdit(self._codeEdits, recordId, codeVersion)
+
+    def persistEditsAfter(
+        self, project: ProjectRepository, recordIds: set[str], version: int,
+    ) -> None:
+        """Make newer preferences durable after a save and retain them locally on failure."""
+        names: dict[str, str | None] = {}
+        codes: dict[str, GeneticCodePreference] = {}
+        for recordId in recordIds:
+            nameEdit = self._nameEdits.get(recordId)
+            if nameEdit is not None and nameEdit.version > version:
+                names[recordId] = nameEdit.value
+                self._nameEdits[recordId] = replace(nameEdit, pending=True)
+            codeEdit = self._codeEdits.get(recordId)
+            if codeEdit is not None and codeEdit.version > version:
+                codes[recordId] = codeEdit.value
+                self._codeEdits[recordId] = replace(codeEdit, pending=True)
+        if not names and not codes:
+            return
+        project.setRecordPreferenceChanges(names, codes)
+        for recordId, name in names.items():
+            self.setName(self.preferredNames, recordId, name)
+            self._settleEdit(self._nameEdits, recordId, self._nameEdits[recordId].version)
+        for recordId, code in codes.items():
+            self.geneticCodePreferences[recordId] = code
+            self._settleEdit(self._codeEdits, recordId, self._codeEdits[recordId].version)
+
+    def discardPendingCode(self, recordId: str) -> None:
+        if self.pendingCode(recordId) is not None:
+            self._codeEdits.pop(recordId)
 
     def cleanupClosedRecord(
         self, recordId: str, remainingDocuments: Iterable[WorkspaceDocument],
     ) -> None:
-        """Drop local preferences once the last open tab referencing a record closes."""
+        """Drop edit tracking once the last open tab referencing a record closes."""
         if all(item.revision.recordId != recordId for item in remainingDocuments):
-            self.localPreferredNames.pop(recordId, None)
-            self.localGeneticCodePreferences.pop(recordId, None)
+            self._nameEdits.pop(recordId, None)
+            self._codeEdits.pop(recordId, None)

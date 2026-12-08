@@ -221,6 +221,18 @@ class GelLane:
                 raise ValueError("A PCR lane requires one keyed output or all recorded products in order.")
 
     @property
+    def firstProductNumber(self) -> int:
+        """The first displayed contributor's ordinal in its original recorded run."""
+        if isinstance(self.run, PcrRun) and len(self.products) == 1:
+            return self.run.products.index(self.products[0].pcrProduct) + 1
+        return 1
+
+    @property
+    def sizeUnit(self) -> str:
+        """Use nucleotides for an untreated single strand, base pairs for modeled duplex sizes."""
+        return "nt" if self.run is None and self.source.strandState == "single" else "bp"
+
+    @property
     def sizeBasis(self) -> str:
         if self.linearizedPreview:
             return "linearized-circle-size"
@@ -280,10 +292,14 @@ class GelLane:
         if isinstance(self.run, PcrRun):
             total = len(self.run.products)
             shown = len(self.products)
+            distinctBands = len({p.lengthBp for p in self.products if p.topology == "linear"})
             if total > 1 and shown == 1:
-                return f"PCR · 1 of {total} bands ({total - 1} hidden)"
+                return f"PCR · 1 band ({total - 1} of {total} products hidden)"
             if shown > 1:
-                return f"PCR · {shown} bands"
+                if distinctBands == shown or distinctBands == 0:
+                    return f"PCR · {shown} bands"
+                noun = "band" if distinctBands == 1 else "bands"
+                return f"PCR · {distinctBands} {noun} ({shown} products)"
             return "PCR"
         enzymes = " + ".join(enzyme.name for enzyme in self.run.enzymes)
         if self.run.digestModel == DAM_METHYLATED_GATC_MODEL:

@@ -75,7 +75,7 @@
     </td>
     <td width="50%" valign="top">
       <strong>Open engine &amp; standard formats</strong><br>
-      BSD 3-Clause Python engine, independent open catalogues, GenBank/FASTA/read-only <code>.dna</code>, and SVG/PNG exports.
+      BSD 3-Clause Python engine, independent open catalogues, GenBank/FASTA/read-only <code>.dna</code>, and SVG, PNG, or PDF figure exports.
     </td>
   </tr>
 </table>
@@ -137,7 +137,7 @@ Early `0.0.1` desktop installers ship unsigned while signing certificates are be
 - **PCR & Primer Design** — Automated primer design, 5′ cloning tails (restriction, Golden Gate, Gibson), mutagenesis oligos, **SantaLucia nearest-neighbor** `Tm` / `ΔTm`, hairpin and dimer checks, and predicted amplicons.
 - **Virtual Gel** — Compare digest and PCR lanes beside **12 built-in DNA ladders**; click any band to inspect every fragment.
 - **Sequence Alignment** — Pairwise DNA/RNA/protein alignment and 3–9 sequence multiple alignment powered by bundled **Kalign 4**.
-- **Assembly, History & Exports** — Circular & linear restriction-ligation assembly (with auto-orientation and multi-orientation support), interactive multi-parent construct history (with Markdown summary and SVG/PNG/JSON export), portable **SQLite** projects, and **SVG / PNG** figure exports.
+- **Assembly, History & Exports** — Circular & linear restriction-ligation assembly (with auto-orientation and multi-orientation support), interactive multi-parent construct history (with Markdown summaries, JSON provenance, and diagram export), portable **SQLite** projects, and **SVG**, **PNG**, and **PDF** figure exports.
 
 ---
 

@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from heapq import merge
 import re
 from typing import Literal
 
 from Bio.Data import IUPACData
 
 from openplasmid.domain.sequence import MoleculeType
-from openplasmid.domain.validation import DEFINITE_DNA_BASES, DNA_ALPHABET, PROTEIN_ALPHABET, RNA_ALPHABET
+from openplasmid.domain.validation import DEFINITE_DNA_BASES, PROTEIN_ALPHABET, SEQUENCE_ALPHABETS
 from openplasmid.operations.conversion import reverseComplementBases
 
 
@@ -38,6 +39,24 @@ def _buildMasks(mapping: dict[str, str]) -> dict[str, int]:
 _DNA_MASKS = _buildMasks(IUPACData.ambiguous_dna_values)
 _RNA_MASKS = _buildMasks(IUPACData.ambiguous_rna_values)
 _CONCRETE_RNA = frozenset("ACGU")
+
+
+def _buildProteinMasks() -> dict[str, int]:
+    definite = sorted(ch for ch in PROTEIN_ALPHABET if ch not in {"X", "B", "Z", "J"})
+    masks = {ch: 1 << index for index, ch in enumerate(definite)}
+    masks["B"] = masks["D"] | masks["N"]
+    masks["Z"] = masks["E"] | masks["Q"]
+    masks["J"] = masks["I"] | masks["L"]
+    anyAminoAcid = 0
+    for ch in definite:
+        if ch != "*":
+            anyAminoAcid |= masks[ch]
+    masks["X"] = anyAminoAcid
+    return masks
+
+
+_PROTEIN_MASKS = _buildProteinMasks()
+_PROTEIN_AMBIGUOUS = frozenset("XBZJ")
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,15 +91,12 @@ def maxAllowedMismatches(queryLength: int) -> int:
 
 def normalizeSearchQuery(rawQuery: str, moleculeType: MoleculeType) -> tuple[str, str]:
     """Strip whitespace, uppercase, and validate against ``moleculeType``."""
-    query = "".join(rawQuery.split()).upper()
+    query = "".join(rawQuery.split())
     if not query:
         return "", ""
-    alphabet = {
-        "DNA": DNA_ALPHABET,
-        "RNA": RNA_ALPHABET,
-        "protein": PROTEIN_ALPHABET,
-    }[moleculeType]
-    invalid = sorted({ch for ch in query if ch not in alphabet})
+    alphabet = SEQUENCE_ALPHABETS[moleculeType]
+    # Validate the original symbols before a Unicode case conversion can expand them.
+    invalid = sorted({ch for ch in query if not ch.isascii() or ch.upper() not in alphabet})
     if invalid:
         listed = ", ".join(invalid[:4])
         if moleculeType == "DNA":
@@ -88,7 +104,7 @@ def normalizeSearchQuery(rawQuery: str, moleculeType: MoleculeType) -> tuple[str
         if moleculeType == "RNA":
             return "", f"Invalid RNA symbol ({listed}). Supports IUPAC RNA bases."
         return "", f"Invalid amino acid symbol ({listed})."
-    return query, ""
+    return query.upper(), ""
 
 
 def _hitSegments(start: int, length: int, seqLength: int, strand: Literal[1, -1]) -> tuple[tuple[int, int], ...]:
@@ -102,11 +118,14 @@ def _hitSegments(start: int, length: int, seqLength: int, strand: Literal[1, -1]
 
 def _seedPatternRegex(seed: str, moleculeType: MoleculeType) -> re.Pattern[str]:
     if moleculeType == "protein":
-        escaped = [
-            f"[{''.join(sorted(PROTEIN_ALPHABET))}]" if ch == "X" else f"[{re.escape(ch)}X]"
-            for ch in seed
-        ]
-        return re.compile(f"(?=({''.join(escaped)}))")
+        classes = []
+        for ch in seed:
+            qMask = _PROTEIN_MASKS[ch]
+            matching = "".join(
+                sym for sym, symMask in _PROTEIN_MASKS.items() if (qMask & symMask) != 0
+            )
+            classes.append(re.escape(matching[0]) if len(matching) == 1 else f"[{re.escape(matching)}]")
+        return re.compile(f"(?=({''.join(classes)}))")
     mapping = IUPACData.ambiguous_dna_values if moleculeType == "DNA" else IUPACData.ambiguous_rna_values
     masks = _DNA_MASKS if moleculeType == "DNA" else _RNA_MASKS
     classes = []
@@ -122,6 +141,36 @@ def _seedPatternRegex(seed: str, moleculeType: MoleculeType) -> re.Pattern[str]:
 
 
 _SEARCH_CHUNK_SIZE = 16_384
+
+
+def iterExactDnaHits(
+    sequence: str, pattern: str, *, circular: bool, isCanceled: Callable[[], bool],
+) -> Iterator[SequenceSearchHit]:
+    """Yield literal matches of a definite DNA pattern on the uppercase reference."""
+    if not pattern or len(pattern) > len(sequence) or not set(pattern) <= DEFINITE_DNA_BASES:
+        return
+    length = len(pattern)
+    window = sequence + sequence[:length - 1] if circular else sequence
+    stop = len(window) - length + 1
+
+    def oriented(query: str, strand: Literal[1, -1]) -> Iterator[SequenceSearchHit]:
+        for start in range(0, stop, _SEARCH_CHUNK_SIZE):
+            if isCanceled():
+                raise InterruptedError("Motif scan was canceled.")
+            end = min(start + _SEARCH_CHUNK_SIZE, stop) + length - 1
+            position = window.find(query, start, end)
+            while position >= 0:
+                yield SequenceSearchHit(
+                    position, length, _hitSegments(position, length, len(sequence), strand), strand, 0,
+                )
+                position = window.find(query, position + 1, end)
+
+    forward = oriented(pattern, 1)
+    reverse = reverseComplementBases(pattern, "DNA")
+    if reverse == pattern:
+        yield from forward
+    else:
+        yield from merge(forward, oriented(reverse, -1), key=lambda hit: (hit.start, -hit.strand))
 
 
 def _findConcreteStarts(
@@ -164,7 +213,7 @@ def _candidateStarts(
         seed = pattern[offset:offset + seedLen]
         maxSeedPos = limitStart + offset
         isConcrete = (
-            ("X" not in seed) if concrete is None else (set(seed) <= concrete)
+            (set(seed).isdisjoint(_PROTEIN_AMBIGUOUS)) if concrete is None else (set(seed) <= concrete)
         )
         if isConcrete and windowIsConcrete:
             positions = _findConcreteStarts(window, seed, maxSeedPos)
@@ -260,8 +309,8 @@ def _matchProtein(
     m = len(pattern)
     localLimit = rangeEnd - rangeStart
     chunkWindow = window[rangeStart:rangeEnd + m - 1]
-    patIsConcrete = "X" not in pattern
-    chunkIsConcrete = "X" not in chunkWindow
+    patIsConcrete = set(pattern).isdisjoint(_PROTEIN_AMBIGUOUS)
+    chunkIsConcrete = set(chunkWindow).isdisjoint(_PROTEIN_AMBIGUOUS)
     if maxMismatches == 0 and patIsConcrete and chunkIsConcrete:
         return [
             SequenceSearchHit(
@@ -287,7 +336,10 @@ def _matchProtein(
         for idx in range(m):
             targetCh = chunkWindow[localStart + idx]
             patCh = pattern[idx]
-            if patCh != targetCh and patCh != "X" and targetCh != "X":
+            targetMask = _PROTEIN_MASKS.get(targetCh, 0)
+            patMask = _PROTEIN_MASKS.get(patCh, 0)
+            matched = (patMask & targetMask) != 0 if (patMask and targetMask) else patCh == targetCh
+            if not matched:
                 mismatches += 1
                 if mismatches > maxMismatches:
                     break

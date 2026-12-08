@@ -46,6 +46,7 @@ from openplasmid.operations.annotation_support import (
     validateFeatureType,
     validateLabel,
 )
+from openplasmid.operations.conversion import cdsOccupancyProblem
 from openplasmid.operations.label_review import (
     LabelReview,
     LabelStatus,
@@ -108,17 +109,21 @@ def _containsNullChar(value: object) -> bool:
     return False
 
 
+def _validateEditableQualifier(key: str) -> None:
+    if (
+        type(key) is not str or not ANNOTATION_NAME_PATTERN.fullmatch(key)
+        or key in FEATURE_LABEL_QUALIFIERS or key.startswith("vibegene_")
+    ):
+        raise ValueError(f"Qualifier {key!r} is reserved or invalid for annotation editing.")
+
+
 def _changeQualifiers(feature: SeqFeature, qualifiers: dict[str, object] | None) -> None:
     if qualifiers is None:
         return
     if type(qualifiers) is not dict:
         raise ValueError("Annotation qualifiers must be a dictionary.")
     for key, value in qualifiers.items():
-        if (
-            type(key) is not str or not ANNOTATION_NAME_PATTERN.fullmatch(key)
-            or key in FEATURE_LABEL_QUALIFIERS or key.startswith("vibegene_")
-        ):
-            raise ValueError(f"Qualifier {key!r} is reserved or invalid for annotation editing.")
+        _validateEditableQualifier(key)
         canonical = canonicalMetadata(value, native=True)
         if _containsNullChar(canonical):
             raise ValueError("Qualifier values cannot contain null characters.")
@@ -224,22 +229,53 @@ def acceptOrfs(
 
 def _renameFeature(feature: SeqFeature, projection: SequenceFeature, label: str) -> None:
     name = validateLabel(label)
-    if name == projection.label:
+    if name == projection.displayLabel:
         return
     priorLabels = feature.qualifiers.get("label")
     aliases = qualifierStrings(feature.qualifiers.get(ALIAS_QUALIFIER))
-    if projection.labelSource == "label" and projection.label not in aliases:
-        feature.qualifiers[ALIAS_QUALIFIER] = [*aliases, projection.label]
-    if type(priorLabels) in (tuple, list):
-        feature.qualifiers["label"] = type(priorLabels)((name, *priorLabels[1:]))
+    if projection.displayLabelSource == "label" and projection.displayLabel not in aliases:
+        feature.qualifiers[ALIAS_QUALIFIER] = [*aliases, projection.displayLabel]
+    if isinstance(priorLabels, (tuple, list)):
+        labels = list(priorLabels)
+        index = next(
+            (i for i, value in enumerate(labels) if value is not None and str(value).strip()),
+            len(labels),
+        )
+        labels[index:index + 1] = [name]
+        feature.qualifiers["label"] = type(priorLabels)(labels)
+    elif "label" in feature.qualifiers and priorLabels is None:
+        feature.qualifiers["label"] = [None, name]
     else:
         feature.qualifiers["label"] = [name]
 
 
+def _qualifierChanged(previous: SeqFeature, current: SeqFeature, key: str) -> bool:
+    if (key in previous.qualifiers) != (key in current.qualifiers):
+        return True
+    if key not in previous.qualifiers:
+        return False
+
+    def values(feature: SeqFeature) -> tuple[object, ...]:
+        value = feature.qualifiers[key]
+        entries = value if isinstance(value, (list, tuple)) else (value,)
+        return tuple(canonicalMetadata(entry) for entry in entries)
+
+    return values(previous) != values(current)
+
+
+def _codingLocusIsOccupied(revision: SequenceRevision, feature: SequenceFeature) -> bool:
+    return (
+        feature.strand in (1, -1) and featureLocus(feature) is not None
+        and not revision.hasUnverifiedFeatureTraversal(feature)
+        and cdsOccupancyProblem(revision, feature, feature.strand) is None
+    )
+
+
 def _removeStaleTranslation(
-    previous: SeqFeature, current: SeqFeature, sequence: Seq, label: str, *, isRna: bool,
+    previous: SeqFeature, current: SeqFeature, sequence: Seq, label: str, *,
+    isRna: bool, locusIsOccupied: bool, changedSettings: bool,
 ) -> tuple[str, ...]:
-    if previous.type != "CDS" or "translation" not in previous.qualifiers:
+    if "translation" not in previous.qualifiers or "translation" not in current.qualifiers:
         return ()
 
     def codingBases(feature: SeqFeature) -> Seq:
@@ -247,54 +283,46 @@ def _removeStaleTranslation(
         # SeqFeature.extract uses a DNA complement on negative-strand RNA parts.
         return bases.transcribe() if isRna else bases
 
+    isPseudo = "pseudo" in current.qualifiers or "pseudogene" in current.qualifiers
     if (
         current.type == "CDS"
-        and all(
-            canonicalMetadata(previous.qualifiers.get(key))
-            == canonicalMetadata(current.qualifiers.get(key))
-            for key in _TRANSLATION_SETTINGS
-        )
+        and not isPseudo and not changedSettings
         and (previous.location == current.location
-             or codingBases(previous) == codingBases(current))
+             or (locusIsOccupied and codingBases(previous) == codingBases(current)))
     ):
         return ()
-    current.qualifiers.pop("translation", None)
+    retired = current.qualifiers.pop("translation")
+    appendQualifierValues(current, "vibegene_source_translation", qualifierStrings(retired))
     return (f"Removed the stale translation of CDS {label!r}.",)
 
 
 def _reconcileCdsIdentity(
-    revision: SequenceRevision,
-    projection: SequenceFeature,
     original: SeqFeature,
     feature: SeqFeature,
     sequence: Seq,
     qualifiers: dict[str, object] | None,
+    *, changedSettings: bool, locusIsOccupied: bool,
 ) -> tuple[str, ...]:
     locusChanged = original.location != feature.location
-    changedSettings = any(
-        original.qualifiers.get(key) != feature.qualifiers.get(key)
-        for key in (*_TRANSLATION_SETTINGS, *CDS_INTERPRETATION_FLAGS)
-    )
     reason = None
     if feature.type != "CDS" or locusChanged:
         reason = "the coding locus or feature type changed"
     elif changedSettings:
         before = supportedPeptide(original, sequence)
-        if (revision.hasUnverifiedFeatureTraversal(projection) or before is None
-                or before != supportedPeptide(feature, sequence)):
+        if (not locusIsOccupied or before is None or before != supportedPeptide(feature, sequence)):
             reason = "edited coding settings changed or obscured the peptide"
     if (reason is None and "translation" in (qualifiers or {})
-            and feature.qualifiers["translation"] != original.qualifiers.get("translation")):
+            and _qualifierChanged(original, feature, "translation")):
         peptide = supportedPeptide(feature, sequence)
         supplied = qualifierStrings(feature.qualifiers["translation"])
-        if (revision.hasUnverifiedFeatureTraversal(projection) or peptide is None or len(supplied) != 1
+        if (not locusIsOccupied or peptide is None or len(supplied) != 1
                 or "".join(supplied[0].split()).upper() not in (peptide, peptide.removesuffix("*"))):
             reason = "the replacement translation cannot support the inherited protein identity"
     warnings: tuple[str, ...] = ()
     if reason:
         warnings = retireProteinIdentity(feature, reason, sameLocus=not locusChanged, previous=original)
     if locusChanged and "transl_except" in original.qualifiers and "transl_except" not in (qualifiers or {}):
-        lost = feature.qualifiers.pop("transl_except")
+        lost = feature.qualifiers.pop("transl_except", original.qualifiers["transl_except"])
         lostValues = [str(item) for item in (lost if isinstance(lost, (list, tuple)) else [lost])]
         appendQualifierValues(feature, "vibegene_lost_except", lostValues)
         feature.qualifiers.pop(CDS_EXCEPTION_MAP, None)
@@ -313,13 +341,15 @@ def editAnnotation(
     revision: SequenceRevision, featureId: str, *, label: str | None = None,
     featureType: str | None = None, parts: tuple[SelectionSegment, ...] | None = None,
     strand: int | None = None, color: str | None = None,
-    qualifiers: dict[str, object] | None = None, recordId: str | None = None,
+    qualifiers: dict[str, object] | None = None, removeQualifiers: tuple[str, ...] = (),
+    recordId: str | None = None,
 ) -> AnnotationEdit:
     """Edit one annotation by ID, preserving untouched location and qualifier values.
 
     Supply explicit parts to change the location or strand. Omitted color preserves
     it and empty color clears it. Unsupported imported locations allow metadata edits.
     An explicitly supplied CDS translation replaces the previous qualifier.
+    Use removeQualifiers to delete keys, including native presence-only flags.
     """
     projection = revision.getFeature(featureId)
     featureIds = revisionFeatureIds(revision)
@@ -340,16 +370,29 @@ def editAnnotation(
     elif strand is not None:
         raise ValueError("Supply ordered parts to change an annotation strand.")
     _changeColor(feature, color)
+    for key in removeQualifiers:
+        _validateEditableQualifier(key)
+        feature.qualifiers.pop(key, None)
     _changeQualifiers(feature, qualifiers)
-    warnings = ()
-    if feature.type != "CDS" or "translation" not in (qualifiers or {}):
-        warnings = _removeStaleTranslation(
-            original, feature, payload.seq, projection.label, isRna=revision.moleculeType == "RNA",
-        )
+    warnings: tuple[str, ...] = ()
     if original.type == "CDS":
-        warnings += _reconcileCdsIdentity(
-            revision, projection, original, feature, payload.seq, qualifiers,
+        occupied = _codingLocusIsOccupied(revision, projectFeature(feature, featureId))
+        changedSettings = any(
+            _qualifierChanged(original, feature, key)
+            for key in (*_TRANSLATION_SETTINGS, *CDS_INTERPRETATION_FLAGS)
         )
+        warnings = _reconcileCdsIdentity(
+            original, feature, payload.seq, qualifiers,
+            changedSettings=changedSettings, locusIsOccupied=occupied,
+        )
+        replacementTranslation = "translation" in (qualifiers or {}) and _qualifierChanged(
+            original, feature, "translation",
+        )
+        if feature.type != "CDS" or not replacementTranslation:
+            warnings += _removeStaleTranslation(
+                original, feature, payload.seq, projection.label, isRna=revision.moleculeType == "RNA",
+                locusIsOccupied=occupied, changedSettings=changedSettings,
+            )
     if canonicalFeature(original, len(revision)) == canonicalFeature(feature, len(revision)):
         return AnnotationEdit(revision, featureId)
     if original.location != feature.location or original.type != feature.type:

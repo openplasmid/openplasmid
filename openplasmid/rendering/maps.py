@@ -62,6 +62,9 @@ def _selectionSummaryLabel(
     return f"Selected {first:,}–{last:,}{wrap} · {len(selection):,} {unit}"
 
 
+selectionSummaryLabel = _selectionSummaryLabel
+
+
 def overviewSvg(
     session: MapSession, *, width: int = 900, displayName: str | None = None,
 ) -> str:
@@ -139,6 +142,7 @@ class MapFigureSource:
     cdsTranslations: tuple[CdsTranslation, ...] = ()
     frameTranslation: FrameTranslation | None = None
     mapFeatureTypes: frozenset[str] | None = LANDMARK_TYPES
+    printLabels: bool = False
 
     @property
     def selectedFeatureId(self) -> str | None:
@@ -146,7 +150,11 @@ class MapFigureSource:
 
     @property
     def visibleFeatures(self) -> tuple[SequenceFeature, ...]:
-        return mapFeatures(self.revision, self.mapFeatureTypes, self.selectedFeatureId)
+        features = mapFeatures(self.revision, self.mapFeatureTypes, self.selectedFeatureId)
+        if self.printLabels:
+            return tuple(feature for feature in features
+                         if not isWholeRecordSource(feature, len(self.revision)))
+        return features
 
     @property
     def visibleCdsTranslations(self) -> tuple[CdsTranslation, ...]:
@@ -349,7 +357,8 @@ def _restrictionLegend(source: MapFigureSource, shapes: list[str], width: int, y
     if not source.restrictionSites:
         return
     names = tuple(dict.fromkeys(site.enzymeName for site in source.restrictionSites))
-    entries = [("Recognition", colors.AMBER)]
+    recognitionColor = colors.ACCENT if source.printLabels and source.restrictionRecipe else colors.AMBER
+    entries = [("Recognition", recognitionColor)]
     if source.restrictionCuts:
         entries.extend((("Top cut", colors.GREEN), ("Bottom cut", colors.RED)))
     x = 16.0
@@ -507,6 +516,21 @@ def _circularCallouts(
     return replace(layout, callouts=tuple(fittedCallouts), hiddenLabelCount=hiddenCount)
 
 
+def _fitPrintedTicks(layout: CircularMapLayout) -> CircularMapLayout:
+    accepted: list[tuple[float, float, float]] = []
+    ticks = []
+    for tick in layout.ticks:
+        if tick.showLabel:
+            halfWidth = textWidth(tick.label, 10, False) / 2 + 3
+            if any(abs(tick.labelY - y) < 12 and abs(tick.labelX - x) < halfWidth + width
+                   for x, y, width in accepted):
+                tick = replace(tick, showLabel=False)
+            else:
+                accepted.append((tick.labelX, tick.labelY, halfWidth))
+        ticks.append(tick)
+    return replace(layout, ticks=tuple(ticks))
+
+
 def _circularScene(
     source: MapFigureSource, width: int, height: int,
     hoveredFeatureId: str | None, focusedSite: RecognitionSite | None, inspector: bool, native: bool,
@@ -526,6 +550,8 @@ def _circularScene(
         labelFooter=20 if miniature else footer, showCalloutIntervals=showIntervals,
         arcLabelWidth=_arcLabelWidth if showIntervals and width >= 720 else None,
     )
+    if source.printLabels:
+        layout = _fitPrintedTicks(layout)
     shapes = _startMapSvg(source, width, height, inspector)
     shapes.append(
         f'<circle class="map-backbone" cx="{layout.cx:.3f}" cy="{layout.cy:.3f}" '
@@ -737,7 +763,7 @@ def _linearScene(
     for feature in features:
         if isWholeRecordSource(feature, len(revision)):
             if source.options.showFeatures and not backboneTitle:
-                backboneTitle = f"<title>{xmlText(feature.label)}</title>"
+                backboneTitle = f"<title>{xmlText(feature.displayLabel)}</title>"
         else:
             laneFeatures.append(feature)
     spans = buildLinearFeatureSpans(geometry, tuple(laneFeatures), source.options)
@@ -792,13 +818,14 @@ def _linearScene(
             _drawTranslationTrack(shapes, track, geometry, y)
             visibleTranslations += 1
     if not embedded:
-        _linearSelectionLabel(shapes, source, geometry, height)
+        if not native:
+            _linearSelectionLabel(shapes, source, geometry, height)
         _restrictionLegend(source, shapes, width, height - 31)
     hiddenCount = len(spans) - len(linearHits) + len(translations) - visibleTranslations
     status = f"{len(linearHits)} mapped segments"
     if hiddenCount:
         status += f" · {hiddenCount} below canvas"
-        if compact and not embedded and not source.selection:
+        if compact and not embedded and not native and not source.selection:
             shapes.append(_text(f"{hiddenCount} below canvas", geometry.left + geometry.width,
                                 height - 12, anchor="end", pixels=10))
     shapes.append("</svg>")
@@ -810,6 +837,8 @@ def _linearSelectionLabel(
     shapes: list[str], source: MapFigureSource,
     geometry: OverviewLayout, height: int,
 ) -> None:
+    if source.selection is None:
+        return
     summary = _selectionSummaryLabel(source.selection, source.revision, source.unit)
     shapes.append(_text(summary, geometry.left, height - 12, cssClass="selection-summary", fill=colors.ACCENT_INK))
     if source.selection is None or source.selection.featureId is None:
@@ -817,7 +846,7 @@ def _linearSelectionLabel(
     selectedFeature = source.revision.findFeature(source.selectedFeatureId)
     if selectedFeature is not None:
         remaining = geometry.width - textWidth(summary, 11, False) - 12
-        label = fitSvgText(" ".join(selectedFeature.label.split()), remaining, 11, bold=True)
+        label = fitSvgText(" ".join(selectedFeature.displayLabel.split()), remaining, 11, bold=True)
         if label:
             shapes.append(_text(label, geometry.left + geometry.width, height - 12,
                                 cssClass="selected-feature-label", anchor="end", fill=colors.INK, bold=True))
@@ -846,7 +875,7 @@ def _linearScale(shapes: list[str], geometry: OverviewLayout, y: float) -> None:
 def _linearFeatureLabel(shapes: list[str], span: LinearFeatureSpan, y: float, right: float, fill: str) -> float:
     """Fit the label inside its arrow or in the gap after it. Return the clickable right edge."""
     x0, x1 = span.xStart, span.xEnd
-    name = " ".join(span.feature.label.split())
+    name = " ".join(span.feature.displayLabel.split())
     inside = x1 - x0 - 7
     label = name
     for candidate in dict.fromkeys((name, name.partition(" (")[0])):
@@ -892,7 +921,7 @@ def _linearFeatures(
             hovered = feature.featureId == hoveredFeatureId
             fill = colors.annotationColor(feature)
             stroke = colors.INK if selected else (colors.ACCENT if hovered else colors.featureBorderColor(fill))
-            shapes.append(f'<g class="map-feature"><title>{xmlText(feature.label)}</title>')
+            shapes.append(f'<g class="map-feature"><title>{xmlText(feature.displayLabel)}</title>')
             shapes.append(svgPolygon(_linearArrow(x0, x1, y, 14, strand), fill, stroke, 1.2 if selected else 0.75))
             right = neighbors[index + 1].xStart if index + 1 < len(neighbors) else geometry.left + geometry.width
             hitRight = _linearFeatureLabel(shapes, span, y, right, fill)

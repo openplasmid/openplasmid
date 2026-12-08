@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 CDS_ENDS = "vibegene_cds_ends"
 CDS_REVIEW = "vibegene_cds_review"
 PARTIAL_QUALIFIER = "vibegene_partial"
-PARTIAL_OPERATIONS = ("digest", "pcr", "assembly")
+PARTIAL_OPERATIONS = ("digest", "pcr", "assembly", "selection")
 CDS_INTERPRETATION_FLAGS = ("pseudo", "pseudogene", "ribosomal_slippage", "exception", "partial")
 CDS_EXCEPTION_MAP = "vibegene_except_map"
 MISSING_PARENT_END = "the parent does not identify its missing coding end"

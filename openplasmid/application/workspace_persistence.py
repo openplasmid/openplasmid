@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
+import sqlite3
 from typing import TYPE_CHECKING
 from uuid import NAMESPACE_URL, uuid5
 
@@ -11,6 +13,7 @@ from openplasmid.application.pcr_session import RetainedPcrRun, pcrOutput
 from openplasmid.application.workspace_preferences import RecordPreferenceStore, RecordPreferences
 from openplasmid.domain.provenance import OutputReference
 from openplasmid.domain.sequence import SequenceRevision
+from openplasmid.domain.trace_evidence import TraceAttachment
 from openplasmid.io.digestion import SavedDigestion
 from openplasmid.io.formats import SequenceImportResult
 from openplasmid.operations.conversion import DEFAULT_GENETIC_CODE, GeneticCodePreference
@@ -58,20 +61,40 @@ class IntakeRebind:
 
 @dataclass(frozen=True, slots=True)
 class _PreparedSave:
-    project: ProjectRepository
+    registeredCapture: SequenceImportResult | None
+    storedPreferences: RecordPreferences
+    siblingBindings: tuple[IntakeRebind, ...]
+    reconciliationError: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceSaveSnapshot:
+    """Thread-safe in-memory state captured before off-thread SQLite project persistence."""
+
+    workspaceId: str
+    startedDetached: bool
+    repository: ProjectRepository | None
+    target: DocumentTarget
+    name: str
+    revision: SequenceRevision
+    pendingDigestion: object | None
     requestId: str
     editEvidence: AnnotationEvidence | None
     capture: SequenceImportResult | None
     independent: bool
     preferredName: str | None
+    nameEditVersion: int | None
+    preferenceVersion: int
     geneticCode: GeneticCodePreference | None
+    codeEditVersion: int | None
     registeredCapture: SequenceImportResult | None
-    storedPreferences: RecordPreferences
-    siblingBindings: tuple[IntakeRebind, ...]
     evidence: AnalysisEvidence
     analysisArgs: dict[str, object]
     preferenceCapture: SequenceImportResult | None
     intakeGeneticCodes: dict[int, GeneticCodePreference]
+    intakeCodeVersions: dict[int, int]
+    siblingTargets: tuple[tuple[DocumentTarget, int], ...]
+    traceAttachments: tuple[TraceAttachment, ...] = ()
 
 
 def _matchCaptureOrNone(
@@ -141,78 +164,160 @@ def collectAnalysisEvidence(
     )
 
 
+def _siblingOrdinal(document: WorkspaceDocument, capture: SequenceImportResult) -> int | None:
+    """Find an untouched draft at its original one-based capture ordinal."""
+    revision = document.revision
+    ordinal = revision.sourceOrdinal
+    if (
+        ordinal is None or not 1 <= ordinal <= len(capture.records)
+        or capture.records[ordinal - 1].revisionId != revision.revisionId
+        or not document.hasUnsavedRoot or document.session.hasEdits or document.session.canRedo
+        or document.capture is None or document.capture.source.artifactId != capture.source.artifactId
+    ):
+        return None
+    return ordinal
+
+
+def _intakeSiblingTargets(
+    workspace: Workspace, capture: SequenceImportResult,
+    exceptDocument: WorkspaceDocument | None = None,
+) -> tuple[tuple[DocumentTarget, int], ...]:
+    return tuple(
+        (workspace.targetFor(document.documentId), ordinal)
+        for document in workspace.documents
+        if document is not exceptDocument and (ordinal := _siblingOrdinal(document, capture)) is not None
+    )
+
+
+def _intakeBindings(
+    project: ProjectRepository, registered: SequenceImportResult,
+    targets: tuple[tuple[DocumentTarget, int], ...],
+) -> tuple[IntakeRebind, ...]:
+    bindings: list[IntakeRebind] = []
+    for target, ordinal in targets:
+        revision = registered.records[ordinal - 1]
+        bindings.append(IntakeRebind(
+            target, revision, RecordPreferenceStore.readFromProject(project, revision.recordId),
+            project.getSavedRevision(revision.recordId) is None,
+        ))
+    return tuple(bindings)
+
+
 def prepareIntakeRebind(
     workspace: Workspace,
     project: ProjectRepository,
     capture: SequenceImportResult,
     registered: SequenceImportResult,
-    *,
-    exceptDocument: WorkspaceDocument | None = None,
 ) -> tuple[IntakeRebind, ...]:
-    """Stage draft tabs without edits or redo history for the registered intake."""
-    originalRevisions = {revision.revisionId: index for index, revision in enumerate(capture.records)}
-    bindings: list[IntakeRebind] = []
-    for document in workspace.documents:
-        index = originalRevisions.get(document.revision.revisionId)
-        if (
-            document is exceptDocument or not document.hasUnsavedRoot or document.session.canRedo
-            or index is None or document.capture is None
-            or document.capture.source.artifactId != capture.source.artifactId
-        ):
-            continue
-        revision = registered.records[index]
-        existing = next(
-            (doc for doc in workspace.documents if doc.revision.revisionId == revision.revisionId),
-            None,
-        )
-        bindings.append(IntakeRebind(
-            workspace.targetFor(document.documentId),
-            revision,
-            RecordPreferenceStore.readFromProject(project, revision.recordId),
-            existing is None and project.getSavedRevision(revision.recordId) is None,
-        ))
-    return tuple(bindings)
+    """Stage unchanged draft tabs for the registered intake."""
+    return _intakeBindings(project, registered, _intakeSiblingTargets(workspace, capture))
 
 
 def applyIntakeRebind(
     workspace: Workspace,
     preferences: RecordPreferenceStore,
+    original: SequenceImportResult,
     capture: SequenceImportResult,
     bindings: tuple[IntakeRebind, ...],
 ) -> None:
-    """Commit staged intake rebindings across open sibling tabs."""
+    """Revalidate and bind unchanged sibling tabs to the committed intake."""
+    openRevisionIds = {document.revision.revisionId for document in workspace.documents}
     for binding in bindings:
+        if not workspace.documentMatchesTarget(binding.target):
+            continue
         document = workspace.getDocument(binding.target.documentId)
+        if _siblingOrdinal(document, original) != binding.revision.sourceOrdinal:
+            continue
         recordId = binding.revision.recordId
         preferences.rebindLocalPreferences(binding.target.recordId, recordId)
         preferences.store(recordId, binding.preferences)
         document.capture = capture
         document.session.adoptEquivalentRevision(binding.revision)
-        document.hasUnsavedRoot = binding.isDraft
+        document.hasUnsavedRoot = binding.isDraft and binding.revision.revisionId not in openRevisionIds
+        openRevisionIds.add(binding.revision.revisionId)
 
 
 def _resolveSaveProject(
-    workspace: Workspace, project: ProjectRepository | None,
-) -> ProjectRepository:
+    workspace: Workspace, project: ProjectRepository | None, *, allowMissingProject: bool,
+) -> ProjectRepository | None:
     if workspace.project is not None:
         if project is not None and project.path != workspace.project.path:
             raise ValueError("Save into the current project, or switch projects first.")
         return workspace.project
-    if project is None:
+    if project is None and not allowMissingProject:
         raise ValueError("Choose a project before saving this sequence.")
     return project
 
 
-def _prepareSave(
+def _applySavedDocumentState(
     workspace: Workspace,
     preferences: RecordPreferenceStore,
     document: WorkspaceDocument,
+    snapshot: WorkspaceSaveSnapshot,
+    prepared: _PreparedSave,
+    saved: SequenceRevision,
+) -> set[str]:
+    target = snapshot.target
+    preferences.rebindLocalPreferences(target.recordId, saved.recordId)
+    registeredCapture = prepared.registeredCapture
+    if registeredCapture is not None and registeredCapture.source.artifactId == saved.sourceArtifactId:
+        preferences.projectRecordIds.update(record.recordId for record in registeredCapture.records)
+        if snapshot.capture is not None:
+            applyIntakeRebind(
+                workspace, preferences, snapshot.capture, registeredCapture, prepared.siblingBindings,
+            )
+    else:
+        registeredCapture = None
+    document.capture = registeredCapture
+    preferenceCapture = snapshot.preferenceCapture
+    if snapshot.capture is not None and preferenceCapture is snapshot.capture:
+        preferenceCapture = registeredCapture
+    if preferenceCapture is not None:
+        preferences.adoptIntakeGeneticCodePreferences(
+            preferenceCapture, snapshot.intakeGeneticCodes, committedVersions=snapshot.intakeCodeVersions,
+        )
+    preferences.adoptNamedPreferences(
+        saved.recordId, prepared.storedPreferences, snapshot.nameEditVersion, snapshot.codeEditVersion,
+    )
+    document.session.adoptEquivalentRevision(saved)
+    document.session.markTracesStored(saved.revisionId, snapshot.traceAttachments)
+    document.hasUnsavedRoot = False
+    document.pendingDigestion = None
+    document.pendingPcr = None
+    savedRevisions = {target.revisionId, saved.revisionId}
+    if registeredCapture is not None:
+        savedRevisions.update(
+            record.revisionId for record in registeredCapture.records if record.recordId == saved.recordId
+        )
+    for peer in workspace.documents:
+        if peer.revision.revisionId in savedRevisions and not peer.session.hasEdits:
+            peer.hasUnsavedRoot = False
+    affectedRecords = {saved.recordId}
+    if preferenceCapture is not None:
+        affectedRecords.update(record.recordId for record in preferenceCapture.records)
+    return affectedRecords
+
+
+def captureWorkspaceSaveSnapshot(
+    workspace: Workspace,
+    preferences: RecordPreferenceStore,
     target: DocumentTarget,
     name: str,
     requestId: str | None,
     project: ProjectRepository | None,
-) -> _PreparedSave:
-    resolvedProject = _resolveSaveProject(workspace, project)
+    *,
+    allowMissingProject: bool = False,
+) -> WorkspaceSaveSnapshot:
+    """Validate draft invariants and snapshot in-memory save inputs without SQLite I/O."""
+    if not workspace.targetIsCurrent(target):
+        raise StaleWorkspaceError("The sequence changed before it could be saved.")
+    document = workspace.getDocument(target.documentId)
+    if not document.isDraft:
+        raise StaleWorkspaceError("Only draft sequences can be saved as new records.")
+    if document.pendingDigestion is not None:
+        workspace.digestions.requireAdoptable(document.pendingDigestion.result)
+    resolved = _resolveSaveProject(workspace, project, allowMissingProject=allowMissingProject)
+
     if requestId is None:
         requestKey = f"vibeGene:save:{target.documentId}:{target.revisionId}:{name}"
         requestId = str(uuid5(NAMESPACE_URL, requestKey))
@@ -221,33 +326,25 @@ def _prepareSave(
     assert base is not None
     capture = _matchCaptureOrNone(document.capture, base)
     independent = document.isIndependentIntake and capture is not None
-    preferredName = preferences.localPreferredNames.get(target.recordId)
-    geneticCode = preferences.localGeneticCodePreferences.get(target.recordId)
+    nameEdit = preferences.pendingName(target.recordId)
+    codeEdit = preferences.pendingCodeEdit(target.recordId)
+    geneticCode = codeEdit.value if codeEdit is not None else None
     if geneticCode is None and base.recordId != target.recordId:
         inheritedCode = preferences.geneticCodePreference(document)
         if inheritedCode != DEFAULT_GENETIC_CODE:
             geneticCode = inheritedCode
 
     registeredCapture = document.capture
-    storedPreferences = RecordPreferences(
-        preferences.preferredNames.get(target.recordId),
-        preferences.geneticCodePreferences.get(target.recordId, DEFAULT_GENETIC_CODE),
+    canRebindIntake = (
+        editEvidence is None
+        and capture is not None
+        and not independent
+        and target.recordId not in preferences.projectRecordIds
     )
-    siblingBindings: tuple[IntakeRebind, ...] = ()
-    if (editEvidence is None and capture is not None
-            and not independent and target.recordId not in preferences.projectRecordIds):
-        known = resolvedProject.findMatchingIntake(capture)
-        if known is not None:
-            assert document.revision.sourceOrdinal is not None
-            knownRecord = known.records[document.revision.sourceOrdinal - 1]
-            storedPreferences = RecordPreferenceStore.readFromProject(
-                resolvedProject, knownRecord.recordId,
-            )
-            if known.source.artifactId != capture.source.artifactId:
-                registeredCapture = known
-                siblingBindings = prepareIntakeRebind(
-                    workspace, resolvedProject, capture, known, exceptDocument=document,
-                )
+    siblingTargets = (
+        _intakeSiblingTargets(workspace, capture, exceptDocument=document)
+        if canRebindIntake and capture is not None else ()
+    )
 
     evidence = workspace.analysisEvidence(
         base, digestion=document.pendingDigestion, pcr=document.pendingPcr,
@@ -265,65 +362,138 @@ def _prepareSave(
     if preferenceCapture is None and analysisArgs:
         preferenceCapture = evidence.capture
     intakeGeneticCodes = preferences.intakeGeneticCodePreferences(preferenceCapture)
-    return _PreparedSave(
-        project=resolvedProject,
+    intakeCodeVersions = (
+        {
+            ordinal: pending.version
+            for ordinal, item in enumerate(preferenceCapture.records, start=1)
+            if (pending := preferences.pendingCodeEdit(item.recordId)) is not None
+        }
+        if preferenceCapture is not None else {}
+    )
+    return WorkspaceSaveSnapshot(
+        workspaceId=workspace.workspaceId,
+        startedDetached=workspace.project is None,
+        repository=resolved,
+        target=target,
+        name=name,
+        revision=document.revision,
+        pendingDigestion=document.pendingDigestion,
         requestId=requestId,
         editEvidence=editEvidence,
         capture=capture,
         independent=independent,
-        preferredName=preferredName,
+        preferredName=nameEdit.value if nameEdit is not None else None,
+        nameEditVersion=nameEdit.version if nameEdit is not None else None,
+        preferenceVersion=preferences.version,
         geneticCode=geneticCode,
+        codeEditVersion=codeEdit.version if codeEdit is not None else None,
         registeredCapture=registeredCapture,
-        storedPreferences=storedPreferences,
-        siblingBindings=siblingBindings,
         evidence=evidence,
         analysisArgs=analysisArgs,
         preferenceCapture=preferenceCapture,
         intakeGeneticCodes=intakeGeneticCodes,
+        intakeCodeVersions=intakeCodeVersions,
+        siblingTargets=siblingTargets,
+        traceAttachments=document.session.traceAttachments,
     )
 
 
-def _applySavedDocumentState(
+def commitWorkspaceSaveSnapshot(
+    snapshot: WorkspaceSaveSnapshot,
+    *,
+    project: ProjectRepository | None = None,
+    projectPath: Path | None = None,
+    openProject: Callable[[Path], ProjectRepository] | None = None,
+) -> tuple[ProjectRepository, _PreparedSave, SequenceRevision]:
+    """Perform all SQLite opens, lookups, and atomic revision persistence (thread-safe)."""
+    resolvedProject = snapshot.repository or project
+    if resolvedProject is None:
+        assert projectPath is not None and openProject is not None
+        resolvedProject = openProject(projectPath)
+    elif project is not None and project.path != resolvedProject.path:
+        raise ValueError("The chosen destination changed before saving.")
+
+    preference = {"preferredName": snapshot.preferredName} if snapshot.nameEditVersion is not None else {}
+    saved = resolvedProject.saveRevision(
+        snapshot.revision,
+        snapshot.name,
+        requestId=snapshot.requestId,
+        capture=snapshot.capture if snapshot.editEvidence is None else None,
+        independent=snapshot.independent and snapshot.editEvidence is None,
+        digestion=snapshot.pendingDigestion,
+        annotationEvidence=snapshot.editEvidence,
+        analysisAnnotations=snapshot.evidence.annotations,
+        geneticCodePreference=snapshot.geneticCode,
+        intakeGeneticCodePreferences=snapshot.intakeGeneticCodes,
+        **preference,
+        **({"traceAttachments": snapshot.traceAttachments} if snapshot.traceAttachments else {}),
+        **snapshot.analysisArgs,  # type: ignore[arg-type]
+    )
+    registeredCapture = snapshot.registeredCapture
+    siblingBindings: tuple[IntakeRebind, ...] = ()
+    try:
+        if (
+            snapshot.capture is not None and snapshot.editEvidence is None
+            and saved.sourceArtifactId is not None
+            and saved.sourceArtifactId != snapshot.capture.source.artifactId
+        ):
+            # The transaction can adopt an intake registered by another writer.
+            registeredCapture = resolvedProject.getIntake(saved.sourceArtifactId)
+            siblingBindings = _intakeBindings(resolvedProject, registeredCapture, snapshot.siblingTargets)
+        storedPreferences = RecordPreferenceStore.readFromProject(resolvedProject, saved.recordId)
+    except (OSError, ValueError, KeyError, sqlite3.Error) as error:
+        # Post-commit reads cannot turn a durable save into a failed write.
+        prepared = _PreparedSave(None, RecordPreferences(), (), str(error))
+    else:
+        prepared = _PreparedSave(registeredCapture, storedPreferences, siblingBindings)
+    return resolvedProject, prepared, saved
+
+
+def finalizeWorkspaceSave(
     workspace: Workspace,
     preferences: RecordPreferenceStore,
-    document: WorkspaceDocument,
-    target: DocumentTarget,
+    snapshot: WorkspaceSaveSnapshot,
+    repository: ProjectRepository,
     prepared: _PreparedSave,
     saved: SequenceRevision,
-    siblingBindings: tuple[IntakeRebind, ...],
-) -> None:
-    registeredCapture = prepared.registeredCapture
-    if registeredCapture is not None and registeredCapture.source.artifactId == saved.sourceArtifactId:
-        preferences.projectRecordIds.update(record.recordId for record in registeredCapture.records)
-        applyIntakeRebind(workspace, preferences, registeredCapture, siblingBindings)
-    else:
-        registeredCapture = None
-    document.capture = registeredCapture
-    preferenceCapture = prepared.preferenceCapture
-    if prepared.capture is not None and preferenceCapture is prepared.capture:
-        preferenceCapture = registeredCapture
-    if preferenceCapture is not None:
-        preferences.adoptIntakeGeneticCodePreferences(preferenceCapture, prepared.intakeGeneticCodes)
-    preferences.store(saved.recordId, RecordPreferences(
-        prepared.preferredName or prepared.storedPreferences.preferredName,
-        prepared.geneticCode if prepared.geneticCode is not None
-        else prepared.storedPreferences.geneticCode,
-    ))
-    preferences.localPreferredNames.pop(target.recordId, None)
-    preferences.localGeneticCodePreferences.pop(target.recordId, None)
-    document.session.adoptEquivalentRevision(saved)
-    document.hasUnsavedRoot = False
-    document.pendingDigestion = None
-    document.pendingPcr = None
-    savedRevisions = {target.revisionId, saved.revisionId}
-    if registeredCapture is not None:
-        savedRevisions.update(
-            record.revisionId for record in registeredCapture.records if record.recordId == saved.recordId
+    closePlan: ClosePlan | None,
+    attachProject: Callable[[ProjectRepository], None],
+) -> SequenceRevision:
+    """Revalidate target currency and bind committed save state back on the GUI thread."""
+    target = snapshot.target
+    closeCurrent = closePlan is None or workspace.closeIsCurrent(closePlan)
+    project = workspace.project
+    currentVersion = workspace.taskContext(False).projectVersion
+    sameProject = project is not None and project.path == repository.path
+    attachedHere = snapshot.startedDetached and sameProject and currentVersion == target.projectVersion + 1
+    if (
+        workspace.workspaceId != snapshot.workspaceId
+        or (project is not None and not sameProject)
+        or (currentVersion != target.projectVersion and not attachedHere)
+    ):
+        raise StaleWorkspaceError(
+            f"Saved {saved.name} in {repository.path}. The workspace or active project changed."
         )
-    for peer in workspace.documents:
-        if peer.revision.revisionId in savedRevisions and not peer.session.hasEdits:
-            peer.hasUnsavedRoot = False
-    workspace.synchronizeAlignment()
+    if not workspace.documentMatchesTarget(target):
+        raise StaleWorkspaceError(f"Saved {saved.name}. Its original tab changed or closed.")
+    if prepared.reconciliationError is not None:
+        raise StaleWorkspaceError(
+            f"Saved {saved.name}. Could not load its project state: {prepared.reconciliationError}"
+        )
+    document = workspace.getDocument(target.documentId)
+    attachProject(repository)
+    affectedRecords = _applySavedDocumentState(workspace, preferences, document, snapshot, prepared, saved)
+    try:
+        preferences.persistEditsAfter(repository, affectedRecords, snapshot.preferenceVersion)
+    except (OSError, ValueError, KeyError, sqlite3.Error) as error:
+        raise StaleWorkspaceError(
+            f"Saved {saved.name}. Could not write later record preferences: {error}"
+        ) from error
+    finally:
+        workspace.synchronizeAlignment()
+    if not closeCurrent:
+        raise StaleWorkspaceError("The save committed, but the close review changed.")
+    return saved
 
 
 def saveWorkspaceDocument(
@@ -342,35 +512,10 @@ def saveWorkspaceDocument(
     document = workspace.getDocument(target.documentId)
     if not document.isDraft:
         return document.revision
-    if document.pendingDigestion is not None:
-        workspace.digestions.requireAdoptable(document.pendingDigestion.result)
-
-    prepared = _prepareSave(workspace, preferences, document, target, name, requestId, project)
-    preference = {"preferredName": prepared.preferredName} if prepared.preferredName else {}
-    saved = prepared.project.saveRevision(
-        document.revision,
-        name,
-        requestId=prepared.requestId,
-        capture=prepared.capture if prepared.editEvidence is None else None,
-        independent=prepared.independent and prepared.editEvidence is None,
-        digestion=document.pendingDigestion,
-        annotationEvidence=prepared.editEvidence,
-        analysisAnnotations=prepared.evidence.annotations,
-        geneticCodePreference=prepared.geneticCode,
-        intakeGeneticCodePreferences=prepared.intakeGeneticCodes,
-        **preference,
-        **prepared.analysisArgs,  # type: ignore[arg-type]
+    snapshot = captureWorkspaceSaveSnapshot(
+        workspace, preferences, target, name, requestId, project,
     )
-    closeCurrent = closePlan is None or workspace.closeIsCurrent(closePlan)
-    if not workspace.targetIsCurrent(target):
-        raise StaleWorkspaceError("The save committed, but its original tab changed.")
-    siblingBindings = tuple(
-        binding for binding in prepared.siblingBindings if workspace.targetIsCurrent(binding.target)
+    repository, prepared, saved = commitWorkspaceSaveSnapshot(snapshot)
+    return finalizeWorkspaceSave(
+        workspace, preferences, snapshot, repository, prepared, saved, closePlan, attachProject,
     )
-    attachProject(prepared.project)
-    _applySavedDocumentState(
-        workspace, preferences, document, target, prepared, saved, siblingBindings,
-    )
-    if not closeCurrent:
-        raise StaleWorkspaceError("The save committed, but the close review changed.")
-    return saved

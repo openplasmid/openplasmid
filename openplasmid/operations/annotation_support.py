@@ -28,6 +28,11 @@ class AnnotationEdit:
     warnings: tuple[str, ...] = ()
 
 
+def isReferenceOnlyStrand(revision: SequenceRevision, strand: int | None) -> bool:
+    """A reverse reference match on declared ssDNA has no corresponding physical strand."""
+    return revision.strandState == "single" and strand == -1
+
+
 def validateLabel(value: str) -> str:
     """Validate and strip a single-line nonblank annotation label."""
     if type(value) is not str or not value.strip() or any(char in value for char in "\r\n\0"):

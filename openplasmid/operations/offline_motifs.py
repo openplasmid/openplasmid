@@ -15,13 +15,10 @@ from openplasmid.domain.features import (
     OFFLINE_MOTIF_CURATION,
 )
 from openplasmid.domain.primers import PrimerRevision, SavedPrimerPair
-from openplasmid.domain.sequence import (
-    ANNOTATION_TRAVERSAL_QUALIFIER,
-    VALIDATED_ANNOTATION_TRAVERSAL,
-    SequenceRevision,
-)
+from openplasmid.domain.sequence import SequenceRevision
 from openplasmid.operations.annotation_support import (
     AnnotationEdit,
+    isReferenceOnlyStrand,
     buildFeatureLocation,
     featureLocus,
     finishAnnotationEdit,
@@ -38,7 +35,7 @@ from openplasmid.operations.conversion import (
 )
 from openplasmid.operations.orfs import OrfOptions, scanOrfs
 from openplasmid.operations.pcr import PcrSettings, previewPrimerBindings
-from openplasmid.operations.search import searchSequence
+from openplasmid.operations.search import MAX_SEARCH_HITS, iterExactDnaHits
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +53,7 @@ class OfflineMotifHit:
     alreadyAnnotated: bool = False
     overlappingLabels: tuple[str, ...] = ()
     extraQualifiers: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    referenceOnly: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +63,7 @@ class OfflineMotifReview:
     revisionId: str
     tableId: int
     hits: tuple[OfflineMotifHit, ...]
+    truncatedMotifs: tuple[str, ...] = ()
 
 
 # Ordered longest/most-specific first so shorter embedded tags are subsumed cleanly.
@@ -284,6 +283,7 @@ def scanCanonicalMotifs(
     revision: SequenceRevision,
     *,
     includePolyA: bool = False,
+    onTruncated: Callable[[str], None] | None = None,
     isCanceled: Callable[[], bool] = lambda: False,
 ) -> tuple[OfflineMotifHit, ...]:
     """Scan both strands for canonical plasmid promoters, operators and recombination sites."""
@@ -292,19 +292,20 @@ def scanCanonicalMotifs(
     circular = revision.topology == "circular"
     motifs = (*_DNA_MOTIFS, _POLYA_MOTIF) if includePolyA else _DNA_MOTIFS
     hits: list[OfflineMotifHit] = []
+    sequence = revision.sequence.upper()
     for label, pattern, featureType, extraQualifiers in motifs:
         if isCanceled():
             raise InterruptedError("Motif scan was canceled.")
-        result = searchSequence(
-            revision.sequence, pattern, "DNA",
-            circular=circular, maxMismatches=0, strandFilter="both", isCanceled=isCanceled,
-        )
-        if isCanceled():
-            raise InterruptedError("Motif scan was canceled.")
-        for match in result.hits:
+        accepted = 0
+        for match in iterExactDnaHits(sequence, pattern, circular=circular, isCanceled=isCanceled):
             parts = match.segments
             if not revision.containsStrandParts(parts, match.strand):
                 continue
+            if accepted == MAX_SEARCH_HITS:
+                if onTruncated is not None:
+                    onTruncated(label)
+                break
+            accepted += 1
             already, overlaps = _existingAnnotationContext(revision, parts, match.strand, label)
             hits.append(OfflineMotifHit(
                 hitId=_hitId(label, featureType, "dna_motif", parts, match.strand),
@@ -318,6 +319,7 @@ def scanCanonicalMotifs(
                 alreadyAnnotated=already,
                 overlappingLabels=overlaps,
                 extraQualifiers=extraQualifiers,
+                referenceOnly=isReferenceOnlyStrand(revision, match.strand),
             ))
     return tuple(hits)
 
@@ -389,17 +391,20 @@ def scanOfflineMotifs(
     if revision.moleculeType != "DNA":
         raise ValueError("Offline tag & motif scanning requires a DNA record.")
     hits: list[OfflineMotifHit] = []
+    truncated: list[str] = []
     if includePeptideTags:
         hits.extend(scanPeptideTags(revision, tableId=tableId, isCanceled=isCanceled))
     if includeDnaMotifs:
-        hits.extend(scanCanonicalMotifs(revision, includePolyA=includePolyA, isCanceled=isCanceled))
+        hits.extend(scanCanonicalMotifs(
+            revision, includePolyA=includePolyA, isCanceled=isCanceled, onTruncated=truncated.append,
+        ))
     if savedPrimerPairs:
         hits.extend(scanSavedPrimerLabels(revision, savedPrimerPairs, isCanceled=isCanceled))
     ordered = sorted(
         hits,
         key=lambda item: (item.alreadyAnnotated, item.parts[0][0], item.label.casefold(), item.strand),
     )
-    return OfflineMotifReview(revision.revisionId, tableId, tuple(ordered))
+    return OfflineMotifReview(revision.revisionId, tableId, tuple(ordered), tuple(truncated))
 
 
 def acceptOfflineMotifs(
@@ -416,6 +421,8 @@ def acceptOfflineMotifs(
     if not applicable:
         return AnnotationEdit(revision)
     for hit in applicable:
+        if hit.category == "dna_motif" and isReferenceOnlyStrand(revision, hit.strand):
+            raise ValueError("A reverse reference-only match on single-stranded DNA cannot be adopted.")
         if not revision.containsStrandParts(hit.parts, hit.strand):
             raise ValueError("A motif hit includes positions without bases on its annotated strand.")
 

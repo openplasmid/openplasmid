@@ -25,6 +25,7 @@ from openplasmid.domain.sequence import SequenceRevision
 from openplasmid.operations.annotation_support import (
     ALIAS_QUALIFIER,
     AnnotationEdit,
+    isReferenceOnlyStrand,
     FeatureLocus,
     buildFeatureLocation,
     featureLocus,
@@ -35,7 +36,7 @@ from openplasmid.operations.annotation_support import (
 )
 
 
-LabelStatus = Literal["new", "already_annotated", "overlap", "ambiguous", "dismissed"]
+LabelStatus = Literal["new", "already_annotated", "overlap", "ambiguous", "dismissed", "reference_only"]
 _KIND_TO_TYPE = {
     "replication_origin": "rep_origin",
     "selection_marker": "CDS",
@@ -270,9 +271,10 @@ def scanLabels(
             if isCanceled is not None and isCanceled():
                 raise InterruptedError("Label detection was canceled.")
             uniqueNames = frozenset(name for name in names if nameCounts[name] == 1)
-            reviewed.append(
-                _reviewSuggestion(item, features, decisions, uniqueNames, len(group) > 1)
-            )
+            if isReferenceOnlyStrand(revision, item.strand):
+                reviewed.append(replace(item, status="reference_only"))
+            else:
+                reviewed.append(_reviewSuggestion(item, features, decisions, uniqueNames, len(group) > 1))
     wholePlasmids = catalogue.identify(revision.sequence, circular=True) if circular else ()
     if isCanceled is not None and isCanceled():
         raise InterruptedError("Label detection was canceled.")
@@ -304,6 +306,8 @@ def acceptLabels(
     if not selected:
         return AnnotationEdit(revision)
     for item in selected:
+        if isReferenceOnlyStrand(revision, item.strand):
+            raise ValueError("A reverse reference-only match on single-stranded DNA cannot be adopted.")
         if item.strand is None:
             if not (revision.containsStrandParts(item.parts, 1)
                     and revision.containsStrandParts(item.parts, -1)):

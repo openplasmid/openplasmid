@@ -59,6 +59,7 @@ class AlignmentDocument:
     binding: TaskInput
     revision: SequenceRevision
     name: str
+    sourceGeneration: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,7 +138,7 @@ class AlignmentSession:
             if documentId not in documents:
                 self.setReference(None)
             elif previous[documentId].binding != documents[documentId].binding:
-                self._reference = self._availableRegion(self._reference, previous[documentId].revision)
+                self._reference = self._availableRegion(self._reference, previous[documentId])
                 self._clearPairs()
         for documentId, pair in tuple(self._pairs.items()):
             if documentId not in documents or not self._compatibleQuery(documentId):
@@ -146,7 +147,7 @@ class AlignmentSession:
                 self._lostRegions.pop(documentId, None)
             elif previous[documentId].binding != documents[documentId].binding:
                 self._clearPair(pair)
-                pair.selection = self._availableRegion(pair.selection, previous[documentId].revision)
+                pair.selection = self._availableRegion(pair.selection, previous[documentId])
             elif pair.work is not None and not self._tasks.isCurrent(pair.work.request):
                 self._clearPair(pair)
         self._selectFirstAvailable()
@@ -414,12 +415,14 @@ class AlignmentSession:
         self._activeQueryId = None
 
     def _availableRegion(
-        self, selection: AlignmentSelection, previous: SequenceRevision,
+        self, selection: AlignmentSelection, previous: AlignmentDocument,
     ) -> AlignmentSelection:
-        if selection.featureId is not None and not self._hasFeature(selection):
-            self._lostRegions[selection.documentId] = previous.getFeature(selection.featureId).label
+        document = self._documents[selection.documentId]
+        replaced = document.sourceGeneration != previous.sourceGeneration
+        if selection.featureId is not None and (replaced or not self._hasFeature(selection)):
+            self._lostRegions[selection.documentId] = previous.revision.getFeature(selection.featureId).label
             return AlignmentSelection(selection.documentId)
-        if self._documents[selection.documentId].revision.moleculeType != "protein":
+        if not replaced and document.revision.moleculeType != "protein":
             return selection
         return AlignmentSelection(selection.documentId)
 

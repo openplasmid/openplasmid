@@ -15,14 +15,18 @@ from openplasmid.application.alignment_session import (
 )
 from openplasmid.application.digest_session import DigestionSession
 from openplasmid.application.pcr_session import PcrSession, pcrOutput
+from openplasmid.application.sequencing_intake import placeImportTraces
 from openplasmid.application.session import DocumentSession, DocumentViewState
 from openplasmid.application.tasks import TaskContext, TaskInput, TaskRegistry, TaskRequest
 from openplasmid.application.workspace_persistence import (
     AnalysisEvidence,
     IntakeRebind,
     StaleWorkspaceError,
+    WorkspaceSaveSnapshot,
     applyIntakeRebind,
+    captureWorkspaceSaveSnapshot,
     collectAnalysisEvidence,
+    finalizeWorkspaceSave,
     prepareIntakeRebind,
     saveWorkspaceDocument,
 )
@@ -31,6 +35,7 @@ from openplasmid.application.workspace_preferences import (
     RecordPreferences,
 )
 from openplasmid.domain.sequence import SequenceRevision
+from openplasmid.domain.trace_evidence import TraceAttachment
 from openplasmid.io.digestion import SavedDigestion
 from openplasmid.io.formats import SequenceImportResult
 from openplasmid.operations.conversion import GeneticCodePreference
@@ -150,6 +155,10 @@ class Workspace:
         self.alignment = AlignmentSession(self.tasks)
 
     @property
+    def workspaceId(self) -> str:
+        return self._workspaceId
+
+    @property
     def project(self) -> ProjectRepository | None:
         return self._project
 
@@ -185,6 +194,7 @@ class Workspace:
             document.documentId: AlignmentDocument(
                 self.taskInput("document", document.documentId), document.revision,
                 " · ".join(filter(None, names[document.documentId])),
+                document.session.sourceGeneration,
             )
             for document in self.alignmentDocuments
         }
@@ -227,9 +237,23 @@ class Workspace:
 
     def targetIsCurrent(self, target: DocumentTarget) -> bool:
         """Reject superseded targets, including changes away from and back to a tab."""
-        return (target.documentId in self._documents
-                and self._documents[target.documentId].session.current is not None
-                and self.targetFor(target.documentId) == target)
+        return (
+            target.activeVersion == self._activeVersion
+            and target.projectVersion == self._projectVersion
+            and self.documentMatchesTarget(target)
+        )
+
+    def documentMatchesTarget(self, target: DocumentTarget) -> bool:
+        """Check the open tab, revision, and draft state independently of focus and project."""
+        document = self._documents.get(target.documentId)
+        if document is None or document.session.current is None:
+            return False
+        return (
+            document.revision.recordId == target.recordId
+            and document.revision.revisionId == target.revisionId
+            and document.session.revisionVersion == target.sessionVersion
+            and document.isDraft == target.isDraft
+        )
 
     def _editDocument(self, target: DocumentTarget) -> WorkspaceDocument:
         if not self.targetIsCurrent(target):
@@ -280,7 +304,7 @@ class Workspace:
         changed = document.session.discardAnnotationEdits()
         if changed:
             if draftRecordId is not None:
-                self._preferences.localGeneticCodePreferences.pop(draftRecordId, None)
+                self._preferences.discardPendingCode(draftRecordId)
             self.synchronizeAlignment()
         return changed
 
@@ -362,12 +386,22 @@ class Workspace:
 
     def openImport(
         self, capture: SequenceImportResult, *, requestId: str, independent: bool = False,
+        traceAttachments: tuple[TraceAttachment, ...] | None = None,
     ) -> tuple[WorkspaceDocument, ...]:
         """Open the accepted imported records in source order and activate the first tab."""
         if not isinstance(capture, SequenceImportResult) or not capture.records:
             raise ValueError("Open a validated capture with at least one record.")
         if len({record.revisionId for record in capture.records}) != len(capture.records):
             raise ValueError("Intake records must have separate revision IDs.")
+        if independent and self._project is None and any(
+            document.capture is not None and document.capture.source.artifactId == capture.source.artifactId
+            for document in self.documents
+        ):
+            capture = capture.independentCopy()
+        attachments = (placeImportTraces(capture, isCanceled=lambda: False)
+                       if traceAttachments is None else traceAttachments)
+        if attachments and len(capture.records) != 1:
+            raise ValueError("Choose one DNA record for these chromatograms.")
         project = self._project
         known = None
         if not independent and project is not None:
@@ -387,7 +421,7 @@ class Workspace:
                     known.records[ordinal - 1].recordId: preference
                     for ordinal, preference in stagedCodes.items()
                 })
-            applyIntakeRebind(self, self._preferences, known, rebindings)
+            applyIntakeRebind(self, self._preferences, stagedCapture, known, rebindings)
             accepted = known
         else:
             if live is not None and live.capture is not None:
@@ -413,6 +447,8 @@ class Workspace:
                         accepted, stored=True, known=True, independent=independent,
                     )
         documents, preferences = prepared
+        if attachments:
+            documents[0].session.addTraceAttachments(attachments)
         self._publish(documents, preferences)
         if stagedCodes:
             self._preferences.adoptIntakeGeneticCodePreferences(accepted, stagedCodes)
@@ -425,9 +461,10 @@ class Workspace:
     ) -> tuple[tuple[WorkspaceDocument, ...], dict[str, RecordPreferences]]:
         documents = []
         preferences = {}
+        openRevisions = self._intakeDocumentsByRevision()
         rebound = {binding.revision.revisionId: binding.target.documentId for binding in rebindings}
         for revision in capture.records:
-            existing = self._findIntakeDocument(revision.revisionId)
+            existing = openRevisions.get(revision.revisionId)
             if existing is None and revision.revisionId in rebound:
                 documents.append(self.getDocument(rebound[revision.revisionId]))
                 continue
@@ -439,34 +476,44 @@ class Workspace:
                     if known else RecordPreferences()
                 )
             if existing is not None:
+                matched = (existing.revision if existing.revision.revisionId == revision.revisionId
+                           else existing.session.baseRevision)
+                if matched is None or not sameRevisionSnapshot(matched, revision):
+                    raise ValueError("The open revision conflicts with the imported file snapshot.")
                 documents.append(existing)
                 continue
             isDraft = (not known or self._project is None
                        or self._project.getSavedRevision(revision.recordId) is None)
-            documents.append(self._newDocument(revision, capture, isDraft, independent=independent))
+            document = self._newDocument(revision, capture, isDraft, independent=independent)
+            if known and self._project is not None:
+                storedReads = self._project.loadTraceAttachments(revision.revisionId)
+                document.session.addTraceAttachments(storedReads)
+                document.session.markTracesStored(revision.revisionId, storedReads)
+            documents.append(document)
         return tuple(documents), preferences
 
     def _findOpen(
-        self, revisionId: str, *, includeDrafts: bool = False, expected: SequenceRevision | None = None,
+        self, revisionId: str, *, expected: SequenceRevision | None = None,
     ) -> WorkspaceDocument | None:
         for document in self._documents.values():
             if document.revision.revisionId != revisionId:
                 continue
             if expected is not None and not sameRevisionSnapshot(document.revision, expected):
                 raise ValueError("The open revision conflicts with the recorded snapshot.")
-            if includeDrafts or not document.isDraft:
+            if not document.isDraft:
                 return document
         return None
 
-    def _findIntakeDocument(self, revisionId: str) -> WorkspaceDocument | None:
-        existing = self._findOpen(revisionId, includeDrafts=True)
-        if existing is not None:
-            return existing
-        return next((
-            document for document in self._documents.values() if document.hasUnsavedRoot
-            and document.session.baseRevision is not None
-            and document.session.baseRevision.revisionId == revisionId
-        ), None)
+    def _intakeDocumentsByRevision(self) -> dict[str, WorkspaceDocument]:
+        """Resolve exact tabs first, then edited intake roots, in existing tab order."""
+        revisions: dict[str, WorkspaceDocument] = {}
+        for document in self._documents.values():
+            revisions.setdefault(document.revision.revisionId, document)
+        for document in self._documents.values():
+            base = document.session.baseRevision
+            if document.hasUnsavedRoot and base is not None:
+                revisions.setdefault(base.revisionId, document)
+        return revisions
 
     @staticmethod
     def _newDocument(
@@ -502,6 +549,10 @@ class Workspace:
         """Return the registered record ID to refresh for ``document``, or None."""
         return self._preferences.refreshRecordIdFor(document)
 
+    def preferenceEditVersion(self, recordId: str) -> int:
+        """Identify the record preference state when beginning an asynchronous refresh."""
+        return self._preferences.editVersionFor(recordId)
+
     @staticmethod
     def readRecordPreferences(project: ProjectRepository, recordId: str) -> RecordPreferences:
         """Read preferred display name and genetic code preferences from ``project``."""
@@ -515,6 +566,8 @@ class Workspace:
 
     def refreshRecordPreferences(self, document: WorkspaceDocument) -> tuple[bool, bool]:
         """Refresh registered settings on focus, preserving any draft-local preferences."""
+        if (recordId := self.preferenceRefreshRecordId(document)) is not None:
+            self.tasks.cancel("record-preferences", recordId)
         return self._preferences.refreshForDocument(self._project, document)
 
     def openRevision(
@@ -544,23 +597,38 @@ class Workspace:
         self, revisionId: str, *, useIntakeDraft: bool = False,
         retained: SequenceRevision | None = None,
     ) -> WorkspaceDocument:
+        preferences: dict[str, RecordPreferences] = {}
+        document = self._prepareSnapshot(revisionId, preferences, useIntakeDraft=useIntakeDraft, retained=retained)
+        if document.documentId in self._documents:
+            self.activate(document.documentId)
+        else:
+            self._publish((document,), preferences)
+        return document
+
+    def _prepareSnapshot(
+        self, revisionId: str, preferences: dict[str, RecordPreferences], *, useIntakeDraft: bool = False,
+        retained: SequenceRevision | None = None,
+    ) -> WorkspaceDocument:
         if retained is not None and retained.revisionId != revisionId:
             raise ValueError("The retained snapshot has the wrong revision ID.")
         existing = self._findOpen(revisionId, expected=retained)
         if existing is not None:
-            self.activate(existing.documentId)
+            if useIntakeDraft and self._project is not None:
+                archived = self._project.getRevision(revisionId)
+                if not sameRevisionSnapshot(existing.revision, archived):
+                    raise ValueError("The open revision conflicts with the saved project snapshot.")
             return existing
         project = self._project
         if project is None:
             if retained is None:
                 raise KeyError(revisionId)
-            return self._openRetainedSnapshot(retained)
+            return self._prepareRetainedSnapshot(retained)
         try:
             revision = project.getRevision(revisionId)
         except KeyError:
             if retained is None:
                 raise
-            return self._openRetainedSnapshot(retained)
+            return self._prepareRetainedSnapshot(retained)
         if retained is not None and not sameRevisionSnapshot(revision, retained):
             raise ValueError("The stored revision conflicts with the recorded snapshot.")
         capture = None
@@ -576,22 +644,24 @@ class Workspace:
                        and any(item.revisionId == revisionId for item in capture.records)
                        and project.getSavedRevision(revision.recordId) is None)
             if isDraft:
-                existingDraft = self._findIntakeDocument(revisionId)
+                existingDraft = self._intakeDocumentsByRevision().get(revisionId)
                 if existingDraft is not None:
                     if existingDraft.revision.revisionId == revisionId:
-                        self.activate(existingDraft.documentId)
                         return existingDraft
                     # The edited tab still owns the unnamed root and its first save.
                     # Open the requested original as a clean snapshot alongside it.
                     isDraft = False
         document = self._newDocument(revision, capture, isDraft, originalName if capture is None else None)
-        self._publish((document,), {
-            revision.recordId: RecordPreferenceStore.readFromProject(project, revision.recordId),
-        })
+        restored = project.loadTraceAttachments(revisionId)
+        document.session.markTracesStored(revisionId, restored)
+        if capture and capture.traces and not restored:
+            restored = placeImportTraces(capture, isCanceled=lambda: False)
+        document.session.addTraceAttachments(restored)
+        preferences[revision.recordId] = RecordPreferenceStore.readFromProject(project, revision.recordId)
         return document
 
-    def _openRetainedSnapshot(self, revision: SequenceRevision) -> WorkspaceDocument:
-        """Open a separate clean tab and reuse its original file capture if still available."""
+    def _prepareRetainedSnapshot(self, revision: SequenceRevision) -> WorkspaceDocument:
+        """Prepare a clean tab with its original file capture if available."""
         capture = None
         independent = False
         for source in self._documents.values():
@@ -599,24 +669,44 @@ class Workspace:
                 capture = source.capture
                 independent = source.isIndependentIntake
                 break
-        document = self._newDocument(revision, capture, False, independent=independent)
-        self._publish((document,), {})
-        return document
+        return self._newDocument(revision, capture, False, independent=independent)
 
     def openRestrictionProduct(
         self, revision: SequenceRevision, digestion: SavedDigestion,
     ) -> WorkspaceDocument:
         """Open or reuse the draft or named record for one exact restriction output."""
+        for fragment in digestion.result.fragments:
+            if sameRevisionSnapshot(revision, fragment.revision):
+                return self.openRestrictionProducts(digestion, (fragment.outputKey,))[0]
+        raise ValueError("The selected fragment does not match any recorded output of this digestion.")
+
+    def openRestrictionProducts(
+        self, digestion: SavedDigestion, outputKeys: Iterable[str],
+    ) -> tuple[WorkspaceDocument, ...]:
+        """Prepare all checked outputs before publishing their tabs together in digest order."""
         self.digestions.requireAdoptable(digestion.result)
-        return self._openProduct(revision, digestion=digestion)
+        if not digestion.result.cuts:
+            raise ValueError("An uncut digest cannot create a construct.")
+        keys = frozenset(outputKeys)
+        selected = tuple(fragment for fragment in digestion.result.fragments if fragment.outputKey in keys)
+        if not keys or len(selected) != len(keys):
+            raise ValueError("Select one or more fragments from this digestion.")
+        preferences: dict[str, RecordPreferences] = {}
+        documents = tuple(self._prepareProduct(fragment.revision, preferences, digestion=digestion)
+                          for fragment in selected)
+        self._publish(documents, preferences)
+        return documents
 
     def openPcrProduct(self, result: PcrRun, outputKey: str) -> WorkspaceDocument:
         """Open or reuse the draft or named record for one exact PCR output."""
-        return self._openProduct(pcrOutput(result, outputKey).revision, pcr=result)
+        preferences: dict[str, RecordPreferences] = {}
+        document = self._prepareProduct(pcrOutput(result, outputKey).revision, preferences, pcr=result)
+        self._publish((document,), preferences)
+        return document
 
-    def _openProduct(
-        self, revision: SequenceRevision, *, digestion: SavedDigestion | None = None,
-        pcr: PcrRun | None = None,
+    def _prepareProduct(
+        self, revision: SequenceRevision, preferences: dict[str, RecordPreferences], *,
+        digestion: SavedDigestion | None = None, pcr: PcrRun | None = None,
     ) -> WorkspaceDocument:
         reference = revision.outputReference
         if reference is None:
@@ -627,17 +717,19 @@ class Workspace:
                 origins = self._project.getAnnotationHistory(stored.revisionId)
                 if not any(item.outputReference == reference for item in origins):
                     raise ValueError("The named revision has a different generating output.")
-            return self.openExactRevision(stored.revisionId, retained=stored)
+            if digestion is not None and stored.duplexGeometry != revision.duplexGeometry:
+                raise ValueError("The saved sequence's physical ends differ from the recorded fragment.")
+            return self._prepareSnapshot(stored.revisionId, preferences, retained=stored)
         for document in self._documents.values():
             base = document.session.baseRevision
             if (document.hasUnsavedRoot and base is not None
                     and base.outputReference == reference and base.recordId == revision.recordId):
-                self.activate(document.documentId)
+                if not sameRevisionSnapshot(base, revision):
+                    raise ValueError("The open product draft has a different source snapshot.")
                 return document
         document = self._newDocument(revision, None, True)
         document.pendingDigestion = digestion
         document.pendingPcr = pcr
-        self._publish((document,), {})
         return document
 
     def analysisEvidence(
@@ -689,6 +781,47 @@ class Workspace:
     ) -> SequenceRevision:
         """Name a draft in place, attaching the chosen project after the first success."""
         return self._saveDocument(target, name, requestId, project)
+
+    def prepareSaveDocument(
+        self,
+        target: DocumentTarget,
+        name: str,
+        *,
+        requestId: str | None = None,
+        project: ProjectRepository | None = None,
+        allowMissingProject: bool = False,
+    ) -> WorkspaceSaveSnapshot:
+        """Snapshot immutable draft save state without SQLite I/O for off-thread commit."""
+        return captureWorkspaceSaveSnapshot(
+            self,
+            self._preferences,
+            target,
+            name,
+            requestId,
+            project,
+            allowMissingProject=allowMissingProject,
+        )
+
+    def finalizeSaveDocument(
+        self,
+        snapshot: WorkspaceSaveSnapshot,
+        repository: ProjectRepository,
+        prepared: object,
+        saved: SequenceRevision,
+        *,
+        closePlan: ClosePlan | None = None,
+    ) -> SequenceRevision:
+        """Revalidate currency and bind an already-committed draft save back on the UI thread."""
+        return finalizeWorkspaceSave(
+            self,
+            self._preferences,
+            snapshot,
+            repository,
+            prepared,  # type: ignore[arg-type]
+            saved,
+            closePlan,
+            self._attachProject,
+        )
 
     def openSavedCopy(
         self, project: ProjectRepository, capture: SequenceImportResult, saved: SequenceRevision,
@@ -821,7 +954,7 @@ class Workspace:
             base = document.session.baseRevision
             draftRecordId = document.session.annotationDraftRecordId
             if draftRecordId is not None and base is not None and draftRecordId != base.recordId:
-                self._preferences.localGeneticCodePreferences.pop(draftRecordId, None)
+                self._preferences.discardPendingCode(draftRecordId)
             document.session.openRevision(None)
             document.viewState = DocumentViewState()
             document.capture = None

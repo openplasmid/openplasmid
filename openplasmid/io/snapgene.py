@@ -12,19 +12,31 @@ import Bio
 from Bio import SeqIO
 from Bio.SeqRecord import SeqRecord
 
+from openplasmid.domain.chromatogram import ChromatogramTrace
 from openplasmid.domain.features import SNAPGENE_DIRECTION, SNAPGENE_STRAND_EDIT, SnapgeneFeatureEvidence
 from openplasmid.domain.provenance import SourceArtifact
 from openplasmid.domain.sequence import SequenceRevision
+from openplasmid.io.abif import ABIF_MAGIC, readAbifView
 from openplasmid.io.atomic_io import (
     MAX_FILE_BYTES,
     SNAPGENE_EXTENSIONS,
     SequenceImportResult,
     captureBioWarnings,
     captureSourcePaths,
+    checkCaptureSize,
 )
 
 
 _SNAPGENE_PARSED_PACKETS = frozenset((0x00, 0x05, 0x06, 0x09, 0x0A))
+_TRACE_CONTAINER = 0x10
+_TRACE_PACKET = 0x12
+_TRACE_PACKETS = frozenset((_TRACE_CONTAINER, _TRACE_PACKET))
+_NON_TRACE_PACKETS = _SNAPGENE_PARSED_PACKETS | frozenset((0x01, 0x07, 0x08, 0x0B, 0x0E, 0x11, 0x13, 0x14))
+_ZTR_SIGNATURE = b"\xaeZTR\r\n\x1a\n"
+_MAX_PACKET_COUNT = 65_536
+_MAX_TRACE_CANDIDATES = 64
+_MAX_EMBEDDED_TRACE_BYTES = MAX_FILE_BYTES
+_TRACE_SOURCE_HELP = "Open the corresponding ABIF (.ab1) file to inspect the measured trace."
 
 
 _DIRECTIONS = {None: "omitted", "0": "nondirectional", "1": "forward", "2": "reverse", "3": "bidirectional"}
@@ -35,6 +47,7 @@ _PRESENCE_QUALIFIERS = frozenset(("pseudo", "ribosomal_slippage", "trans_splicin
                               "exception", "pseudogene", "transl_except"))
 _RANGE = re.compile(r"([0-9]+)-([0-9]+)")
 _XML_TAGS = re.compile(r"<[^>]+>")
+_QUALIFIER_VALUE_ATTRIBUTES = frozenset(("text", "predef", "int"))
 
 
 def _rejectXmlDtd(payload: bytes, *, context: str) -> None:
@@ -63,6 +76,54 @@ def _checkRange(value: str | None, length: int, circular: bool, *, primer: bool,
         raise ValueError(f"{label} on a linear record crosses the origin.")
 
 
+def _unusedQualifierName(stem: str, used: set[str]) -> str:
+    alias = stem
+    suffix = 1
+    while alias in used:
+        suffix += 1
+        alias = stem + str(suffix)
+    return alias
+
+
+def _mergeFeatureQualifiers(feature: Element, owner: str, warnings: set[str]) -> None:
+    """Combine supported values before Biopython's one-entry-per-name normalization."""
+    parents = {child: parent for parent in feature.iter() for child in parent}
+    entries: dict[str, Element] = {}
+    for qualifier in list(feature.iter("Q")):
+        raw = qualifier.get("name")
+        if raw is None:
+            raise ValueError(f"SnapGene feature {owner!r} has a qualifier without a name.")
+        name = _XML_TAGS.sub("", raw)
+        values = list(qualifier.iter("V"))
+        if any(child is not qualifier for child in qualifier.iter("Q")):
+            raise ValueError(f"SnapGene feature {owner!r} qualifier {name!r} has a nested qualifier.")
+        for value in values:
+            attrs = _QUALIFIER_VALUE_ATTRIBUTES.intersection(value.attrib)
+            if len(attrs) != 1 or "html" in value.attrib:
+                kind = "HTML " if "html" in value.attrib else ""
+                warnings.add(
+                    f"SnapGene feature {owner!r} qualifier {name!r} has unsupported {kind}value "
+                    "attributes. They remain in the source file.",
+                )
+        first = entries.setdefault(name, qualifier)
+        if first is not qualifier:
+            if not values or next(first.iter("V"), None) is None:
+                warnings.add(
+                    f"SnapGene feature {owner!r} qualifier {name!r} has repeated entries without values. "
+                    "The source file retains those entries.",
+                )
+            first.extend(values)
+            parents[qualifier].remove(qualifier)
+
+    if {"name", "label"} <= entries.keys() and (nativeName := feature.get("name")):
+        # The reader can replace an explicit name qualifier with the XML
+        # feature name when an explicit label also exists.
+        alias = _unusedQualifierName("source_feature_name", set(entries))
+        del feature.attrib["name"]
+        SubElement(SubElement(feature, "Q", name=alias), "V", text=nativeName)
+        warnings.add(f"SnapGene feature {owner!r} retains its native feature name as {alias}.")
+
+
 def _prepareFeatures(xml: Element, length: int, circular: bool, warnings: set[str]) -> None:
     for ordinal, feature in enumerate(xml.iter("Feature"), 1):
         owner = feature.get("name") or f"#{ordinal}"
@@ -85,24 +146,19 @@ def _prepareFeatures(xml: Element, length: int, circular: bool, warnings: set[st
             if name in (SNAPGENE_DIRECTION, SNAPGENE_STRAND_EDIT):
                 # Native directionality governs a new intake. Keep a previous
                 # tool's private text as source data, including on a reimport.
-                alias = stem = "source_direction" if name == SNAPGENE_DIRECTION else "source_strand_edit"
-                suffix = 1
-                while alias in names:
-                    suffix += 1
-                    alias = stem + str(suffix)
+                stem = "source_direction" if name == SNAPGENE_DIRECTION else "source_strand_edit"
+                alias = _unusedQualifierName(stem, names)
                 qualifier.set("name", alias)
                 names.add(alias)
-                warnings.add(f"SnapGene feature {owner!r}: source qualifier {name} retained as {alias}.")
-        if any("html" in value.attrib and value.attrib.keys().isdisjoint(("text", "predef", "int"))
-               for value in feature.iter("V")):
-            warnings.add("SnapGene HTML feature qualifier values remain in the source only.")
+                warnings.add(f"SnapGene feature {owner!r} source qualifier {name} retained as {alias}.")
+        _mergeFeatureQualifiers(feature, owner, warnings)
         # Carry the association through the format reader, including mixed packet order,
         # named/gap segments, duplicate labels, and features whose type is primer_bind.
         tag = SubElement(feature, "Q", name=SNAPGENE_DIRECTION)
         SubElement(tag, "V", text=direction)
 
 
-def _preparePrimers(xml: Element, length: int, circular: bool) -> None:
+def _preparePrimers(xml: Element, length: int, circular: bool, warnings: set[str]) -> None:
     minMatch = minTemp = 0
     for params in xml.iter("HybridizationParams"):
         minMatch = int(params.get("minContinuousMatchLen", "0"))
@@ -113,6 +169,19 @@ def _preparePrimers(xml: Element, length: int, circular: bool) -> None:
             for site in list(parent):
                 if site.tag != "BindingSite":
                     continue
+                direction = site.get("boundStrand")
+                if direction is not None:
+                    try:
+                        knownDirection = int(_XML_TAGS.sub("", direction)) in (0, 1)
+                    except ValueError:
+                        knownDirection = False
+                    if not knownDirection:
+                        warnings.add(
+                            f"SnapGene primer {owner!r} binding site {site.get('location')!r} uses "
+                            f"unsupported boundStrand {direction!r}. The site remains in the source file.",
+                        )
+                        parent.remove(site)
+                        continue
                 annealed = site.get("annealedBases")
                 temperature = site.get("meltingTemperature")
                 if ((annealed is not None and len(annealed) < minMatch)
@@ -136,31 +205,120 @@ def discardEmptyQualifiers(record: SeqRecord) -> list[str]:
     return sorted(omitted)
 
 
-def readSnapgeneRecord(raw: bytes) -> tuple[SeqRecord, Counter[int], list[str]]:
-    """Read one framed DNA record and preserve native feature/primer direction evidence."""
+def _packetRanges(raw: bytes, start: int, end: int) -> list[tuple[int, int, int]]:
+    """Validate packet framing and keep payload bounds without copying any data."""
     packets = []
-    counts: Counter[int] = Counter()
-    offset = 0
-    length = 0
-    circular = False
-    while offset < len(raw):
-        if len(raw) - offset < 5:
+    offset = start
+    while offset < end:
+        if len(packets) == _MAX_PACKET_COUNT:
+            raise ValueError("Invalid SnapGene file: packet count exceeds its limit.")
+        if end - offset < 5:
             raise ValueError("Invalid SnapGene file: incomplete packet header.")
         kind = raw[offset]
-        start = offset + 5
-        end = start + int.from_bytes(raw[offset + 1:start], "big")
-        if end > len(raw):
+        payloadStart = offset + 5
+        payloadEnd = payloadStart + int.from_bytes(raw[offset + 1:payloadStart], "big")
+        if payloadEnd > end:
             raise ValueError("Invalid SnapGene file: truncated packet payload.")
-        counts[kind] += 1
-        packets.append((kind, start, end))
-        if kind == 0 and end > start:
-            length, circular = end - start - 1, bool(raw[start] & 1)
-        offset = end
+        packets.append((kind, payloadStart, payloadEnd))
+        offset = payloadEnd
+    return packets
+
+
+def _traceRegions(raw: bytes, kind: int, start: int, end: int) -> list[tuple[int, int, int]]:
+    if kind == _TRACE_CONTAINER and end - start > 4 and not raw.startswith(ABIF_MAGIC, start, end):
+        # Trace containers use four orientation bytes and nested SnapGene packets.
+        # Inspect only the trace portion so metadata cannot be mistaken for a trace.
+        try:
+            nested = _packetRanges(raw, start + 4, end)
+        except ValueError:
+            nested = []
+        if traces := [packet for packet in nested if packet[0] == _TRACE_PACKET]:
+            return traces
+    return [(kind, start, end)]
+
+
+def _inspectSnapgeneTraces(
+    raw: bytes, packets: list[tuple[int, int, int]],
+) -> tuple[tuple[ChromatogramTrace, ...], list[str]]:
+    traces = []
+    warnings = []
+    size = 0
+    attempts = 0
+    tracePackets = 0
+    view = memoryview(raw)
+    for kind, start, end in packets:
+        if kind in _NON_TRACE_PACKETS:
+            continue
+        for traceKind, traceStart, traceEnd in _traceRegions(raw, kind, start, end):
+            label = f"SnapGene trace packet 0x{traceKind:02X}"
+            offset = raw.find(ABIF_MAGIC, traceStart, traceEnd)
+            if offset < 0 and traceKind not in _TRACE_PACKETS:
+                continue
+            tracePackets += 1
+            if tracePackets > _MAX_TRACE_CANDIDATES:
+                warnings.append("SnapGene embedded trace packet count exceeds the inspection limit.")
+                return tuple(traces), warnings
+            if raw.startswith(_ZTR_SIGNATURE, traceStart, traceEnd):
+                warnings.append(f"{label} uses unsupported ZTR encoding. {_TRACE_SOURCE_HELP}")
+                continue
+            firstError = None
+            while offset >= 0:
+                attempts += 1
+                if attempts > _MAX_TRACE_CANDIDATES:
+                    warnings.append("SnapGene embedded ABIF candidate count exceeds the inspection limit.")
+                    return tuple(traces), warnings
+                try:
+                    trace = readAbifView(view[offset:traceEnd])
+                except ValueError as error:
+                    if firstError is None:
+                        firstError = str(error)
+                    offset = raw.find(ABIF_MAGIC, offset + len(ABIF_MAGIC), traceEnd)
+                    continue
+                size += 16 * trace.scanCount + 40 * len(trace.sequence)
+                if size > _MAX_EMBEDDED_TRACE_BYTES:
+                    warnings.append("SnapGene embedded traces exceed the combined decoded size limit.")
+                    return tuple(traces), warnings
+                traces.append(trace)
+                warnings.extend(f"SnapGene trace {len(traces)}: {notice}" for notice in trace.warnings)
+                break
+            if firstError is not None:
+                warnings.append(f"{label} contains an unreadable ABIF candidate: {firstError} {_TRACE_SOURCE_HELP}")
+            elif offset < 0:
+                warnings.append(f"{label} uses an unsupported trace encoding. {_TRACE_SOURCE_HELP}")
+    return tuple(traces), warnings
+
+
+def inspectSnapgeneTraces(raw: bytes) -> tuple[ChromatogramTrace, ...]:
+    """Inspect ABIF payloads bounded by SnapGene packet framing in file order.
+
+    The DNA importer exposes reports for unreadable candidates and unsupported
+    trace encodings in its normal import warnings.
+    """
+    checkCaptureSize(len(raw), MAX_FILE_BYTES)
+    packets = _packetRanges(raw, 0, len(raw))
+    if not packets or packets[0][0] != 9 or not raw.startswith(b"SnapGene", packets[0][1], packets[0][2]):
+        raise ValueError("Expected a SnapGene cookie before inspecting embedded traces.")
+    traces, _ = _inspectSnapgeneTraces(raw, packets)
+    return traces
+
+
+def readSnapgeneRecord(raw: bytes) -> tuple[SeqRecord, Counter[int], list[str]]:
+    """Read one framed DNA record and preserve native feature/primer direction evidence."""
+    return _readSnapgeneRecord(raw, _packetRanges(raw, 0, len(raw)))
+
+
+def _readSnapgeneRecord(
+    raw: bytes, packets: list[tuple[int, int, int]],
+) -> tuple[SeqRecord, Counter[int], list[str]]:
+    counts = Counter(kind for kind, _, _ in packets)
     if counts[9] != 1 or counts[0] != 1:
         raise ValueError("Invalid SnapGene file: expected exactly one cookie and one DNA packet.")
     cookieKind, cookieStart, cookieEnd = packets[0]
     if cookieKind != 9 or cookieEnd - cookieStart < 10 or raw[cookieStart + 8:cookieStart + 10] != b"\x00\x01":
         raise ValueError("Unsupported SnapGene molecule type: this importer supports DNA only.")
+    dnaStart, dnaEnd = next((start, end) for kind, start, end in packets if kind == 0)
+    length = max(0, dnaEnd - dnaStart - 1)
+    circular = dnaStart < dnaEnd and bool(raw[dnaStart] & 1)
     stream = BytesIO()
     # Biopython needs the sequence length while constructing an origin-wrapping
     # location. Keep the relative order of annotation packets even on files that
@@ -179,7 +337,7 @@ def readSnapgeneRecord(raw: bytes) -> tuple[SeqRecord, Counter[int], list[str]]:
             if kind == 10:
                 _prepareFeatures(xml, length, circular, notices)
             else:
-                _preparePrimers(xml, length, circular)
+                _preparePrimers(xml, length, circular, notices)
             data = tostring(xml, encoding="utf-8")
             stream.write(pack(">BI", kind, len(data)))
             stream.write(data)
@@ -267,8 +425,9 @@ def normalizeSnapgeneCommentLabels(record: SeqRecord) -> bool:
 def _readSnapgeneBytes(sourcePath: Path, resolvedPath: Path, raw: bytes) -> SequenceImportResult:
     """Read the SnapGene record with Biopython and report fields it does not preserve."""
     try:
+        packets = _packetRanges(raw, 0, len(raw))
         with captureBioWarnings(Bio.BiopythonParserWarning) as notices:
-            record, packetTypes, featureWarnings = readSnapgeneRecord(raw)
+            record, packetTypes, featureWarnings = _readSnapgeneRecord(raw, packets)
     except (ValueError, UnicodeError, ExpatError, ParseError, StructError, TypeError, AttributeError,
             IndexError, OverflowError, RecursionError) as error:
         raise ValueError(f"Invalid or unsupported SnapGene file: {error}") from error
@@ -301,12 +460,14 @@ def _readSnapgeneBytes(sourcePath: Path, resolvedPath: Path, raw: bytes) -> Sequ
         warnings.append(f"Generated {labelSource} SnapGene labels: {', '.join(generatedLabels)}.")
     warnings.extend(str(notice.message) for notice in notices)
     warnings.extend(featureWarnings)
+    traces, traceWarnings = _inspectSnapgeneTraces(raw, packets)
+    warnings.extend(traceWarnings)
     if any(revision.hasUnverifiedFeatureTraversal(feature) for feature in revision.features):
         warnings.append(
             "Reverse-strand compound features at the circular origin retain Biopython's "
             "part order; verify whole-feature biological extraction before downstream use."
         )
-    unknown = sorted(set(packetTypes) - _SNAPGENE_PARSED_PACKETS)
+    unknown = sorted(set(packetTypes) - _SNAPGENE_PARSED_PACKETS - _TRACE_PACKETS)
     if unknown:
         summary = ", ".join(f"0x{kind:02X} ({packetTypes[kind]})" for kind in unknown)
         warnings.append(f"Unhandled SnapGene packet types/counts: {summary}. Contents remain in the source file.")
@@ -314,7 +475,7 @@ def _readSnapgeneBytes(sourcePath: Path, resolvedPath: Path, raw: bytes) -> Sequ
         warnings.append("SnapGene content was read from a nonstandard filename extension.")
     return SequenceImportResult(
         (revision,), source, resolvedPath, tuple(warnings), Bio.__version__, "snapgene", raw,
-        sourcePath, "declared",
+        sourcePath, "declared", traces=traces,
     )
 
 

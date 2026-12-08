@@ -31,6 +31,7 @@ from openplasmid.storage.project_core import (
     decodeStoredRevision,
     encodeCanonicalJson,
     firstRecordRevision,
+    findContainingProject,
     insideProject,
     loadAnnotationStep,
     loadArtifact,
@@ -48,6 +49,7 @@ from openplasmid.storage.project_core import (
 )
 from openplasmid.storage.project_edits import validateAnnotationStep
 from openplasmid.storage.project_exports import verifyExportRows
+from openplasmid.storage.project_gibson import verifyGibsonRecords
 from openplasmid.storage.project_parents import verifyDeclaredParents
 from openplasmid.storage.project_pcr import loadPcrRun, verifyPcrRuns
 from openplasmid.storage.project_runs import (
@@ -56,6 +58,7 @@ from openplasmid.storage.project_runs import (
     verifyAncestry,
     verifyRestrictionRuns,
 )
+from openplasmid.storage.project_sequencing import verifyTraceAttachments, verifyTraceSaveRequest
 from openplasmid.storage.revision_codec import (
     decodeRevision,
     matchesRecordedProduct,
@@ -210,6 +213,10 @@ def _verifyRequests(connection: sqlite3.Connection, intakeKeys: dict[str, str]) 
                        and payload["revision"] == saved["source_ordinal"])
         if not matches:
             raise ProjectError(f"Save request points to a different input: {requestId}")
+        if "trace_attachments" in payload and not verifyTraceSaveRequest(
+            connection, resultId, payload["trace_attachments"],
+        ):
+            raise ProjectError(f"Save request has inconsistent trace evidence: {requestId}")
 
 
 def _verifyAssemblyRequest(
@@ -470,6 +477,13 @@ def verifyProject(
         version = projectHeader(connection)
         if version >= 12:
             _verifyAssemblyTables(connection)
+        if version >= 13:
+            verifyTraceAttachments(connection, root)
+        elif connection.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name = 'trace_attachments' "
+            "UNION ALL SELECT 1 FROM artifacts WHERE format = 'abif' LIMIT 1"
+        ).fetchone() is not None:
+            raise ProjectError("Stored chromatogram evidence requires project schema version 13.")
         _verifyRevisions(connection)
         intakeKeys = _verifyIntakes(
             connection, root, snapgeneSources=snapgeneSources, snapgeneLock=snapgeneLock,
@@ -483,6 +497,7 @@ def verifyProject(
             _verifyPortableSources(connection)
         if version >= 8:
             verifyDeclaredParents(connection)
+        verifyGibsonRecords(connection, version)
         if version >= 2:
             for recordId, preferredName in connection.execute(
                 "SELECT record_id, preferred_name FROM records WHERE preferred_name IS NOT NULL"
@@ -503,6 +518,8 @@ def verifyProject(
     if projectHeader(connection) >= 4:
         portableJoin = "LEFT JOIN portable_sources p USING (artifact_id) "
         ownsOriginal += " OR p.artifact_id IS NOT NULL"
+    if version >= 13:
+        ownsOriginal += " OR EXISTS (SELECT 1 FROM trace_attachments t WHERE t.artifact_id = a.artifact_id)"
     orphan = connection.execute(
         "SELECT a.artifact_id FROM artifacts a LEFT JOIN intakes i USING (artifact_id) "
         f"LEFT JOIN export_requests e USING (artifact_id) {portableJoin} WHERE "
@@ -544,8 +561,8 @@ def backupProject(
     target = Path(destination).absolute()
     if target.exists() or target.is_symlink():
         raise FileExistsError(f"Backup destination already exists: {target}")
-    if insideProject(repository.path, target):
-        raise ProjectError("Choose a backup destination outside the source project.")
+    if insideProject(repository.path, target) or findContainingProject(target) is not None:
+        raise ProjectError("Choose a backup destination outside any existing OpenPlasmid project.")
     with TemporaryDirectory(
         prefix=".openplasmid-backup-",
         dir=target.parent,

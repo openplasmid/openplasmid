@@ -632,7 +632,7 @@ class ProjectAssemblyMixin:
             if isNew:
                 self._preserveArtifact(
                     registered.source, registered.captureBytes, stagingId,
-                    promotedPaths=connection.newAnnotationArtifacts,
+                    promotedPaths=connection.newManagedArtifacts,
                 )
 
         callbacks = self._assemblyAncestorCallbacks()

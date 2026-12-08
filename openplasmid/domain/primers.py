@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 from itertools import groupby
 import re
+from string import ascii_lowercase, ascii_uppercase
 from typing import Literal
 from uuid import uuid4
 
@@ -16,6 +17,8 @@ PolymerasePreset = Literal["standard", "neb_q5", "phusion_hf", "taq", "primer3",
 IUPAC_DNA_BASES = frozenset("ACGTRYSWKMBDHVN")
 FIVE_PRIME_PHOSPHATE_MODS = frozenset({"/5phos/", "5phos", "5'-phosphate", "5-phosphate"})
 MAX_OLIGO_BP = 4096
+# Keep non-ASCII symbols intact so validation can identify the original position.
+_ASCII_UPPERCASE = str.maketrans(ascii_lowercase, ascii_uppercase)
 
 
 def isSupportedPrimerModification(mod: str) -> bool:
@@ -67,7 +70,7 @@ def normalizePrimerPaste(rawText: str) -> tuple[str, str | None, tuple[str, ...]
         text = text.replace("*", "")
         notices.append("Extracted phosphorothioate (*) bond marker(s).")
 
-    cleaned = re.sub(r"[\s\-_]+", "", text).upper()
+    cleaned = re.sub(r"[\s\-_]+", "", text).translate(_ASCII_UPPERCASE)
     if "U" in cleaned:
         cleaned = cleaned.replace("U", "T")
         notices.append("Converted RNA U bases to DNA T.")
@@ -154,8 +157,8 @@ class PrimerEntry:
             not isinstance(item, str) for item in self.modifications
         ):
             raise ValueError("Primer modifications must be an immutable tuple of strings.")
-        object.__setattr__(self, "annealing", self.annealing.strip().upper())
-        object.__setattr__(self, "tail", self.tail.strip().upper())
+        object.__setattr__(self, "annealing", self.annealing.strip().translate(_ASCII_UPPERCASE))
+        object.__setattr__(self, "tail", self.tail.strip().translate(_ASCII_UPPERCASE))
 
     @property
     def sequence(self) -> str:
@@ -271,7 +274,7 @@ class PrimerRevision:
             raise ValueError("A primer needs a nonblank name and immutable identities.")
         if type(self.sequence) is not str:
             raise ValueError("A primer sequence must be a DNA string in 5′→3′ order.")
-        bases = self.sequence.strip().upper()
+        bases = self.sequence.strip().translate(_ASCII_UPPERCASE)
         allowed = IUPAC_DNA_BASES if self.allowDegenerate else DEFINITE_DNA_BASES
         if not 1 <= len(bases) <= MAX_OLIGO_BP or set(bases) - allowed:
             if self.allowDegenerate:

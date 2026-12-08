@@ -51,8 +51,10 @@ files = ["docs/installation/runtime-requirements.txt"]
 include = [
     "/openplasmid/**/*.py",
     "/openplasmid/data/examples/pReporter_demo.gb",
+    "/openplasmid/data/icons/openplasmid-logo-horizontal-dark.svg",
     "/databases/enzymes/references.json",
     "/databases/features/features.sqlite3",
+    "/databases/plasmid_features/plasmid_features.sqlite3",
     "/databases/ladders/ladders.sqlite3",
     "/databases/plasmids/maps/pBH4-His-SUMO-GFP-LPETGG.gb",
 ]

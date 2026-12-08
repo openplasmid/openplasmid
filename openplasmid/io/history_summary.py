@@ -173,7 +173,6 @@ def _formatAssemblyStep(
     settingsMap: dict[str, str],
     byRevision: dict[str, HistoryNode],
 ) -> list[str]:
-    rev = node.revision
     isLinear = isLinearAssemblyNode(node)
     partCount = len(node.inputs)
     insertCount = sum(1 for item in node.inputs if item.role == "insert")
@@ -397,6 +396,20 @@ def formatCloningSummaryMarkdown(
     primersSection = _formatPrimersUsed(history)
     if primersSection:
         sections.append(primersSection)
+    if history.gibsonPedigree:
+        lines = [
+            "## User-reported Gibson parentage", "",
+            "| Construct | Parent role | Parent snapshot |",
+            "| --- | --- | --- |",
+        ]
+        for child, parents in history.gibsonPedigree:
+            label = f"{_escapeCell(child.name)} (`{child.revisionId}`)"
+            if not parents:
+                lines.append(f"| {label} | — | No parents recorded |")
+            for index, parent in enumerate(parents):
+                role = "Backbone" if index == 0 else f"Insert {index}"
+                lines.append(f"| {label} | {role} | {_escapeCell(parent.name)} (`{parent.revisionId}`) |")
+        sections.append(lines)
     sections.append(_formatIntegrityAndNotes(history, declaredParents=declaredParents))
     return "\n\n".join("\n".join(section) for section in sections) + "\n"
 

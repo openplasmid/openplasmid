@@ -1,7 +1,7 @@
 """Isolated sequence snapshots with immutable views of imported annotations."""
 
 from copy import copy, deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -281,7 +281,6 @@ class SequenceRevision:
                     evidence[featureId] = SnapgeneFeatureEvidence(
                         "legacy unverified", None if strand == 1 else strand,
                     )
-        self._projectFeatures(featureIds, evidence)
         object.__setattr__(self, "recordId", recordId)
         object.__setattr__(self, "revisionId", revisionId)
         object.__setattr__(self, "sourceArtifactId", sourceArtifactId)
@@ -297,6 +296,7 @@ class SequenceRevision:
         object.__setattr__(self, "references", references)
         object.__setattr__(self, "dbxrefs", tuple(payload.dbxrefs))
         object.__setattr__(self, "contentDigest", digest)
+        self._projectFeatures(featureIds, evidence)
 
     @classmethod
     def fromSeqRecord(
@@ -402,7 +402,22 @@ class SequenceRevision:
             if item := evidence.get(featureId):
                 feature = deepcopy(feature)
                 item.apply(feature)
-            projections.append(projectFeature(feature, featureId))
+            projection = projectFeature(feature, featureId)
+            claim = projection.labelEvidence
+            if claim is not None:
+                matches = False
+                if (
+                    self.moleculeType == "DNA"
+                    and projection.operator in (None, "join")
+                    and not self.hasUnverifiedFeatureTraversal(projection)
+                ):
+                    letters = feature.extract(self._record.seq).upper()
+                    matches = sha256(bytes(letters)).hexdigest() == claim.referenceSequenceSha256
+                    if claim.strand is None:
+                        matches = matches and letters == letters.reverse_complement()
+                if not matches:
+                    projection = replace(projection, labelEvidence=None)
+            projections.append(projection)
         object.__setattr__(self, "_snapgeneEvidence", evidence)
         object.__setattr__(self, "_features", tuple(projections))
         object.__setattr__(

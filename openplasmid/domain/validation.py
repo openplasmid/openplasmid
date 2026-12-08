@@ -51,8 +51,9 @@ def parseStoredPath(raw: str | PurePath) -> PurePath:
     """Rehydrate a stored POSIX or Windows path without mangling foreign separators."""
     if isinstance(raw, PurePath):
         return raw
-    if "\\" in raw or (len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha()):
-        return Path(raw) if os.name == "nt" else PureWindowsPath(raw)
+    # POSIX absolute paths can contain literal backslashes in any component.
     if raw.startswith("/"):
         return Path(raw) if os.name != "nt" else PurePosixPath(raw)
+    if "\\" in raw or (len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha()):
+        return Path(raw) if os.name == "nt" else PureWindowsPath(raw)
     return Path(raw)

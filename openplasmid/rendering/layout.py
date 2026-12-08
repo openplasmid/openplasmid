@@ -11,6 +11,7 @@ from openplasmid.domain.features import SequenceFeature
 from openplasmid.domain.sequence import MoleculeType
 from openplasmid.operations.conversion import CdsTranslation, CodonPlacement, FrameTranslation
 from openplasmid.operations.restriction import RecognitionSite, RestrictionCut
+from openplasmid.rendering.chromatograms import ProjectedChromatogram
 from openplasmid.rendering.colors import (
     annotationColor,
     featureColor,
@@ -61,6 +62,8 @@ class LayerOptions:
     showComplement: bool = True
     showTranslations: bool = True
     showBaseColors: bool = True
+    showChromatogram: bool = True
+    showQualityScores: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,6 +147,10 @@ class SequenceRowPlan:
     primerBottomY: int = 0
     primerTopLaneCount: int = 0
     primerBottomLaneCount: int = 0
+    chromatogramTop: int = 0
+    chromatograms: tuple[ProjectedChromatogram, ...] = ()
+    showQualityScores: bool = False
+    showChromatogram: bool = False
 
     def clippedTo(self, start: int, end: int) -> "SequenceRowPlan":
         """Clip tracks to an included slice while retaining the native row grid and lanes."""
@@ -159,11 +166,21 @@ class SequenceRowPlan:
             replace(span, start=max(start, span.start), end=min(end, span.end))
             for span in self.restrictionSpans if span.start < end and span.end > start
         )
+        chromatograms = tuple(
+            track for track in self.chromatograms
+            if track.intersects(start, end, includeDeletions=self.showChromatogram)
+        )
+        hiddenTraceHeight = sum(
+            track.height(self.showQualityScores, showWaveform=self.showChromatogram)
+            for track in self.chromatograms if track not in chromatograms
+        )
         return replace(
             self, features=features, restrictionSpans=restrictionSpans,
+            rowHeight=self.rowHeight - hiddenTraceHeight,
             restrictionMarks=tuple(
                 mark for mark in self.restrictionMarks if start <= mark.boundary <= end
             ),
+            chromatograms=chromatograms,
         )
 
 
@@ -257,6 +274,7 @@ class SequenceRowIndex:
         strandState: str = "double",
         primerTopLanes: dict[int, int] | None = None,
         primerBottomLanes: dict[int, int] | None = None,
+        chromatograms: tuple[ProjectedChromatogram, ...] = (),
     ) -> None:
         self.sequenceLength = max(0, sequenceLength)
         self.layout = layout
@@ -289,16 +307,27 @@ class SequenceRowIndex:
         self._restrictionLaneCounts: dict[int, int] = {}
         self._primerTopLanes: dict[int, int] = dict(primerTopLanes) if primerTopLanes else {}
         self._primerBottomLanes: dict[int, int] = dict(primerBottomLanes) if primerBottomLanes else {}
+        self._rowChromatograms: dict[int, list[ProjectedChromatogram]] = {}
+        self._chromatogramHeights: dict[int, int] = {}
 
         if self.sequenceLength > 0:
             self._indexFeatures(features)
             if frameTranslation is None:
                 self._indexTranslations(cdsTranslations)
             self._indexRestrictionSites(restrictionSites, restrictionCuts, restrictionRecipe, isCircular)
+            if (options.showChromatogram or options.showQualityScores) and moleculeType == "DNA":
+                for track in chromatograms:
+                    height = track.height(options.showQualityScores, showWaveform=options.showChromatogram)
+                    if not height:
+                        continue
+                    for row in track.rows(layout.basesPerRow, includeDeletions=options.showChromatogram):
+                        if row < self.rowCount:
+                            self._rowChromatograms.setdefault(row, []).append(track)
+                            self._chromatogramHeights[row] = self._chromatogramHeights.get(row, 0) + height
 
         self.isUniform = not (
             self._rowLaneCounts or self._rowCds or self._rowRestrictionSpans
-            or self._primerTopLanes or self._primerBottomLanes
+            or self._primerTopLanes or self._primerBottomLanes or self._rowChromatograms
         )
         self._rowTops: list[int] = []
         if self.isUniform:
@@ -311,6 +340,10 @@ class SequenceRowIndex:
                 tops.append(running)
             self._rowTops = tops
             self.totalHeight = running
+
+    @property
+    def hasChromatograms(self) -> bool:
+        return bool(self._rowChromatograms)
 
     @property
     def hasRestrictionSites(self) -> bool:
@@ -405,7 +438,7 @@ class SequenceRowIndex:
             feature, partIndex, fullStart, fullEnd, partStrand, color = partRefs[refIndex]
             spans.append(RowFeatureSpan(
                 featureId=feature.featureId,
-                label=feature.label,
+                label=feature.displayLabel,
                 featureType=feature.type,
                 partIndex=partIndex,
                 partCount=len(feature.parts),
@@ -540,7 +573,10 @@ class SequenceRowIndex:
         bottomPrimers = self._primerBottomLanes.get(row, 0)
         primerTopH = (topPrimers * self.PRIMER_STEP + self._PRIMER_GAP) if topPrimers else 0
         primerBottomH = (bottomPrimers * self.PRIMER_STEP + self._PRIMER_GAP) if bottomPrimers else 0
-        return self._baseRowHeight + lanesH + cdsH + restrictionH + primerTopH + primerBottomH
+        return (
+            self._baseRowHeight + lanesH + cdsH + restrictionH + primerTopH + primerBottomH
+            + self._chromatogramHeights.get(row, 0)
+        )
 
     def rowTop(self, row: int) -> int:
         clamped = max(0, min(self.rowCount, row))
@@ -572,6 +608,7 @@ class SequenceRowIndex:
         complementY = (forwardY + self.layout.strandHeight) if self.hasComplement else None
         primerBottomY = forwardY + self.layout.strandHeight * (2 if self.hasComplement else 1)
         translationTop = primerBottomY + primerBottomH
+        translationCount = 1 if self.frameTranslation is not None else len(self._rowCds.get(row, ()))
         return SequenceRowPlan(
             rowIndex=row,
             rowStart=rowStart,
@@ -591,6 +628,10 @@ class SequenceRowIndex:
             primerBottomY=primerBottomY,
             primerTopLaneCount=topPrimers,
             primerBottomLaneCount=bottomPrimers,
+            chromatogramTop=translationTop + translationCount * self.TRANSLATION_STEP,
+            chromatograms=tuple(self._rowChromatograms.get(row, ())),
+            showQualityScores=self.options.showQualityScores,
+            showChromatogram=self.options.showChromatogram,
         )
 
 
@@ -662,8 +703,17 @@ def buildLinearFeatureSpans(
     parts.sort(key=lambda item: (item[0], -item[1], item[2], item[3]))
     if maxLanes == 1 and selectedId is not None:
         reserved = [(x0, x1) for x0, x1, index, _, _ in parts if features[index].featureId == selectedId]
-        parts = [part for part in parts if features[part[2]].featureId == selectedId
-                 or not any(part[0] < end and start < part[1] for start, end in reserved)]
+        visible = []
+        reservedIndex = 0
+        for part in parts:
+            xStart, xEnd, featureIndex, _, _ = part
+            # All parts are ordered by start, so expired reservations stay expired.
+            while reservedIndex < len(reserved) and reserved[reservedIndex][1] <= xStart:
+                reservedIndex += 1
+            if (features[featureIndex].featureId == selectedId or reservedIndex == len(reserved)
+                    or xEnd <= reserved[reservedIndex][0]):
+                visible.append(part)
+        parts = visible
     lanes, _ = packLanes(
         ((xStart, xEnd) for xStart, xEnd, _, _, _ in parts),
         separation=separation,

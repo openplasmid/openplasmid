@@ -2,12 +2,17 @@
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from openplasmid.domain.coordinates import SelectionSegment, SequenceSelection
 from openplasmid.domain.map_features import LANDMARK_TYPES
 from openplasmid.domain.sequence import SequenceRevision
+from openplasmid.domain.trace_evidence import (
+    MAX_ATTACHED_TRACES, MAX_DECODED_TRACE_BYTES, MAX_TRACE_SOURCE_BYTES, TraceAttachment,
+)
+from openplasmid.domain.trace_placement import AlignedTracePlacement
 from openplasmid.operations.conversion import (
     CdsTranslation,
     DEFAULT_GENETIC_CODE,
@@ -70,7 +75,48 @@ class DocumentSession:
         self._translationPreference = DEFAULT_GENETIC_CODE
         self._cdsTranslations: tuple[CdsTranslation, ...] | None = None
         self._frameTranslation: FrameTranslation | None = None
+        self.traceAttachments: tuple[TraceAttachment, ...] = ()
+        # Edits and verified save rebindings retain the same tab source.
+        self.sourceGeneration = 0
+        self._storedTraceKeys: dict[str, set[tuple[str, int]]] = {}
+        self.attachedTraces: tuple[AlignedTracePlacement, ...] = ()
+        self.companionPaths: tuple[Path, ...] = ()
         self.openRevision(revision)
+
+    def addTraceAttachments(self, attachments: tuple[TraceAttachment, ...]) -> None:
+        """Publish a validated batch once, retaining the original capture of every read."""
+        if not attachments:
+            return
+        revision = self._current
+        if revision is None or revision.moleculeType != "DNA":
+            raise ValueError("Open a DNA record before attaching chromatograms.")
+        merged = {item.source.key: item for item in self.traceAttachments}
+        for item in attachments:
+            if (not isinstance(item, TraceAttachment) or item.placement.referenceLength != len(revision)
+                    or item.placement.circular != (revision.topology == "circular")
+                    or revision.strandState == "single" and item.placement.strand == -1):
+                raise ValueError("The chromatogram placement is incompatible with this reference.")
+            previous = merged.setdefault(item.source.key, item)
+            if previous.placement != item.placement:
+                raise ValueError("This captured chromatogram already has a different placement.")
+        sources = {item.source.digest: len(item.source.raw) for item in merged.values()}
+        if (len(merged) > MAX_ATTACHED_TRACES or sum(sources.values()) > MAX_TRACE_SOURCE_BYTES
+                or sum(item.decodedSize for item in merged.values()) > MAX_DECODED_TRACE_BYTES):
+            raise ValueError("The attached reads exceed the document's chromatogram limit.")
+        self.traceAttachments = tuple(merged.values())
+        self.attachedTraces = tuple(item.placement for item in self.traceAttachments)
+
+    @property
+    def unsavedTraceKeys(self) -> tuple[tuple[str, int], ...]:
+        if self._current is None:
+            return ()
+        stored = self._storedTraceKeys.get(self._current.revisionId, ())
+        return tuple(item.source.key for item in self.traceAttachments if item.source.key not in stored)
+
+    def markTracesStored(self, revisionId: str, attachments: tuple[TraceAttachment, ...]) -> None:
+        """Acknowledge only the reads included in a completed write or restore."""
+        if attachments:
+            self._storedTraceKeys.setdefault(revisionId, set()).update(item.source.key for item in attachments)
 
     @property
     def current(self) -> SequenceRevision | None:
@@ -148,12 +194,28 @@ class DocumentSession:
         """Replace the snapshot and reset selection and history. None closes it."""
         if revision is not None and not isinstance(revision, SequenceRevision):
             raise TypeError("Expected a SequenceRevision or None.")
+        if revision is None or revision is not self._current:
+            self.sourceGeneration += 1
+            self.traceAttachments = ()
+            self.attachedTraces = ()
+            self.companionPaths = ()
+            self._storedTraceKeys.clear()
+        self._resetHistory(revision)
+
+    def _resetHistory(self, revision: SequenceRevision | None) -> None:
         self._setRevision(revision)
         self._history = [(revision, self._selection)] if revision is not None else []
         self._historyIndex = 0
         self._draftRecordId = None
 
     def _setRevision(self, revision: SequenceRevision | None) -> None:
+        previous = self._current
+        if (revision is None or previous is None or revision.sequence != self._sequence
+                or revision.topology != previous.topology or revision.moleculeType != previous.moleculeType
+                or revision.strandState != previous.strandState):
+            self.traceAttachments = ()
+            self.attachedTraces = ()
+            self.companionPaths = ()
         self._revisionVersion += 1
         self._current = revision
         self._sequence = revision.sequence if revision is not None else ""
@@ -170,7 +232,7 @@ class DocumentSession:
         selection = self._selection
         if previous is revision and not self.hasEdits and not self.canRedo:
             return
-        self.openRevision(revision)
+        self._resetHistory(revision)
         if (previous is None or selection is None or previous.sequence != revision.sequence
                 or previous.topology != revision.topology):
             return
@@ -281,7 +343,7 @@ class DocumentSession:
         if not (self.hasEdits or self.canRedo):
             return False
         origin, selection = self._history[0]
-        self.openRevision(origin)
+        self._resetHistory(origin)
         self._selection = selection
         return True
 

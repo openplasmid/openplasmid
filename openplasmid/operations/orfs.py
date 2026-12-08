@@ -7,7 +7,7 @@ from typing import Literal
 from Bio.Data import CodonTable
 
 from openplasmid.domain.coordinates import SelectionSegment
-from openplasmid.domain.features import ANNOTATION_CURATION_QUALIFIER, ORF_PREDICTION_CURATION
+from openplasmid.domain.features import ANNOTATION_CURATION_QUALIFIER, ORF_PREDICTION_CURATION, SequenceFeature
 from openplasmid.domain.sequence import SequenceRevision
 from openplasmid.operations.conversion import geneticCodeProblem, reverseComplementBases
 
@@ -78,6 +78,8 @@ def _scoreStartContext(
             return "RBS (AGGAGG)"
         if any(motif in upstream for motif in ("AGGAG", "GGAGG", "AAGGA")):
             return "RBS-like"
+        return ""
+    if tableId != 1:
         return ""
     minus3 = bases[(start - 3) % length] if isCircular else (bases[start - 3] if start >= 3 else "")
     plus4 = bases[(start + 3) % length] if isCircular else (bases[start + 3] if start + 3 < length else "")
@@ -154,6 +156,19 @@ def _scanStrand(
     )
 
 
+def _cdsTraversal(feature: SequenceFeature) -> tuple[SelectionSegment, ...]:
+    """Coalesce consecutive bases in traversal order, retaining gaps and origin breaks."""
+    parts: list[SelectionSegment] = []
+    for part in feature.parts:
+        if feature.strand == 1 and parts and parts[-1][1] == part.start:
+            parts[-1] = parts[-1][0], part.end
+        elif feature.strand == -1 and parts and parts[-1][0] == part.end:
+            parts[-1] = part.start, parts[-1][1]
+        else:
+            parts.append((part.start, part.end))
+    return tuple(parts)
+
+
 def scanOrfs(
     revision: SequenceRevision, *, tableId: int = 1, options: OrfOptions = OrfOptions(),
     isCanceled: Callable[[], bool] = lambda: False,
@@ -172,7 +187,7 @@ def scanOrfs(
         raise ValueError(problem)
     table = CodonTable.unambiguous_dna_by_id[tableId]
     annotated = {
-        (tuple((part.start, part.end) for part in feature.parts), feature.strand)
+        (_cdsTraversal(feature), feature.strand)
         for feature in revision.features
         if feature.type.casefold() in {"cds", "orf", "misc_feature"}
         and (feature.type.casefold() != "misc_feature"

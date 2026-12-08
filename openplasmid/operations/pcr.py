@@ -171,6 +171,14 @@ class PcrProduct:
         """Count covered and selected distinct template bases; tails contribute no bases."""
         if target.revisionId != self.templateRevisionId:
             raise ValueError("The target belongs to a different template revision.")
+        mergedSources: list[tuple[int, int]] = []
+        for left, right in sorted(self.sourceSegments):
+            if right <= left:
+                continue
+            if mergedSources and left <= mergedSources[-1][1]:
+                mergedSources[-1] = (mergedSources[-1][0], max(mergedSources[-1][1], right))
+            else:
+                mergedSources.append((left, right))
         covered = total = previousEnd = 0
         for start, end in sorted(target.segments):
             start = max(start, previousEnd)
@@ -178,7 +186,7 @@ class PcrProduct:
                 continue
             total += end - start
             covered += sum(max(0, min(end, right) - max(start, left))
-                           for left, right in self.sourceSegments)
+                           for left, right in mergedSources)
             previousEnd = end
         return covered, total
 
@@ -210,6 +218,13 @@ class PcrRun:
     warnings: tuple[str, ...]
     engineVersion: str = PCR_ENGINE_VERSION
     assumptions: tuple[str, ...] = PCR_ASSUMPTIONS
+
+    @property
+    def bindingModeLabel(self) -> str:
+        """The recorded search policy for result descriptions and figures."""
+        if self.settings.bindingMode == "mismatch" or self.settings.maxMismatches > 0:
+            return "mismatch-tolerant"
+        return "exact-match"
 
 
 class _SearchStopped(Exception):
@@ -312,6 +327,14 @@ def _primerBaseMatchesTemplate(primerBase: str, templateBase: str) -> bool:
         return False
     allowed = _IUPAC_EXPAND.get(primerBase)
     return allowed is not None and templateBase in allowed
+
+
+def bindingMismatchPositions(annealing: str, footprint: str) -> tuple[int, ...]:
+    """One-based positions differing from the oriented, recorded template footprint."""
+    return tuple(
+        position for position, (primer, base) in enumerate(zip(annealing, footprint.upper(), strict=True), 1)
+        if not _primerBaseMatchesTemplate(primer, base)
+    )
 
 
 def _matchFromThreePrime(
@@ -495,6 +518,8 @@ def findNearMatchOffTargetSites(
     """Identify competing near-match off-target binding sites (1..maxMismatches internal mismatches)."""
     baseSettings = settings if settings is not None else PcrSettings()
     if pcrTemplateUnavailableReason(template, allowStickyTemplate=baseSettings.allowStickyTemplate):
+        return ()
+    if len(primer.annealingSequence) < 4:
         return ()
     scanSettings = replace(
         baseSettings,
@@ -1204,10 +1229,7 @@ def validatePcrEvidence(
             if footprint.upper() != binding.annealingSequence:
                 raise ValueError("The recorded template bases do not match the PCR binding.")
         else:
-            actualMismatches = sum(
-                not _primerBaseMatchesTemplate(pBase, tBase)
-                for pBase, tBase in zip(binding.annealingSequence, footprint.upper(), strict=True)
-            )
+            actualMismatches = len(bindingMismatchPositions(binding.annealingSequence, footprint))
             if actualMismatches != binding.mismatches or actualMismatches > run.settings.maxMismatches:
                 raise ValueError("The recorded template bases do not match the PCR binding mismatches.")
     keys = {product.outputKey for product in run.products}

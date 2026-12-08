@@ -9,29 +9,39 @@ from pathlib import Path
 import Bio  # Preserved for test seams patching openplasmid.io.formats.Bio.__version__.
 from Bio import SeqIO
 from Bio.Data.IUPACData import ambiguous_dna_letters, ambiguous_rna_letters
+from Bio.Seq import Seq
 from Bio.SeqRecord import SeqRecord
 
 from openplasmid.domain.provenance import SourceArtifact
 from openplasmid.domain.sequence import MoleculeType, SequenceRevision
+from openplasmid.io.abif import readAbifBytes
+# Explicit aliases preserve the established public exchange API.
 from openplasmid.io.atomic_io import (
-    BIO_WARNING_LOCK, FASTA_EXTENSIONS, GENBANK_EXTENSIONS, GENBANK_IMPORT_EXTENSIONS,
-    MAX_FILE_BYTES, MAX_RECORDS,
-    SNAPGENE_EXTENSIONS, TEXT_EXTENSIONS, ExportDestinationChangedError,
+    BIO_WARNING_LOCK as BIO_WARNING_LOCK,
+    GENBANK_EXTENSIONS as GENBANK_EXTENSIONS,
+    TEXT_EXTENSIONS as TEXT_EXTENSIONS,
+    ExportDestinationChangedError as ExportDestinationChangedError,
+    checkExportDestination as checkExportDestination,
+    checkExportDestinationVersion as checkExportDestinationVersion,
+    exportDestinationVersion as exportDestinationVersion,
+    fileStatVersion as fileStatVersion,
+    openRegularInput as openRegularInput,
+    ABIF_EXTENSIONS, FASTA_EXTENSIONS, GENBANK_IMPORT_EXTENSIONS, MAX_FILE_BYTES, MAX_RECORDS,
+    SNAPGENE_EXTENSIONS, SUPPORTED_SEQUENCE_FORMATS,
     ExportFormat, SequenceExportResult, SequenceFormat, SequenceImportResult, StagedSequenceExport,
-    captureBoundedFile, captureSourcePaths, checkExportDestination,
-    checkExportDestinationVersion, decodeFormatText, exportDestinationVersion, fileStatVersion,
-    openRegularInput, publishStagedExport, resolveExportDestination, resolveExportFormat,
+    captureBoundedFile, captureSourcePaths, decodeFormatText, publishStagedExport,
+    resolveExportDestination, resolveExportFormat,
     singleStagedRecord, stageSequenceExport, validateRecordLimit,
 )
 from openplasmid.io.file_sync import syncDescriptor, syncDirectory
 from openplasmid.io.genbank import (
-    buildGenbankExchangeRecord, readGenbank, readGenbankBytes,
+    buildGenbankExchangeRecord, readGenbank as readGenbank, readGenbankBytes,
     validateStagedGenbank, writeGenbankRecord,
 )
-from openplasmid.io.snapgene import readSnapgene, readSnapgeneRecord1
+from openplasmid.io.snapgene import readSnapgene as readSnapgene, readSnapgeneRecord1
 from openplasmid.io.text_intake import (
-    PlainTextSource, TextNormalization, capturePastedText, detectSequenceFormat, readPastedText,
-    readText, readTextBytes, requireTextSource,
+    PlainTextSource, TextNormalization, capturePastedText as capturePastedText, detectSequenceFormat,
+    readPastedText as readPastedText, readText as readText, readTextBytes, requireTextSource,
 )
 
 
@@ -225,7 +235,7 @@ def readSequence(
         OSError: The source cannot be read.
         ValueError: The input is unsupported, invalid or exceeds a limit.
     """
-    if formatName not in (None, "fasta", "genbank", "snapgene", "text"):
+    if formatName is not None and formatName not in SUPPORTED_SEQUENCE_FORMATS:
         raise ValueError(f"Unsupported input format {formatName!r}.")
     validateRecordLimit(maxRecords)
     sourcePath, resolvedPath, raw = captureSourcePaths(path, maxBytes)
@@ -242,6 +252,19 @@ def _readStructuredBytes(
     moleculeType: MoleculeType | None, formatName: SequenceFormat | None, maxRecords: int,
 ) -> SequenceImportResult:
     suffix = sourcePath.suffix.lower()
+    if detected == "abif" or detected is None and (suffix in ABIF_EXTENSIONS or formatName == "abif"):
+        trace = readAbifBytes(raw)
+        name = trace.sampleName or sourcePath.stem or "Chromatogram"
+        source = SourceArtifact.fromCapture(sourcePath.name, raw)
+        record = SeqRecord(Seq(trace.sequence), id=name, name=name, description="")
+        revision = SequenceRevision.fromSeqRecord(
+            record, moleculeType="DNA", sourceArtifactId=source.artifactId, sourceOrdinal=1,
+            sourcePath=resolvedPath, sourceFormat="abif",
+        )
+        return SequenceImportResult(
+            (revision,), source, resolvedPath, trace.warnings, Bio.__version__, "abif",
+            raw, sourcePath, "declared", (trace,),
+        )
     if detected == "genbank":
         return readGenbankBytes(sourcePath, resolvedPath, raw, maxRecords)
     if detected == "snapgene" or (suffix in SNAPGENE_EXTENSIONS and formatName is None):

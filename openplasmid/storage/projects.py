@@ -15,7 +15,8 @@ from typing import TYPE_CHECKING
 from openplasmid.domain.cds_annotations import CDS_ENDS, CDS_EXCEPTION_MAP, CDS_REVIEW
 from openplasmid.domain.features import SnapgeneFeatureEvidence, canonicalFeature
 from openplasmid.domain.provenance import OutputReference, SourceArtifact
-from openplasmid.domain.sequence import SequenceRevision
+from openplasmid.domain.sequence import MoleculeType, SequenceRevision
+from openplasmid.domain.trace_evidence import TraceAttachment
 from openplasmid.io.atomic_io import publishFileNoReplace
 from openplasmid.io.file_sync import syncDirectory, syncFile, syncFilePath
 from openplasmid.io.formats import SequenceImportResult
@@ -42,6 +43,7 @@ from openplasmid.storage.project_core import (
     captureRequestKey,
     checkedEncoding,
     decodeStoredRevision,
+    findContainingProject,
     firstRecordRevision,
     hasPortableSource,
     insideProject,
@@ -61,6 +63,7 @@ from openplasmid.storage.project_core import (
     requireAssemblyReader,
     requireCatalogueDigestReader,
     requireCdsProjectionReader,
+    requireSequencingReader,
     reviewSnapgene,
     validateArtifact,
     validateCapture,
@@ -70,6 +73,7 @@ from openplasmid.storage.project_core import (
 from openplasmid.storage.project_digestions import ProjectDigestionMixin
 from openplasmid.storage.project_edits import AnnotationEvidence, ProjectEditMixin
 from openplasmid.storage.project_exports import ProjectExportMixin
+from openplasmid.storage.project_gibson import getGibsonRecord, getGibsonRecordGraph, saveGibsonRecord
 from openplasmid.storage.project_parents import (
     getDeclaredParentGraph,
     getDeclaredParents,
@@ -88,6 +92,7 @@ from openplasmid.storage.project_preferences import (
     setGeneticCodePreference,
     setGeneticCodePreferences,
     setPreferredName,
+    setRecordPreferenceChanges,
     storeGeneticCodePreference,
     storeIntakeGeneticCodePreferences,
     storePreferredName,
@@ -99,6 +104,7 @@ from openplasmid.storage.project_primer_pairs import (
 )
 from openplasmid.storage.project_runs import ProjectRunMixin
 from openplasmid.storage.project_schema import createProjectSchemaScript, upgradeProjectSchema
+from openplasmid.storage.project_sequencing import ProjectSequencingMixin, traceAttachmentClaims
 from openplasmid.storage.revision_codec import (
     encodeCanonicalJson,
     encodeRevision,
@@ -107,6 +113,7 @@ from openplasmid.storage.revision_codec import (
 )
 
 if TYPE_CHECKING:
+    from openplasmid.domain.gibson_record import GibsonRecord
     from openplasmid.domain.primers import SavedPrimerPair
     from openplasmid.domain.provenance import DeclaredParent
     from openplasmid.io.digestion import SavedDigestion
@@ -151,23 +158,6 @@ class _ValidatedSaveInputs:
     revisionKey: str | int
     currentCaptureKey: str | None
     ordinal: int | None
-
-
-def _freshCapture(capture: SequenceImportResult) -> SequenceImportResult:
-    source = SourceArtifact.fromCapture(capture.source.filename, capture.captureBytes)
-    records = []
-    for revision in capture.records:
-        # A recapture has the same content and request fingerprint as its input.
-        # Rebind source evidence to the fresh identities after registration.
-        record = revision.toSeqRecord()
-        if revision.moleculeDeclaration is None:
-            del record.annotations["molecule_type"]
-        records.append(SequenceRevision.fromSeqRecord(
-            record, moleculeType=revision.moleculeType, sourceArtifactId=source.artifactId,
-            sourceOrdinal=revision.sourceOrdinal, sourcePath=revision.sourcePath,
-            sourceFormat=revision.sourceFormat,
-        ))
-    return replace(capture, source=source, records=tuple(records))
 
 
 def _connectDatabase(root: Path, mode: str, *, timeout: float = 30.0) -> ProjectConnection:
@@ -219,7 +209,7 @@ def _recoverProjectJournal(root: Path, databasePath: Path) -> None:
 
 class ProjectRepository(
     ProjectExportMixin, ProjectRunMixin, ProjectDigestionMixin, ProjectPcrMixin,
-    ProjectAssemblyMixin, ProjectEditMixin,
+    ProjectAssemblyMixin, ProjectEditMixin, ProjectSequencingMixin,
 ):
     """Read and commit sequence snapshots, source bytes and recorded analyses."""
 
@@ -232,6 +222,9 @@ class ProjectRepository(
     def create(cls, path: str | Path) -> "ProjectRepository":
         """Create a project in a new or empty directory without replacing any file."""
         root = Path(path).resolve()
+        containing = findContainingProject(root)
+        if containing is not None:
+            raise ProjectError(f"Choose a folder outside existing OpenPlasmid project {containing}.")
         root.mkdir(exist_ok=True)
         if any(root.iterdir()):
             raise FileExistsError(f"Project directory is not empty: {root}")
@@ -291,7 +284,7 @@ class ProjectRepository(
             connection.execute("BEGIN IMMEDIATE")
             version = projectHeader(connection, readableVersions=_READABLE_SCHEMA_VERSIONS)
             upgradeProjectSchema(connection, version, errorType=ProjectError)
-            connection.newAnnotationArtifacts = []
+            connection.newManagedArtifacts = []
             try:
                 yield connection
                 self._commit(connection)
@@ -299,7 +292,7 @@ class ProjectRepository(
                 # Only unlink while holding the writer lock. A failed commit can
                 # have ended the transaction, in which case its outcome may be unclear.
                 if connection.in_transaction:
-                    for path in connection.newAnnotationArtifacts:
+                    for path in connection.newManagedArtifacts:
                         try:
                             path.unlink()
                             syncDirectory(path.parent)
@@ -380,6 +373,8 @@ class ProjectRepository(
     def _recordArtifact(
         self, connection: sqlite3.Connection, artifact: SourceArtifact, formatName: str, kind: str,
     ) -> None:
+        if formatName == "abif":
+            requireSequencingReader(connection)
         row = connection.execute(
             "SELECT filename, sha256, byte_count, format, kind FROM artifacts WHERE artifact_id = ?",
             (artifact.artifactId,),
@@ -397,7 +392,7 @@ class ProjectRepository(
     ) -> None:
         self._preserveArtifact(
             capture.source, capture.captureBytes, requestId,
-            promotedPaths=connection.newAnnotationArtifacts,
+            promotedPaths=connection.newManagedArtifacts,
         )
 
     def _preserveArtifact(
@@ -587,7 +582,7 @@ class ProjectRepository(
         ):
             return self._loadIntake(connection, artifactId), False
         if (existing or wasPortable) and independent and not preserveCaptureIdentity:
-            capture = _freshCapture(capture)
+            capture = capture.independentCopy()
             artifactId = capture.source.artifactId
             key = captureKey(capture)
             wasPortable = False
@@ -728,7 +723,10 @@ class ProjectRepository(
             storeIntakeGeneticCodePreferences(connection, accepted, preferences)
             self._recordRequest(connection, requestId, "intake", payload, accepted.source.artifactId)
             if isNew:
-                self._preserveArtifact(accepted.source, accepted.captureBytes, requestId)
+                self._preserveArtifact(
+                    accepted.source, accepted.captureBytes, requestId,
+                    promotedPaths=connection.newManagedArtifacts if accepted.formatName == "abif" else None,
+                )
             return accepted
 
     def saveRevision(
@@ -744,6 +742,7 @@ class ProjectRepository(
         analysisViews: "tuple[tuple[str, GelViewSettings], ...]" = (),
         annotationEvidence: AnnotationEvidence | None = None,
         analysisAnnotations: tuple[AnnotationEvidence, ...] = (),
+        traceAttachments: tuple[TraceAttachment, ...] = (),
     ) -> SequenceRevision:
         """Commit a named revision, its supplied evidence and optional display preference.
 
@@ -757,6 +756,7 @@ class ProjectRepository(
         Annotation evidence stores the applied snapshots and their immutable parent links.
         Supplied genetic code preferences are committed with the named record and
         its accepted source capture. Intake settings bind to one-based source ordinals.
+        Supplied trace attachments are committed on the final named revision.
         """
         validated = self._validateSaveInputs(
             revision, name, requestId=requestId, capture=capture, independent=independent,
@@ -766,25 +766,29 @@ class ProjectRepository(
             analysisIndependent=analysisIndependent, analysisViews=analysisViews,
             annotationEvidence=annotationEvidence, analysisAnnotations=analysisAnnotations,
         )
+        traceClaims = traceAttachmentClaims(traceAttachments)
         payload = self._buildSaveRequestPayload(
             validated, independent=independent, geneticCodePreference=geneticCodePreference,
-            annotationEvidence=annotationEvidence,
+            annotationEvidence=annotationEvidence, traceClaims=traceClaims,
         )
         with self._write() as connection:
             previousId = self._checkRequest(connection, requestId, "save", payload)
             if previousId is not None:
-                return self._replaySavedRevision(
+                named = self._replaySavedRevision(
                     connection, previousId, requestId, validated, capture=capture,
                     analysisCapture=analysisCapture, analysisIndependent=analysisIndependent,
                     analysisCertifications=analysisCertifications, analysisViews=analysisViews,
                     annotationEvidence=annotationEvidence, analysisAnnotations=analysisAnnotations,
                 )
+                self._storeTraceAttachments(connection, named, traceAttachments, requestId, replay=True)
+                return named
             return self._commitNamedRevision(
                 connection, revision, requestId, payload, validated, capture=capture,
                 independent=independent, geneticCodePreference=geneticCodePreference,
                 analysisCapture=analysisCapture, analysisIndependent=analysisIndependent,
                 analysisCertifications=analysisCertifications, analysisViews=analysisViews,
                 annotationEvidence=annotationEvidence, analysisAnnotations=analysisAnnotations,
+                traceAttachments=traceAttachments,
             )
 
     def _validateSaveInputs(
@@ -861,6 +865,7 @@ class ProjectRepository(
         self, validated: _ValidatedSaveInputs, *, independent: bool,
         geneticCodePreference: GeneticCodePreference | None,
         annotationEvidence: AnnotationEvidence | None,
+        traceClaims: tuple[str, ...],
     ) -> str:
         request: dict[str, object] = {
             "revision": validated.revisionKey,
@@ -883,6 +888,8 @@ class ProjectRepository(
             request["annotation_revisions"] = [
                 item.revisionId for item in annotationEvidence.history
             ]
+        if traceClaims:
+            request["trace_attachments"] = traceClaims
         return encodeCanonicalJson(request)
 
     def _storeSaveEvidence(
@@ -952,6 +959,7 @@ class ProjectRepository(
         analysisViews: "tuple[tuple[str, GelViewSettings], ...]",
         annotationEvidence: AnnotationEvidence | None,
         analysisAnnotations: tuple[AnnotationEvidence, ...],
+        traceAttachments: tuple[TraceAttachment, ...],
     ) -> SequenceRevision:
         newAnalysisCapture, newAnnotationCapture = self._storeSaveEvidence(
             connection, requestId, validated, analysisCapture=analysisCapture,
@@ -988,9 +996,14 @@ class ProjectRepository(
         self._recordRequest(connection, requestId, "save", payload, named.revisionId)
         for pendingCapture in (newCapture, newAnalysisCapture):
             if pendingCapture is not None:
-                self._preserveArtifact(pendingCapture.source, pendingCapture.captureBytes, requestId)
+                self._preserveArtifact(
+                    pendingCapture.source, pendingCapture.captureBytes, requestId,
+                    promotedPaths=connection.newManagedArtifacts
+                    if traceAttachments or pendingCapture.formatName == "abif" else None,
+                )
         if newAnnotationCapture is not None:
             self._preserveAnnotationCapture(connection, newAnnotationCapture, requestId)
+        self._storeTraceAttachments(connection, named, traceAttachments, requestId)
         return named
 
     def _nameRoot(
@@ -1129,9 +1142,16 @@ class ProjectRepository(
                 "SELECT name FROM named_records ORDER BY name_key",
             ))
 
-    def namedRevisionNames(self) -> dict[str, str]:
-        """List exact named revision IDs and their saved labels in case-insensitive name order."""
+    def namedRevisionNames(self, *, moleculeType: MoleculeType | None = None) -> dict[str, str]:
+        """List named revision IDs and labels in name order, with an optional molecule type filter."""
         with self._read() as connection:
+            if moleculeType is not None:
+                return dict(connection.execute(
+                    "SELECT n.revision_id, n.name FROM named_records n "
+                    "JOIN revisions r USING (record_id, revision_id) "
+                    "WHERE json_extract(r.payload, '$.molecule_type') = ? ORDER BY n.name_key",
+                    (moleculeType,),
+                ))
             return dict(connection.execute(
                 "SELECT revision_id, name FROM named_records ORDER BY name_key",
             ))
@@ -1310,6 +1330,20 @@ class ProjectRepository(
             self._write, childRevisionId, parents, expected=expected, timeout=timeout,
         )
 
+    def gibsonRecord(self, revisionId: str) -> "GibsonRecord | None":
+        """Return the reported Gibson record for the saved revision, if present."""
+        with self._read() as connection:
+            return getGibsonRecord(connection, revisionId)
+
+    def gibsonRecordGraph(self, revisionIds: tuple[str, ...]) -> "dict[str, GibsonRecord]":
+        """Read the Gibson records reachable from the given revisions in one snapshot."""
+        with self._read() as connection:
+            return getGibsonRecordGraph(connection, revisionIds)
+
+    def saveGibsonRecord(self, record: "GibsonRecord", *, expected: "GibsonRecord | None") -> None:
+        """Store reported Gibson provenance if the reviewed value is still current."""
+        saveGibsonRecord(self._write, record, expected=expected)
+
     def listPrimerPairs(self) -> "tuple[SavedPrimerPair, ...]":
         """List active project pairs by label and identity, including duplicate labels."""
         return listProjectPrimerPairs(self._read)
@@ -1366,6 +1400,12 @@ class ProjectRepository(
     def setGeneticCodePreferences(self, preferences: Mapping[str, GeneticCodePreference]) -> None:
         """Apply all supplied preferences together to existing record IDs."""
         setGeneticCodePreferences(self._write, preferences)
+
+    def setRecordPreferenceChanges(
+        self, names: Mapping[str, str | None], codes: Mapping[str, GeneticCodePreference],
+    ) -> None:
+        """Persist a set of completed name and code edits in one write."""
+        setRecordPreferenceChanges(self._write, names, codes)
 
     def backup(self, destination: str | Path) -> "ProjectRepository":
         """Create and verify a complete, independent project at the destination."""

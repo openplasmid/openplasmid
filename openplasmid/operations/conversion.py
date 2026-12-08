@@ -104,6 +104,11 @@ class CodonPlacement:
     strand: int
 
 
+def translatedResidueCount(text: str) -> int:
+    """Count amino-acid symbols in a translation, excluding stop markers."""
+    return len(text) - text.count("*")
+
+
 @dataclass(frozen=True, slots=True)
 class CdsTranslation:
     """Codon translation tied to a specific snapshot and feature ID.
@@ -135,8 +140,8 @@ class CdsTranslation:
 
     @property
     def lengthAa(self) -> int:
-        """Return the translated length, excluding the terminal stop symbol."""
-        return len(self.proteinSequence) - self.proteinSequence.endswith("*")
+        """Return the number of amino acids represented in the translation."""
+        return translatedResidueCount(self.proteinSequence)
 
 
 @dataclass(frozen=True, slots=True)
@@ -393,14 +398,20 @@ def _cdsCode(
 
 def cdsTranslationSettings(
     qualifiers: dict[str, tuple[str, ...]], preference: GeneticCodePreference = DEFAULT_GENETIC_CODE,
+    *, allowPartial: bool = False,
 ) -> CdsTranslationSettings:
-    """Resolve the coding offset, genetic code and unsupported recoding or partial annotations."""
-    codonStart, startProblem = _qualifierInt(qualifiers, "codon_start", 1)
+    """Resolve the coding offset, table, and any qualifier that prevents interpretation."""
+    phaseRequired = allowPartial and (
+        CDS_ENDS in qualifiers or "partial" in qualifiers or bool(partialOperations(qualifiers))
+    )
+    codonStart, startProblem = _qualifierInt(qualifiers, "codon_start", None if phaseRequired else 1)
     tableId, annotated, source, problem = _cdsCode(qualifiers, preference)
-    if startProblem is not None or codonStart not in (1, 2, 3):
-        problem = startProblem or f"Unsupported codon_start={codonStart!r}; expected 1, 2, or 3."
+    if startProblem is not None or (codonStart is not None and codonStart not in (1, 2, 3)):
+        problem = startProblem or f"Unsupported codon_start={codonStart!r}. Expected 1, 2, or 3."
     elif problem is None:
-        problem = _cdsQualifierProblem(qualifiers)
+        problem = _cdsQualifierProblem(qualifiers, allowPartial=allowPartial)
+        if problem is None and codonStart is None:
+            problem = "Partial CDS coding phase is unresolved. An explicit codon_start is required."
     return CdsTranslationSettings(codonStart, tableId, annotated, source, problem)
 
 
@@ -446,8 +457,10 @@ def _trailingWarning(trailing: int) -> str:
 
 def cdsOccupancyProblem(revision: SequenceRevision, feature: SequenceFeature, strand: int) -> str | None:
     """Check an already resolved CDS against physical strand occupancy."""
-    if revision.duplexGeometry is not None and not revision.containsStrandParts(
-        tuple((part.start, part.end) for part in feature.parts), strand,
+    if (strand == -1 and revision.strandState == "single") or (
+        revision.duplexGeometry is not None and not revision.containsStrandParts(
+            tuple((part.start, part.end) for part in feature.parts), strand,
+        )
     ):
         return "CDS includes positions without bases on its coding strand."
     return None
@@ -493,6 +506,19 @@ def _codingPositions(
         else:
             positions.extend(range(end - 1, start - 1, -1))
     return positions, effectiveStrand, None
+
+
+def _resolvedCodingPositions(
+    revision: SequenceRevision, feature: SequenceFeature, maxCodingBases: int | None = None,
+) -> tuple[list[int], int | None, str | None]:
+    if revision.hasUnverifiedFeatureTraversal(feature):
+        return [], feature.strand, UNVERIFIED_TRAVERSAL_WARNING
+    recordLimit = min(max(len(revision) * 2, 30_000), MAX_CDS_CODING_BASES)
+    effectiveLimit = recordLimit if maxCodingBases is None else min(maxCodingBases, recordLimit)
+    positions, strand, problem = _codingPositions(feature, maxCodingBases=effectiveLimit)
+    if problem is None and strand is not None:
+        problem = cdsOccupancyProblem(revision, feature, strand)
+    return positions, strand, problem
 
 
 def translateCdsFeature(
@@ -664,14 +690,7 @@ def _translateCdsFeature(
         problem = "Protein records cannot be translated as CDS features."
     positions: list[int] = []
     if problem is None:
-        if revision.hasUnverifiedFeatureTraversal(feature):
-            problem = UNVERIFIED_TRAVERSAL_WARNING
-        else:
-            recordLimit = min(max(len(revision) * 2, 30_000), MAX_CDS_CODING_BASES)
-            effectiveLimit = recordLimit if maxCodingBases is None else min(maxCodingBases, recordLimit)
-            positions, strand, problem = _codingPositions(feature, maxCodingBases=effectiveLimit)
-            if problem is None and strand is not None:
-                problem = cdsOccupancyProblem(revision, feature, strand)
+        positions, strand, problem = _resolvedCodingPositions(revision, feature, maxCodingBases)
     if problem is not None:
         return CdsTranslation(
             feature.featureId, feature.label, revision.revisionId, codonStart,
@@ -744,11 +763,18 @@ def _translateCdsFeature(
     )
 
 
-def _cdsQualifierProblem(qualifiers: dict[str, tuple[str, ...]]) -> str | None:
+def _cdsQualifierProblem(
+    qualifiers: dict[str, tuple[str, ...]], *, allowPartial: bool,
+) -> str | None:
     if CDS_REVIEW in qualifiers:
         return "CDS projection needs review: " + "; ".join(qualifiers[CDS_REVIEW])
     if "transl_except" in qualifiers:
         return "CDS transl_except recoding is unsupported."
+    if allowPartial:
+        for key in CDS_INTERPRETATION_FLAGS:
+            if key != "partial" and key in qualifiers:
+                return f"Partial CDS preview is unavailable for an annotation with /{key}."
+        return None
     operations = partialOperations(qualifiers)
     for key, label in (("pcr", "PCR"), ("digest", "Digestion"), ("assembly", "Assembly")):
         if key in operations:
@@ -759,43 +785,28 @@ def _cdsQualifierProblem(qualifiers: dict[str, tuple[str, ...]]) -> str | None:
 def previewPartialCdsTranslation(
     revision: SequenceRevision, feature: SequenceFeature,
     preference: GeneticCodePreference = DEFAULT_GENETIC_CODE,
-) -> tuple[str, int, tuple[str, ...]]:
-    """Read-only partial-CDS translation preview honoring the feature's /codon_start phase.
-
-    Returns ``(proteinSequence, codonStart, warnings)`` without altering strict complete-CDS checks.
-    """
+) -> tuple[str, int | None, tuple[str, ...]]:
+    """Preview the annotated reading frame when its phase, traversal, and bases are resolved."""
     if revision.moleculeType == "protein":
         raise ValueError("Cannot translate a protein revision.")
-    if feature.type != "CDS":
-        raise ValueError("Partial CDS preview requires a CDS feature.")
-    qualifiers = dict(feature.qualifiers)
-    parsedStart, startProblem = _qualifierInt(qualifiers, "codon_start", 1)
-    codonStart = parsedStart if startProblem is None and parsedStart in (1, 2, 3) else 1
-    tableId, _annotated, _source, codeProblem = _cdsCode(qualifiers, preference)
-    if codeProblem is not None or tableId is None:
-        return "", codonStart, (codeProblem or "Genetic code table is unavailable.",)
-    parts = feature.parts
-    if not parts:
-        return "", codonStart, ("CDS feature has no local parts.",)
-    if any(not part.isSelectable or part.start is None or part.end is None for part in parts):
-        return "", codonStart, ("CDS contains uncertain or remote location parts.",)
-    extracted = []
-    for part in parts:
-        partStrand = part.strand if part.strand in (1, -1) else (
-            feature.strand if feature.strand in (1, -1) else 1
-        )
-        extracted.append(extractSegmentsSequence(revision, ((part.start, part.end),), strand=partStrand))
-    codingBases = "".join(extracted)[codonStart - 1:]
-    usableLen = (len(codingBases) // 3) * 3
-    if usableLen == 0:
+    if feature not in revision.features or feature.type != "CDS":
+        raise ValueError("Choose a CDS feature belonging to the supplied sequence revision.")
+    settings = cdsTranslationSettings(dict(feature.qualifiers), preference, allowPartial=True)
+    codonStart = settings.codonStart if settings.codonStart in (1, 2, 3) else None
+    if settings.problem is not None:
+        return "", codonStart, (settings.problem,)
+    positions, strand, problem = _resolvedCodingPositions(revision, feature)
+    if problem is not None:
+        return "", codonStart, (problem,)
+    assert codonStart is not None and settings.tableId is not None and strand is not None
+    letters = revision.sequence
+    if strand == -1:
+        letters = complementBases(letters, revision.moleculeType)
+    protein, codons, _ = _translatePositions(letters, positions[codonStart - 1:], strand, settings.tableId)
+    if not codons:
         return "", codonStart, ("Surviving partial CDS contains fewer than one complete codon.",)
-    table = CodonTable.unambiguous_dna_by_id[tableId]
-    residues = [
-        translateCodon(codingBases[idx:idx + 3], table, tableId)
-        for idx in range(0, usableLen, 3)
-    ]
-    warnings = (f"Partial CDS preview translated in frame /codon_start={codonStart} ({usableLen} coding nt).",)
-    return "".join(residues), codonStart, warnings
+    warnings = (f"Partial CDS preview translated in frame /codon_start={codonStart} ({len(codons) * 3} coding nt).",)
+    return protein, codonStart, warnings
 
 
 def translateAllCds(
@@ -888,6 +899,20 @@ def _segmentsForStrand(
     if (strand == -1) != reverseOrdered:
         return selection.segments[::-1]
     return selection.segments
+
+
+def storedSelectionSegments(
+    revision: SequenceRevision, selection: SequenceSelection,
+) -> tuple[SelectionSegment, ...]:
+    """Order selected intervals as they appear on the stored strand."""
+    feature = revision.findFeature(selection.featureId)
+    unverified = selection.unverifiedTraversal or (
+        feature is not None and revision.hasUnverifiedFeatureTraversal(feature)
+    )
+    reverseOrdered = selection.retainsReverseTraversal or (
+        selection.featureId is not None and selection.strand == -1 and not unverified
+    )
+    return _segmentsForStrand(selection, 1, reverseOrdered=reverseOrdered)
 
 
 def selectedTranslationCodons(
@@ -1017,16 +1042,10 @@ def previewConversion(
         return ConversionPreview(
             "", moleculeType, orientation, warnings=(UNVERIFIED_TRAVERSAL_WARNING,),
         )
-    if feature is None and selection.featureId is not None:
-        feature = revision.findFeature(selection.featureId)
-    unverified = selection.unverifiedTraversal or (
-        feature is not None and revision.hasUnverifiedFeatureTraversal(feature)
-    )
-    reverseOrdered = selection.retainsReverseTraversal or (
-        selection.featureId is not None and selection.strand == -1 and not unverified
-    )
     strand = -1 if copyFormat == "reverse" else 1
-    segments = _segmentsForStrand(selection, strand, reverseOrdered=reverseOrdered)
+    segments = storedSelectionSegments(revision, selection)
+    if strand == -1:
+        segments = segments[::-1]
     warnings = ()
     geometry = revision.duplexGeometry
     if geometry is not None:

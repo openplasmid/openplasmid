@@ -25,7 +25,6 @@ TYPE_PRIORITY = {
 }
 
 _SHORT_LABEL_TYPES = LANDMARK_TYPES | {"enhancer", "regulatory", "polyA_signal"}
-_NUMBERED_SERIES_RE = re.compile(r"^([A-Za-z][A-Za-z0-9]{1,}?)[_-]?(\d+)$")
 _COORDINATE_LABEL = re.compile(r"(?:translation|CDS|feature)\s+[\d,]+\s*[-–:]\s*[\d,]+", re.I)
 
 
@@ -90,7 +89,7 @@ class LabelCandidate:
     priority: tuple[int, int, int, int]
     isSelected: bool
     isHovered: bool
-    mapType: str = ""
+    regulatoryClasses: tuple[str, ...]
 
 
 def relaxVerticalPositions(targets: list[float], minY: float, maxY: float, pitch: float) -> list[float]:
@@ -116,22 +115,18 @@ def _truncateLabel(label: str, limit: int = 22) -> str:
     return label if len(label) <= limit else label[:limit - 1] + "…"
 
 
-def _collapseCandidateGroup(
-    items: list[LabelCandidate],
-    stem: str,
-    typePriority: int,
-) -> LabelCandidate:
-    """Collapse a cluster of repeated candidates into a single representative label."""
+def _collapseCandidateGroup(items: list[LabelCandidate]) -> LabelCandidate:
+    """Represent several identically named annotations of the same kind."""
     itemsSorted = sorted(items, key=lambda x: x.theta)
     chosen = itemsSorted[len(itemsSorted) // 2]
-    text = f"{_truncateLabel(stem, 18)} (×{len(items)})"
+    text = f"{_truncateLabel(chosen.rawLabel, 18)} (×{len(items)})"
     return replace(
         chosen,
         text=text,
         width=max(32.0, len(text) * 6.4 + 8.0),
         priority=(
             0,
-            typePriority,
+            chosen.priority[1],
             max(item.totalBp for item in items) + len(items) * 20,
             chosen.priority[3],
         ),
@@ -145,20 +140,16 @@ def selectOverviewCandidates(
     zoom: float,
     denseLabels: bool,
 ) -> tuple[list[LabelCandidate], int]:
-    """Group repeated motifs and prioritize landmark annotations at overview zoom."""
+    """Group identical labels and prioritize landmark annotations at overview zoom."""
     if denseLabels or zoom >= 1.8:
         return rawCandidates, 0
 
-    # Shared names across feature types do not establish a repeated biological motif.
-    exactGroups: dict[tuple[str, str], list[LabelCandidate]] = defaultdict(list)
-    seriesGroups: dict[tuple[str, str], list[LabelCandidate]] = defaultdict(list)
+    # Numbered names and changes of case can identify distinct loci.
+    exactGroups: dict[tuple[str, tuple[str, ...], str], list[LabelCandidate]] = defaultdict(list)
     for item in rawCandidates:
         if item.isSelected or item.isHovered or item.isPrimer:
             continue
-        exactGroups[(item.featureType, item.rawLabel.casefold().strip())].append(item)
-        match = _NUMBERED_SERIES_RE.match(item.rawLabel.strip())
-        if match:
-            seriesGroups[(item.mapType or item.featureType, match.group(1).casefold())].append(item)
+        exactGroups[(item.featureType, item.regulatoryClasses, item.rawLabel)].append(item)
 
     groupedIds: set[str] = set()
     kept: list[LabelCandidate] = [
@@ -166,30 +157,12 @@ def selectOverviewCandidates(
     ]
     collapsedHidden = 0
 
-    # Collapse exact repeat clusters (>= 3 occurrences) into one representative callout.
     for items in exactGroups.values():
         if len(items) < 3:
             continue
-        chosen = sorted(items, key=lambda x: x.theta)[len(items) // 2]
-        kept.append(_collapseCandidateGroup(
-            items, chosen.rawLabel, max(item.priority[1] for item in items),
-        ))
+        kept.append(_collapseCandidateGroup(items))
         groupedIds.update(x.featureId for x in items)
         collapsedHidden += len(items) - 1
-
-    # Collapse numbered repeat arrays (>= 4 occurrences, not already exact-grouped).
-    for (mappedType, _seriesStem), items in seriesGroups.items():
-        remaining = [x for x in items if x.featureId not in groupedIds]
-        if len(remaining) < 4:
-            continue
-        chosen = sorted(remaining, key=lambda x: x.theta)[len(remaining) // 2]
-        seriesMatch = _NUMBERED_SERIES_RE.match(chosen.rawLabel.strip())
-        stemDisplay = seriesMatch.group(1) if seriesMatch is not None else chosen.rawLabel.strip()
-        kept.append(_collapseCandidateGroup(
-            remaining, stemDisplay, TYPE_PRIORITY.get(mappedType, 1),
-        ))
-        groupedIds.update(x.featureId for x in remaining)
-        collapsedHidden += len(remaining) - 1
 
     # Skip short fragment labels in the overview of larger plasmids.
     minFragmentLength = 15 if sequenceLength >= 1000 else 1

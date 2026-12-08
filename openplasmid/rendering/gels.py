@@ -1,6 +1,7 @@
 """Shared illustrative gel geometry and attributed figure/data exports."""
 
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 import json
 from math import ceil, isfinite
@@ -30,6 +31,24 @@ GelProductStatus = Literal[
 GEL_PCR_LEGEND = (
     "PCR bands represent predicted products from exact primer matches. Modeled sizes in bp · no yield estimate."
 )
+GEL_PCR_MISMATCH_LEGEND = (
+    "PCR bands represent predicted products allowing primer mismatches. Modeled sizes in bp · no yield estimate."
+)
+GEL_PCR_MIXED_LEGEND = (
+    "PCR bands represent predicted products under each lane's recorded primer binding mode. Modeled sizes in bp · no yield estimate."
+)
+
+
+def gelPcrLegend(lanes: Sequence[GelLane]) -> str:
+    """Return a binding-mode-accurate PCR gel legend across the displayed lanes."""
+    modes = {lane.run.bindingModeLabel for lane in lanes if isinstance(lane.run, PcrRun)}
+    if not modes:
+        return ""
+    if modes == {"exact-match"}:
+        return GEL_PCR_LEGEND
+    if modes == {"mismatch-tolerant"}:
+        return GEL_PCR_MISMATCH_LEGEND
+    return GEL_PCR_MIXED_LEGEND
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,7 +234,7 @@ def gelProductStatus(placement: GelProductPlacement) -> str:
         "single-stranded": "Single-stranded DNA · no modeled dsDNA band",
     }
     labelsForProduct = [labels[placement.status]]
-    if placement.outsideMarkerRange and placement.status != "outside-display-range":
+    if placement.outsideMarkerRange:
         labelsForProduct.append("Outside marker range")
     return " · ".join(filter(None, labelsForProduct))
 
@@ -335,8 +354,9 @@ def _gelData(state: GelState, layout: GelLayout) -> dict[str, object]:
     selection = state.selection
     reference = selection.outputReference if selection is not None else None
     legend = GEL_LEGEND
-    if any(isinstance(lane.run, PcrRun) for lane in state.lanes):
-        legend += f" {GEL_PCR_LEGEND}"
+    pcrLegend = gelPcrLegend(state.lanes)
+    if pcrLegend:
+        legend += f" {pcrLegend}"
     return {
         "model": GEL_MODEL_VERSION,
         "legend": legend,
@@ -392,23 +412,27 @@ def _figureInventory(layout: GelLayout, selection: GelSelection | None) -> tuple
         else:
             heading = f"{number} · {lane.label} ({lane.source.name}) · {lane.treatment}"
         if sizes:
-            inventory = f"{sizes} bp"
+            inventory = f"{sizes} {lane.sizeUnit}"
         elif isinstance(lane.run, PcrRun):
             settings = lane.run.settings
-            inventory = f"0 exact-match products in the {settings.minProductBp:,}–{settings.maxProductBp:,} bp range"
+            inventory = (
+                f"0 {lane.run.bindingModeLabel} products in the "
+                f"{settings.minProductBp:,}–{settings.maxProductBp:,} bp range"
+            )
         else:
             inventory = "No products"
         lines.append(f"{heading} · {inventory}")
         lines.extend(f"    {item}" for item in gelLaneEvidence(lane))
-        for itemIndex, placement in enumerate(laneLayout.placements, 1):
+        for itemIndex, placement in enumerate(laneLayout.placements, lane.firstProductNumber):
             status = gelProductStatus(placement)
             product = placement.product
             if status:
                 kindLabel = "Product" if product.pcrProduct is not None else "Fragment"
-                lines.append(f"    {kindLabel} {itemIndex} · {product.lengthBp:,} bp · {status}")
+                lines.append(f"    {kindLabel} {itemIndex} · {product.lengthBp:,} {lane.sizeUnit} · {status}")
     lines.append(GEL_LEGEND)
-    if any(isinstance(lane.lane.run, PcrRun) for lane in layout.lanes):
-        lines.append(GEL_PCR_LEGEND)
+    pcrLegend = gelPcrLegend([laneLayout.lane for laneLayout in layout.lanes])
+    if pcrLegend:
+        lines.append(pcrLegend)
     return tuple(lines)
 
 

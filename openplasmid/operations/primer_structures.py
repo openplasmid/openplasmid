@@ -9,9 +9,7 @@ from Bio.Data.IUPACData import ambiguous_dna_values
 from Bio.Seq import reverse_complement
 from Bio.SeqUtils import MeltingTemp
 
-from openplasmid.domain.primers import (
-    IUPAC_DNA_BASES, PrimerChemistry, PrimerEntry, recommendedAnnealingC,
-)
+from openplasmid.domain.primers import IUPAC_DNA_BASES, PrimerChemistry, PrimerEntry
 
 
 _NN_TM_MAX_NT = 60
@@ -26,6 +24,22 @@ _DIMER_MIN_TM_C = 30.0
 _THREE_PRIME_DIMER_MAX_DG37 = -5.0
 _THREE_PRIME_DIMER_MIN_TM_C = 15.0
 _DEFAULT_CHEMISTRY = PrimerChemistry()
+ISOTHERMAL_GIBSON_CHEMISTRY = PrimerChemistry(
+    monovalentMm=50.0,
+    magnesiumMm=10.0,
+    dntpMm=0.8,
+    primerNm=2.5,
+    saltModel="owczarzy_2008",
+    polymerasePreset="custom",
+)
+NEB_OVERLAP_REFERENCE_CHEMISTRY = PrimerChemistry(
+    monovalentMm=50.0,
+    magnesiumMm=0.0,
+    dntpMm=0.0,
+    primerNm=50.0,
+    saltModel="santalucia_von_ahsen",
+    polymerasePreset="custom",
+)
 _NN_MODEL = "nearest-neighbor"
 _LONG_MODEL = "long-oligo approximation"
 _IUPAC_RANGE_MODEL = "IUPAC nearest-neighbor range"
@@ -178,8 +192,10 @@ class _RawStructure:
 class _SantaLuciaStructureEngine:
     """Pure-Python SantaLucia 1998/2004 secondary structure evaluator for DNA oligos."""
 
-    def __init__(self, chemistry: PrimerChemistry) -> None:
+    def __init__(self, chemistry: PrimerChemistry, *, temperatureC: float = _STRUCTURE_TEMPERATURE_C) -> None:
         self._chemistry = chemistry
+        self._temperatureC = float(temperatureC)
+        self._temperatureK = self._temperatureC + 273.15
         self._naEqM = _monovalentEquivalentM(chemistry)
         self._lnNaEq = log(self._naEqM)
         self._dnaM = chemistry.primerNm * 1e-9
@@ -253,12 +269,13 @@ class _SantaLuciaStructureEngine:
                     totalDs = stemDs + endDs + loopDs + closeDs + saltDs
                     if totalDh >= 0.0 or totalDs >= 0.0:
                         continue
-                    dg37 = totalDh - _STRUCTURE_TEMPERATURE_K * totalDs / 1000.0
+                    dgT = totalDh - self._temperatureK * totalDs / 1000.0
                     tmC = (totalDh * 1000.0) / totalDs - 273.15
-                    if not (dg37 < 0.0 and tmC >= _HAIRPIN_MIN_TM_C):
+                    minTm = max(_HAIRPIN_MIN_TM_C, self._temperatureC)
+                    if not (dgT < 0.0 and tmC >= minTm):
                         continue
-                    if best is None or (best.dg37 is not None and dg37 < best.dg37):
-                        best = _RawStructure(True, tmC, dg37)
+                    if best is None or (best.dg37 is not None and dgT < best.dg37):
+                        best = _RawStructure(True, tmC, dgT)
         if best is None:
             return _RawStructure(False)
         return best
@@ -342,7 +359,7 @@ class _SantaLuciaStructureEngine:
                 denom = effDs + concEntropy
                 if totalDh >= 0.0 or denom >= 0.0:
                     continue
-                dg37 = totalDh - _STRUCTURE_TEMPERATURE_K * effDs / 1000.0
+                dgT = totalDh - self._temperatureK * effDs / 1000.0
                 tmC = (totalDh * 1000.0) / denom - 273.15
 
                 # Check polymerase-extendable 3'-anchored duplex geometry:
@@ -352,16 +369,16 @@ class _SantaLuciaStructureEngine:
                 b3Extendable = (startB + firstSegStart == 0) and (startA + firstSegStart > 0)
                 threePrimeExtendable = a3Extendable or b3Extendable
 
-                if threePrimeExtendable and dg37 <= _THREE_PRIME_DIMER_MAX_DG37 and tmC >= _THREE_PRIME_DIMER_MIN_TM_C:
-                    if bestThreePrime is None or (bestThreePrime.dg37 is not None and dg37 < bestThreePrime.dg37):
-                        bestThreePrime = _RawStructure(True, tmC, dg37, True, tmC, dg37)
+                if threePrimeExtendable and dgT <= _THREE_PRIME_DIMER_MAX_DG37 and tmC >= _THREE_PRIME_DIMER_MIN_TM_C:
+                    if bestThreePrime is None or (bestThreePrime.dg37 is not None and dgT < bestThreePrime.dg37):
+                        bestThreePrime = _RawStructure(True, tmC, dgT, True, tmC, dgT)
 
-                if dg37 < 0.0 and tmC >= _DIMER_MIN_TM_C:
-                    if best is None or (best.dg37 is not None and dg37 < best.dg37):
+                if dgT < 0.0 and tmC >= _DIMER_MIN_TM_C:
+                    if best is None or (best.dg37 is not None and dgT < best.dg37):
                         best = _RawStructure(
-                            True, tmC, dg37, threePrimeExtendable,
+                            True, tmC, dgT, threePrimeExtendable,
                             tmC if threePrimeExtendable else None,
-                            dg37 if threePrimeExtendable else None,
+                            dgT if threePrimeExtendable else None,
                         )
 
         if best is None:
@@ -461,7 +478,9 @@ def estimatePrimerMelting(
         except (ImportError, OSError, RuntimeError, ValueError, ArithmeticError) as error:
             return PrimerMeltingEstimate(reason=f"Degenerate duplex Tm unavailable. {error}")
         if bounds is None:
-            return PrimerMeltingEstimate(reason="Degenerate duplex Tm unavailable for this primer.")
+            return PrimerMeltingEstimate(
+                reason="Degenerate duplex Tm range unavailable (exceeds exact expansion limit).",
+            )
         low, high = bounds
         return PrimerMeltingEstimate(
             (low + high) / 2.0, _IUPAC_RANGE_MODEL, minTmC=low, maxTmC=high,
@@ -500,7 +519,9 @@ def estimateFullPrimerMelting(
         except (ImportError, OSError, RuntimeError, ValueError, ArithmeticError) as error:
             return PrimerMeltingEstimate(reason=f"Full-primer degenerate Tm unavailable. {error}")
         if bounds is None:
-            return PrimerMeltingEstimate(reason="Full-primer degenerate Tm unavailable.")
+            return PrimerMeltingEstimate(
+                reason="Full-primer degenerate Tm range unavailable (exceeds exact expansion limit).",
+            )
         low, high = bounds
         return PrimerMeltingEstimate(
             (low + high) / 2.0, _IUPAC_RANGE_MODEL, minTmC=low, maxTmC=high,
@@ -509,6 +530,8 @@ def estimateFullPrimerMelting(
         tmC, model = _computeDuplexTm(bases, conditions)
         if not isfinite(tmC):
             return PrimerMeltingEstimate(reason="The model returned a nonfinite melting temperature.")
+        if len(bases) < 6 and tmC < 0.0:
+            tmC = 0.0
         return PrimerMeltingEstimate(tmC, model)
     except (ImportError, OSError, RuntimeError, ValueError, ArithmeticError) as error:
         return PrimerMeltingEstimate(reason=f"Full-primer Tm unavailable. {error}")
@@ -527,12 +550,7 @@ def estimateDegeneratePrimerMelting(
     for group in choices:
         total *= len(group)
         if total > maxExpansions:
-            # Sample extreme low-GC (A/T-preferring) and high-GC (G/C-preferring) realizations.
-            low = "".join(next((b for b in "AT" if b in g), g[0]) for g in choices)
-            high = "".join(next((b for b in "GC" if b in g), g[-1]) for g in choices)
-            lowTm, _ = _computeDuplexTm(low, conditions)
-            highTm, _ = _computeDuplexTm(high, conditions)
-            return (min(lowTm, highTm), max(lowTm, highTm))
+            return None
     tms = [_computeDuplexTm("".join(variant), conditions)[0] for variant in cartesianProduct(*choices)]
     return (min(tms), max(tms)) if tms else None
 
@@ -615,3 +633,110 @@ def assessPrimerStructures(
         except (ValueError, RuntimeError, OverflowError) as error:
             results.append(PrimerStructureResult(name, None, reason=f"Calculation unavailable. {error}"))
     return tuple(results)
+
+
+@dataclass(frozen=True, slots=True)
+class IsothermalDuplexMetrics:
+    """Thermal stability of a Gibson / HiFi overlap duplex at isothermal reaction conditions."""
+
+    lengthBp: int
+    gcPercent: float
+    standardTmC: float | None
+    tubeTmC: float | None
+    dgAtTempKcal: float | None
+    temperatureC: float = 50.0
+    reason: str = ""
+
+
+def assessIsothermalOverlap(
+    sequence: str,
+    *,
+    temperatureC: float = 50.0,
+    tubeChemistry: PrimerChemistry = ISOTHERMAL_GIBSON_CHEMISTRY,
+    referenceChemistry: PrimerChemistry = NEB_OVERLAP_REFERENCE_CHEMISTRY,
+) -> IsothermalDuplexMetrics:
+    """Evaluate a DNA overlap duplex under standard NEB reference and 50°C isothermal tube conditions."""
+    bases = sequence.strip().upper()
+    if len(bases) < 2 or set(bases) - frozenset("ACGT"):
+        return IsothermalDuplexMetrics(
+            lengthBp=len(bases),
+            gcPercent=0.0,
+            standardTmC=None,
+            tubeTmC=None,
+            dgAtTempKcal=None,
+            temperatureC=float(temperatureC),
+            reason="Overlap thermodynamics require at least 2 definite DNA bases (A, C, G, T).",
+        )
+    gc = 100.0 * (bases.count("G") + bases.count("C")) / len(bases)
+    refTm, _ = _computeDuplexTm(bases, referenceChemistry)
+    tubeTm, _ = _computeDuplexTm(bases, tubeChemistry)
+
+    # Exact SantaLucia nearest-neighbor ΔG°(T) for the paired overlap duplex at tube salt conditions.
+    comp = "".join(_COMPLEMENT[b] for b in bases)
+    dh, ds = _stemThermodynamics(bases, comp)
+    i1Dh, i1Ds = _terminalInit(bases[0])
+    i2Dh, i2Ds = _terminalInit(bases[-1])
+    totalDh = dh + i1Dh + i2Dh
+    totalDs = ds + i1Ds + i2Ds
+    if reverse_complement(bases) == bases:
+        totalDs -= 1.4
+    saltDs = 0.368 * (len(bases) - 1) * log(_monovalentEquivalentM(tubeChemistry))
+    tempK = float(temperatureC) + 273.15
+    dgAtTemp = totalDh - tempK * (totalDs + saltDs) / 1000.0
+    return IsothermalDuplexMetrics(
+        lengthBp=len(bases),
+        gcPercent=gc,
+        standardTmC=refTm if isfinite(refTm) else None,
+        tubeTmC=tubeTm if isfinite(tubeTm) else None,
+        dgAtTempKcal=dgAtTemp if isfinite(dgAtTemp) else None,
+        temperatureC=float(temperatureC),
+    )
+
+
+def assessIsothermalHairpin(
+    sequence: str,
+    *,
+    temperatureC: float = 50.0,
+    chemistry: PrimerChemistry = ISOTHERMAL_GIBSON_CHEMISTRY,
+    name: str = "Exposed 3′ overhang hairpin",
+) -> PrimerStructureResult:
+    """Fold an exposed single-stranded 3′ overhang window at isothermal assembly temperature."""
+    bases = sequence.strip().upper()
+    if len(bases) < 6 or set(bases) - frozenset("ACGT"):
+        return PrimerStructureResult(name, False)
+    if len(bases) > _MAX_STRUCTURE_NT:
+        bases = bases[-_MAX_STRUCTURE_NT:]
+    engine = _SantaLuciaStructureEngine(chemistry, temperatureC=temperatureC)
+    raw = engine.calcHairpin(bases)
+    return PrimerStructureResult(
+        name=name,
+        predicted=raw.structureFound,
+        tmC=raw.tmC if raw.structureFound else None,
+        dg37=raw.dg37 if raw.structureFound else None,
+    )
+
+
+def assessIsothermalCrossHybridization(
+    seqA: str,
+    seqB: str,
+    *,
+    temperatureC: float = 50.0,
+    chemistry: PrimerChemistry = ISOTHERMAL_GIBSON_CHEMISTRY,
+    name: str = "Cross-junction mis-annealing",
+) -> PrimerStructureResult:
+    """Screen two non-cognate exposed 3′ DNA tails for stable off-target duplexing at 50°C."""
+    a = seqA.strip().upper()[-_MAX_STRUCTURE_NT:]
+    b = seqB.strip().upper()[-_MAX_STRUCTURE_NT:]
+    if len(a) < 6 or len(b) < 6 or (set(a) | set(b)) - frozenset("ACGT"):
+        return PrimerStructureResult(name, False)
+    engine = _SantaLuciaStructureEngine(chemistry, temperatureC=temperatureC)
+    raw = engine.calcHeterodimer(a, b)
+    return PrimerStructureResult(
+        name=name,
+        predicted=raw.structureFound,
+        tmC=raw.tmC if raw.structureFound else None,
+        dg37=raw.dg37 if raw.structureFound else None,
+        threePrimeExtendable=raw.threePrimeExtendable,
+        threePrimeTmC=raw.threePrimeTmC,
+        threePrimeDg37=raw.threePrimeDg37,
+    )

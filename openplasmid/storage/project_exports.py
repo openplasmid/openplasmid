@@ -45,6 +45,8 @@ if TYPE_CHECKING:
 
 _WITNESS_PREFIX = ".vibegene-publication-"
 _PRODUCER = "openplasmid/Biopython"
+_UNPUBLISHED = "unpublished"
+_PUBLISHING = "publishing"
 
 
 class ExportPendingError(ValueError):
@@ -126,10 +128,17 @@ def _observeTarget(path: Path, byteCount: int, *, sync: bool = False) -> _Observ
     if os.name == "nt":
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
         with os.fdopen(os.open(path, flags), "rb") as source:
-            if fileStatVersion(os.fstat(source.fileno())) != fileStatVersion(info):
+            opened = os.fstat(source.fileno())
+            if fileStatVersion(opened) != fileStatVersion(info):
                 raise ExportPendingError(f"Export destination changed during verification: {path}")
             raw = source.read(byteCount + 1)
-            if fileStatVersion(path.lstat()) != fileStatVersion(info) or len(raw) != byteCount:
+            finished = os.fstat(source.fileno())
+            if (
+                fileStatVersion(finished) != fileStatVersion(opened)
+                or finished.st_ctime_ns != opened.st_ctime_ns
+                or fileStatVersion(path.lstat()) != fileStatVersion(info)
+                or len(raw) != byteCount
+            ):
                 raise ExportPendingError(f"Export destination changed during verification: {path}")
         if sync:
             syncFilePath(path)
@@ -162,7 +171,9 @@ def _publicationWitness(row: sqlite3.Row) -> _PublicationWitness | None:
     )
 
 
-def _newWitness(staged: StagedSequenceExport) -> _PublicationWitness | None:
+def _newWitness(
+    staged: StagedSequenceExport, *, recoverable: bool,
+) -> _PublicationWitness | None:
     # The retained hard link keeps this inode from being reused after a delivery
     # is removed. Store the enclosing directory's identity to protect cleanup.
     directory = staged.report.destinationPath.parent / (_WITNESS_PREFIX + uuid4().hex)
@@ -176,12 +187,17 @@ def _newWitness(staged: StagedSequenceExport) -> _PublicationWitness | None:
         if os.name == "nt":
             payloadPath = directory / "payload"
             os.link(staged.path, payloadPath)
+            if recoverable:
+                os.link(payloadPath, directory / _UNPUBLISHED)
             syncFilePath(payloadPath)
             if directory.is_symlink():
                 raise OSError("Publication witness directory changed.")
         else:
             with witness.openDirectory() as descriptor:
                 os.link(staged.path, "payload", dst_dir_fd=descriptor, follow_symlinks=False)
+                if recoverable:
+                    os.link("payload", _UNPUBLISHED, src_dir_fd=descriptor, dst_dir_fd=descriptor,
+                            follow_symlinks=False)
                 syncDescriptor(descriptor)
             syncDirectory(directory.parent)
     except OSError as error:
@@ -212,6 +228,44 @@ def _observedPublication(witness: _PublicationWitness | None, info: os.stat_resu
         return False
 
 
+def _unpublishedPayload(witness: _PublicationWitness | None, byteCount: int) -> bytes | None:
+    if witness is None or not isinstance(witness.directory, Path):
+        return None
+    try:
+        marker = _observeTarget(witness.directory / _UNPUBLISHED, byteCount)
+        if marker is not None and _observedPublication(witness, marker.info):
+            return marker.raw
+    except (OSError, RuntimeError, ExportPendingError):
+        pass
+    return None
+
+
+def _movePublicationMarker(
+    witness: _PublicationWitness | None, oldName: str, newName: str,
+) -> None:
+    if witness is None or not isinstance(witness.directory, Path):
+        return
+    if os.name == "nt":
+        marker = witness.directory / oldName
+        try:
+            info = marker.lstat()
+        except FileNotFoundError:
+            return
+        if not _observedPublication(witness, info):
+            raise ExportPendingError(f"Export publication evidence changed: {witness.directory}")
+        marker.rename(witness.directory / newName)
+        return
+    with witness.openDirectory() as descriptor:
+        try:
+            info = os.stat(oldName, dir_fd=descriptor, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        if not witness.matches(info):
+            raise ExportPendingError(f"Export publication evidence changed: {witness.directory}")
+        os.rename(oldName, newName, src_dir_fd=descriptor, dst_dir_fd=descriptor)
+        syncDescriptor(descriptor)
+
+
 def _removeWitness(witness: _PublicationWitness | None) -> None:
     if witness is None or not isinstance(witness.directory, Path):
         return
@@ -222,27 +276,27 @@ def _removeWitness(witness: _PublicationWitness | None) -> None:
             dirInfo = witness.directory.lstat()
             if str(dirInfo.st_ino) != witness.directoryInode:
                 return
-            payloadPath = witness.directory / "payload"
-            try:
-                evidence = payloadPath.lstat()
-            except FileNotFoundError:
-                pass
-            else:
-                if not witness.matches(evidence):
+            for name in (_UNPUBLISHED, _PUBLISHING, "payload"):
+                evidence = witness.directory / name
+                try:
+                    info = evidence.lstat()
+                except FileNotFoundError:
+                    continue
+                if not witness.matches(info):
                     return
-                payloadPath.unlink()
+                evidence.unlink()
             if str(witness.directory.lstat().st_ino) == witness.directoryInode:
                 witness.directory.rmdir()
             return
         with witness.openDirectory() as descriptor:
-            try:
-                evidence = os.stat("payload", dir_fd=descriptor, follow_symlinks=False)
-            except FileNotFoundError:
-                pass
-            else:
-                if not witness.matches(evidence):
+            for name in (_UNPUBLISHED, _PUBLISHING, "payload"):
+                try:
+                    info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if not witness.matches(info):
                     return
-                os.unlink("payload", dir_fd=descriptor)
+                os.unlink(name, dir_fd=descriptor)
             if os.path.samestat(os.fstat(descriptor), witness.directory.lstat()):
                 witness.directory.rmdir()
     except (OSError, RuntimeError):
@@ -410,7 +464,7 @@ class ProjectExportMixin:
                         if version != staged.destinationVersion:
                             raise ExportDestinationChangedError(destination)
                         if previous is None or previous.raw != staged.raw:
-                            witness = _newWitness(staged)
+                            witness = _newWitness(staged, recoverable=previous is None)
                         self._recordExportIntent(
                             connection, requestId, payload, revision.revisionId, staged, witness,
                         )
@@ -441,6 +495,73 @@ class ProjectExportMixin:
                 row = self._completeExport(connection, row)
         _removeWitness(_publicationWitness(row))
         return _delivery(row)
+
+    def getExportRecovery(self, requestId: str) -> SequenceExportResult | None:
+        """Return the original report if this request can safely resume publication."""
+        self._validateRequestId(requestId)
+        with self._read() as connection:
+            row = _exportRow(connection, requestId)
+            return self._unpublishedExport(connection, row)
+
+    def resumeExport(
+        self, requestId: str, *, confirm: Callable[[SequenceExportResult], bool],
+        protectedPaths: Iterable[str | Path] = (),
+    ) -> ExportDelivery | None:
+        """Reconfirm and publish verified staged bytes at a still-vacant destination."""
+        report = self.getExportRecovery(requestId)
+        if report is None:
+            raise ExportPendingError("This export has no verified unpublished delivery to resume.")
+        if confirm(report) is not True:
+            return None
+
+        with self._write() as connection:
+            row = _exportRow(connection, requestId)
+            if row["artifact_id"] is None:
+                if self._unpublishedExport(connection, row) != report:
+                    raise ExportPendingError("The unpublished export or its destination changed during review.")
+                destination = report.destinationPath
+                assert isinstance(destination, Path)
+                checkExportDestination(destination, tuple(Path(item) for item in protectedPaths))
+                witness = _publicationWitness(row)
+                assert witness is not None and isinstance(witness.directory, Path)
+                _movePublicationMarker(witness, _UNPUBLISHED, _PUBLISHING)
+                try:
+                    # This witness already supports hardlinks. Installation is
+                    # exclusive even if another writer arrives after verification.
+                    os.link(witness.directory / "payload", destination)
+                except FileExistsError as error:
+                    _movePublicationMarker(witness, _PUBLISHING, _UNPUBLISHED)
+                    raise ExportDestinationChangedError(destination) from error
+                except PermissionError:
+                    # The exclusive link was denied before it could create an
+                    # entry. Other I/O failures may have an ambiguous outcome.
+                    _movePublicationMarker(witness, _PUBLISHING, _UNPUBLISHED)
+                    raise
+                syncDirectory(destination.parent)
+                row = self._completeExport(connection, row)
+        _removeWitness(_publicationWitness(row))
+        return _delivery(row)
+
+    def _unpublishedExport(
+        self, connection: sqlite3.Connection, row: sqlite3.Row,
+    ) -> SequenceExportResult | None:
+        if row["artifact_id"] is not None:
+            return None
+        report = _readReport(row)
+        path = report.destinationPath
+        if not isinstance(path, Path):
+            return None
+        witness = _publicationWitness(row)
+        raw = _unpublishedPayload(witness, row["byte_count"])
+        if raw is None or sha256(raw).hexdigest() != row["sha256"]:
+            return None
+        try:
+            self._protectExportDestination(connection, path)
+            if _observeTarget(path, row["byte_count"]) is None:
+                return report
+        except (OSError, ValueError, RuntimeError):
+            return None
+        return None
 
     def getExportDelivery(self, requestId: str) -> ExportDelivery | None:
         """Return the committed receipt, or None when no delivery is recorded."""
@@ -543,6 +664,9 @@ class ProjectExportMixin:
         ):
             raise ExportPendingError(f"Prepared export bytes could not be verified: {destination}")
         if previous is None:
+            # Durably stop advertising same-path recovery before the file
+            # publication boundary. Its result can be ambiguous after failure.
+            _movePublicationMarker(witness, _UNPUBLISHED, _PUBLISHING)
             try:
                 publishFileNoReplace(staged.path, destination)
             except FileExistsError:
@@ -552,12 +676,9 @@ class ProjectExportMixin:
         else:
             checkExportDestination(destination, staged.protectedPaths)
             try:
-                currentInfo = destination.lstat()
-            except FileNotFoundError as error:
+                retryWindowsReplace(staged.path, destination, expectedVersion=oldSignature)
+            except ExportDestinationChangedError as error:
                 raise ExportPendingError(f"Destination changed before publication: {destination}") from error
-            if fileStatVersion(currentInfo) != fileStatVersion(previous.info):
-                raise ExportPendingError(f"Destination changed before publication: {destination}")
-            retryWindowsReplace(staged.path, destination)
         syncDirectory(destination.parent)
 
     def _completeExport(self, connection: sqlite3.Connection, row: sqlite3.Row) -> sqlite3.Row:

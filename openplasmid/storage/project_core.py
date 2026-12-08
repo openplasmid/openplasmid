@@ -16,29 +16,34 @@ import threading
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 from uuid import NAMESPACE_URL, uuid5
 
+from openplasmid.domain.chromatogram import ChromatogramTrace
 from openplasmid.domain.features import SnapgeneFeatureEvidence
 from openplasmid.domain.provenance import OutputReference, SourceArtifact
 from openplasmid.domain.sequence import SequenceRevision
+from openplasmid.domain.trace_evidence import TraceAttachment
 from openplasmid.domain.validation import isSha256Hex, isValidIdentity, parseStoredPath
-from openplasmid.io.atomic_io import MAX_FILE_BYTES
+from openplasmid.io.abif import readAbifBytes
+from openplasmid.io.atomic_io import MAX_FILE_BYTES, SUPPORTED_SEQUENCE_FORMATS
 from openplasmid.io.formats import SequenceFormat, SequenceImportResult
-from openplasmid.io.snapgene import recoverSnapgeneEvidence
+from openplasmid.io.snapgene import inspectSnapgeneTraces, recoverSnapgeneEvidence
 from openplasmid.operations.gel import GelViewSettings
 from openplasmid.storage.gel_view_codec import decodeGelView, encodeGelView
 from openplasmid.storage.project_schema import (
     APPLICATION_ID,
+    ARTIFACTS_V13_MIGRATION,
     ASSEMBLY_SCHEMA,
     DATABASE_FILENAME,
-    PROJECT_TABLE_VERSION,
+    PROJECT_TABLE_VERSION as PROJECT_TABLE_VERSION,
     READABLE_SCHEMA_VERSIONS,
-    SCHEMA_VERSION,
+    SCHEMA_VERSION as SCHEMA_VERSION,
+    SEQUENCING_SCHEMA,
 )
 from openplasmid.storage.revision_codec import (
     decodeRevision,
     encodeCanonicalJson,
     encodeRevision,
     matchesRecordedProduct,
-    renamedRevisionPayload,
+    renamedRevisionPayload as renamedRevisionPayload,
     sameRevisionSnapshot,
 )
 
@@ -51,7 +56,6 @@ if TYPE_CHECKING:
 
 
 _REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
-_FORMATS = ("fasta", "genbank", "snapgene", "text")
 
 
 class ProjectError(ValueError):
@@ -77,9 +81,9 @@ class ReopenableRevision:
 
 
 class ProjectConnection(sqlite3.Connection):
-    """Track annotation files promoted by the current write."""
+    """Track managed files to remove if the current write rolls back."""
 
-    newAnnotationArtifacts: list[Path]
+    newManagedArtifacts: list[Path]
 
 
 class ProjectRepositoryProtocol(Protocol):
@@ -122,6 +126,13 @@ class ProjectStoreProtocol(Protocol):
     def _preserveArtifact(
         self, artifact: SourceArtifact, raw: bytes, requestId: str, *,
         promotedPaths: list[Path] | None = None,
+    ) -> None: ...
+    def _recordArtifact(
+        self, connection: sqlite3.Connection, artifact: SourceArtifact, formatName: str, kind: str,
+    ) -> None: ...
+    def _storeTraceAttachments(
+        self, connection: ProjectConnection, revision: SequenceRevision,
+        attachments: tuple[TraceAttachment, ...], requestId: str, *, replay: bool = False,
     ) -> None: ...
     def _recordRequest(
         self, connection: sqlite3.Connection, requestId: str, kind: str, payload: str, resultId: str,
@@ -219,6 +230,24 @@ def insideProject(root: Path, candidate: Path) -> bool:
         except OSError:
             continue
     return False
+
+
+def findContainingProject(candidate: Path) -> Path | None:
+    """Return any ancestor directory that already hosts a project database, checking both resolved and raw paths."""
+    seen: set[Path] = set()
+    roots = (candidate.resolve(strict=False), candidate.absolute())
+    for start in roots:
+        for ancestor in start.parents:
+            if ancestor in seen:
+                continue
+            seen.add(ancestor)
+            db = ancestor / DATABASE_FILENAME
+            try:
+                if db.exists() or db.is_symlink():
+                    return ancestor
+            except OSError:
+                continue
+    return None
 
 
 def validateRequestId(requestId: str) -> None:
@@ -571,7 +600,17 @@ def loadIntake(
         formatName=cast(SequenceFormat, row["format"]), captureBytes=raw,
         sourceOrigin=parseStoredPath(row["source_origin"]) if row["source_origin"] is not None else None,
         interpretation=row["interpretation"],
+        traces=readCapturedTraces(row["format"], raw),
     )
+
+
+def readCapturedTraces(formatName: str, raw: bytes) -> tuple[ChromatogramTrace, ...]:
+    """Recover measured trace data from a verified capture without placing it."""
+    if formatName == "abif":
+        return (readAbifBytes(raw),)
+    if formatName == "snapgene":
+        return inspectSnapgeneTraces(raw)
+    return ()
 
 
 def hasPortableSource(connection: sqlite3.Connection, artifactId: str) -> bool:
@@ -650,7 +689,7 @@ def validateCapture(capture: SequenceImportResult) -> None:
     validateArtifact(capture.source)
     verifyArtifactBytes(capture.source, capture.captureBytes)
     if (
-        capture.formatName not in _FORMATS
+        capture.formatName not in SUPPORTED_SEQUENCE_FORMATS
         or not isIdentity(capture.biopythonVersion)
         or capture.interpretation not in (
             "automatic", "declared", "chosen:DNA", "chosen:RNA", "chosen:protein",
@@ -667,11 +706,12 @@ def validateCapture(capture: SequenceImportResult) -> None:
     if capture.sourceOrigin is not None and capture.sourceOrigin.name != capture.source.filename:
         raise ProjectError("Captured filename differs from the declared source origin.")
     if (
-        capture.formatName in ("genbank", "snapgene") and capture.interpretation != "declared"
+        capture.formatName in ("genbank", "snapgene", "abif") and capture.interpretation != "declared"
         or capture.formatName == "fasta" and capture.interpretation == "declared"
         or capture.formatName == "text" and not capture.interpretation.startswith("chosen:")
         or capture.sourceOrigin is None and capture.formatName != "text"
-        or capture.formatName in ("snapgene", "text") and len(capture.records) != 1
+        or capture.formatName in ("snapgene", "text", "abif") and len(capture.records) != 1
+        or type(capture.traces) is not tuple
     ):
         raise ProjectError("Import interpretation and format are inconsistent.")
     recordIds, revisionIds, featureIds = set(), set(), set()
@@ -699,6 +739,18 @@ def validateCapture(capture: SequenceImportResult) -> None:
             if not isIdentity(feature.featureId) or feature.featureId in featureIds:
                 raise ProjectError(f"Conflicting imported feature ID {feature.featureId!r}.")
             featureIds.add(feature.featureId)
+
+    if capture.traces or capture.formatName == "abif":
+        try:
+            traces = readCapturedTraces(capture.formatName, capture.captureBytes)
+        except ValueError as error:
+            raise ProjectError(f"Invalid captured chromatogram: {error}") from error
+        if capture.traces and capture.traces != traces:
+            raise ProjectError("Imported chromatograms differ from the captured source bytes.")
+        if capture.formatName == "abif" and (
+            capture.records[0].moleculeType != "DNA" or capture.records[0].sequence != traces[0].sequence
+        ):
+            raise ProjectError("Imported base calls differ from the captured ABIF source.")
 
 
 def independentProduct(
@@ -759,6 +811,23 @@ def requireAssemblyReader(connection: sqlite3.Connection) -> None:
         for statement in ASSEMBLY_SCHEMA:
             connection.execute(statement)
         connection.execute("PRAGMA user_version = 12")
+
+
+def requireSequencingReader(connection: sqlite3.Connection) -> None:
+    """Upgrade the artifact format constraint and trace tables inside the current write."""
+    if projectHeader(connection) >= 13:
+        return
+    requireAssemblyReader(connection)
+    # The old parent table is briefly absent. Keep all child table definitions
+    # and their keys intact, then verify every reference before clearing deferral.
+    connection.execute("PRAGMA defer_foreign_keys = ON")
+    for statement in (*ARTIFACTS_V13_MIGRATION, *SEQUENCING_SCHEMA):
+        connection.execute(statement)
+    invalidLink = connection.execute("PRAGMA foreign_key_check").fetchone()
+    if invalidLink is not None:
+        raise ProjectError(f"Could not validate upgraded trace and artifact references in {invalidLink[0]}.")
+    connection.execute("PRAGMA defer_foreign_keys = OFF")
+    connection.execute("PRAGMA user_version = 13")
 
 
 def loadOperationOutputs(

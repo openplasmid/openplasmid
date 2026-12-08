@@ -15,7 +15,8 @@ from openplasmid.domain.catalogues import (
     FeatureSource,
     MatchStrand,
 )
-from openplasmid.domain.validation import DNA_ALPHABET, isSha256Hex
+from openplasmid.domain.features import LabelEvidence
+from openplasmid.domain.validation import DNA_ALPHABET, isSha256Hex, isValidIdentity
 from openplasmid.operations.conversion import reverseComplementBases
 from openplasmid.storage.catalogues import openReadOnlyCatalogue
 
@@ -131,6 +132,11 @@ class FeatureCatalogue:
         ).fetchone()
         if badSource is not None:
             raise ValueError("Feature catalogue contains invalid source metadata.")
+        for featureId, sourceRecord in connection.execute("SELECT id, source_record FROM features"):
+            if not isValidIdentity(sourceRecord):
+                raise ValueError(
+                    f"Feature {featureId!r} requires a nonblank, NUL-free source_record identifier."
+                )
         for (digest,) in connection.execute("SELECT DISTINCT sequence_sha256 FROM features"):
             if not isSha256Hex(digest):
                 raise ValueError("Feature catalogue contains an invalid SHA-256 sequence digest.")
@@ -183,6 +189,23 @@ class FeatureCatalogue:
         if record is None:
             raise KeyError(featureId)
         return record
+
+    def corroboratesLabel(self, evidence: LabelEvidence) -> bool:
+        """Verify a recorded label against the same catalogue release and reference row."""
+        if self.release != evidence.catalogueRelease:
+            return False
+        try:
+            record = self.get(evidence.referenceId)
+        except KeyError:
+            return False
+        length = sum(end - start for start, end in evidence.parts)
+        return (
+            record.topology == "linear"
+            and record.lengthBp == length
+            and record.source.id == evidence.referenceSourceId
+            and record.sourceRecord == evidence.referenceSourceRecord
+            and record.sequenceSha256 == evidence.referenceSequenceSha256
+        )
 
     def __iter__(self) -> Iterator[FeatureRecord]:
         """Iterate feature records in ID order while this reader stays open."""

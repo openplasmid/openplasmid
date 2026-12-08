@@ -52,6 +52,8 @@ class CircularPartArc:
     rInner: float
     rOuter: float
     hasArrowhead: bool
+    rawStartRad: float = 0.0
+    rawSweepRad: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,7 +191,18 @@ class CircularMapLayout:
             feature for feature in reversed(self.features)
             if includeBackboneArc or not (feature.isBackbone and not (feature.isSelected or feature.isHovered))
         ]
-        # Pass 1: exact radial and angular containment so adjacent concentric lanes stay distinct.
+        # Pass 1a: true biological containment before expanded hit targets.
+        for feature in visibleFeatures:
+            if feature.isBackbone:
+                continue
+            for part in feature.parts:
+                if not (part.rInner <= radius <= part.rOuter):
+                    continue
+                if part.rawSweepRad > 0.0 and (angle - part.rawStartRad) % tau <= part.rawSweepRad:
+                    return feature
+        # Pass 1b: expanded visible arcs (breaking overlaps by closest true midpoint).
+        bestExpanded: CircularFeatureArc | None = None
+        bestAngDist = tau + 1.0
         for feature in visibleFeatures:
             if feature.isBackbone:
                 continue
@@ -198,7 +211,13 @@ class CircularMapLayout:
                     continue
                 rel = (angle - part.startRad) % tau
                 if rel <= part.sweepRad:
-                    return feature
+                    midAngle = part.rawStartRad + part.rawSweepRad * 0.5
+                    angDist = min((angle - midAngle) % tau, (midAngle - angle) % tau)
+                    if angDist < bestAngDist:
+                        bestAngDist = angDist
+                        bestExpanded = feature
+        if bestExpanded is not None:
+            return bestExpanded
         for feature in visibleFeatures:
             if not feature.isBackbone:
                 continue
@@ -272,14 +291,15 @@ def annularArrowPolygon(
     if tipAngle is None:
         return tuple(outerPts + list(reversed(innerPts)))
 
+    flare = min(1.5, thickness * 0.22) if (thickness >= 4.5 and arrowRad >= radians(0.8)) else 0.0
     tipPt = (cx + midRadius * cos(tipAngle), cy + midRadius * sin(tipAngle))
     if strand == 1:
-        flareOuter = (cx + (rOuter + 1.5) * cos(bodyEnd), cy + (rOuter + 1.5) * sin(bodyEnd))
-        flareInner = (cx + (rInner - 1.5) * cos(bodyEnd), cy + (rInner - 1.5) * sin(bodyEnd))
+        flareOuter = (cx + (rOuter + flare) * cos(bodyEnd), cy + (rOuter + flare) * sin(bodyEnd))
+        flareInner = (cx + (rInner - flare) * cos(bodyEnd), cy + (rInner - flare) * sin(bodyEnd))
         return tuple(outerPts + [flareOuter, tipPt, flareInner] + list(reversed(innerPts)))
 
-    flareOuter = (cx + (rOuter + 1.5) * cos(bodyStart), cy + (rOuter + 1.5) * sin(bodyStart))
-    flareInner = (cx + (rInner - 1.5) * cos(bodyStart), cy + (rInner - 1.5) * sin(bodyStart))
+    flareOuter = (cx + (rOuter + flare) * cos(bodyStart), cy + (rOuter + flare) * sin(bodyStart))
+    flareInner = (cx + (rInner - flare) * cos(bodyStart), cy + (rInner - flare) * sin(bodyStart))
     return tuple([tipPt, flareOuter] + outerPts + list(reversed(innerPts)) + [flareInner])
 
 
@@ -311,11 +331,12 @@ def _splitCircularArcs(
 def _laneOverlapsSegments(
     starts: list[float], ends: list[float], segments: list[tuple[float, float]],
 ) -> bool:
+    eps = 1e-6
     for qStart, qEnd in segments:
         idx = bisect_right(starts, qStart)
-        if idx > 0 and ends[idx - 1] > qStart:
+        if idx > 0 and ends[idx - 1] > qStart + eps:
             return True
-        if idx < len(starts) and starts[idx] < qEnd:
+        if idx < len(starts) and starts[idx] < qEnd - eps:
             return True
     return False
 
@@ -347,7 +368,7 @@ def _packCircularLanes(featureArcSets: list[list[tuple[float, float]]]) -> list[
     )
     lanes: list[tuple[bool, list[float], list[float]]] = []
     assigned = [0] * len(featureArcSets)
-    pad = radians(0.7)
+    pad = 0.0
     for originalIndex in ordered:
         segments = _splitCircularArcs(featureArcSets[originalIndex], pad)
         chosen = -1
@@ -457,13 +478,14 @@ def _classifyCircularFeatures(
         if isWholeRecordSource(feature, sequenceLength):
             sourceEntries.append((index, feature))
             continue
-        partArcsNorm = [
-            (
-                originRad + tau * (part.start / sequenceLength),
-                max(radians(2.0 / zoom), tau * ((part.end - part.start) / sequenceLength)),
-            )
-            for part in exactParts
-        ]
+        minSweep = radians(1.4 / max(zoom, 1e-6))
+        partArcsNorm = []
+        for part in exactParts:
+            rawStart = originRad + tau * (part.start / sequenceLength)
+            rawSweep = tau * ((part.end - part.start) / sequenceLength)
+            visibleSweep = max(rawSweep, minSweep)
+            visibleStart = rawStart - (visibleSweep - rawSweep) * 0.5
+            partArcsNorm.append((visibleStart, visibleSweep))
         if feature.strand == -1:
             innerEntries.append((index, feature, partArcsNorm))
         else:
@@ -524,7 +546,7 @@ def _buildCircularFeatureArc(
     isBackbone: bool = False,
 ) -> tuple[CircularFeatureArc, LabelCandidate | None]:
     """Project one feature's selectable parts onto an annular lane and optional label candidate."""
-    minSweep = radians((1.2 if isPrimer else 2.0) / context.zoom)
+    minSweep = radians((1.0 if isPrimer else 1.4) / context.zoom)
     partArcs: list[CircularPartArc] = []
     for partIndex, part in enumerate(feature.parts):
         if not part.isSelectable or part.start is None or part.end is None:
@@ -546,6 +568,8 @@ def _buildCircularFeatureArc(
                 rInner=innerRadius,
                 rOuter=outerRadius,
                 hasArrowhead=is3pTip and feature.strand in (1, -1) and not isBackbone,
+                rawStartRad=rawStartRad,
+                rawSweepRad=rawSweepRad,
             )
         )
 
@@ -554,7 +578,7 @@ def _buildCircularFeatureArc(
     color = annotationColor(feature)
     arc = CircularFeatureArc(
         featureId=feature.featureId,
-        label=feature.label,
+        label=feature.displayLabel,
         featureType=feature.type,
         strand=feature.strand,
         color=color,
@@ -581,11 +605,11 @@ def _buildCircularFeatureArc(
         return arc, None
 
     totalLength = sum(part.end - part.start for part in partArcs)
-    text = feature.label
+    text = feature.displayLabel
     mappedType = mapFeatureType(feature)
     candidate = LabelCandidate(
         featureId=feature.featureId,
-        rawLabel=feature.label,
+        rawLabel=feature.displayLabel,
         featureType=feature.type,
         text=text,
         color=color,
@@ -603,7 +627,7 @@ def _buildCircularFeatureArc(
         ),
         isSelected=isSelected,
         isHovered=isHovered,
-        mapType=mappedType,
+        regulatoryClasses=feature.qualifierValues("regulatory_class"),
     )
     return arc, candidate
 

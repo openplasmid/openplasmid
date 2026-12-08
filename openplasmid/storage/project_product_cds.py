@@ -89,9 +89,12 @@ def recoverProductCds(
             bySource[sourceId, str(feature.location)].append(feature)
         recorded = output.revision.toSeqRecord()
         # An independent adoption can have new feature IDs. Its recorded order was verified above.
+        mappedCount = len(output.featureMappings)
         originalById = {
             view.featureId: (link, feature)
-            for view, link, feature in zip(base.features, output.featureMappings, recorded.features, strict=True)
+            for view, link, feature in zip(
+                base.features[:mappedCount], output.featureMappings, recorded.features[:mappedCount], strict=True,
+            )
         }
         for view, feature in zip(revision.features, target.features, strict=True):
             if feature.type != "CDS" or view.featureId not in originalById:

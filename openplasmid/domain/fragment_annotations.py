@@ -76,6 +76,7 @@ def hasPartialQualifier(
     values = partialOperations(feature.qualifiers)
     return (
         _DIGEST_PARTIAL in values
+        or "selection" in values
         or (includePcr and "pcr" in values)
         or (includeAssembly and _ASSEMBLY_PARTIAL in values)
     )
