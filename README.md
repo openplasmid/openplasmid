@@ -174,76 +174,87 @@ Once a design is complete, **Export for Sequencing…** writes the expected cons
 
 ## Workspace gallery
 
-Click any image to view full resolution.
+Select a screenshot to open it at full resolution.
+
+### Sequence
+
+Selecting the 57-base multiple cloning site (MCS) in pUC19 highlights the same region on the circular map and in the sequence tracks. [Try pUC19](#try-puc19)
 
 <p align="center">
-  <a href="docs/images/sequence-workspace.png">
-    <img src="docs/images/sequence-workspace.png" alt="OpenPlasmid Sequence workspace showing pUC19 circular map and base tracks" width="100%">
-  </a>
+  <a href="docs/images/sequence-workspace.png"><img src="docs/images/sequence-workspace.png" width="880" alt="The pUC19 Sequence workspace with MCS highlighted on the circular map and in the base tracks."></a>
 </p>
 
-<table>
-  <tr>
-    <td width="50%" align="center" valign="top">
-      <a href="docs/images/digest.png"><img src="docs/images/digest.png" alt="Restriction Digest view" width="100%"></a><br>
-      <strong>Restriction Digest</strong> · <sub>260 enzymes, overhangs &amp; fragments</sub>
-    </td>
-    <td width="50%" align="center" valign="top">
-      <a href="docs/images/pcr.png"><img src="docs/images/pcr.png" alt="PCR Simulation view" width="100%"></a><br>
-      <strong>PCR Simulation</strong> · <sub>SantaLucia-NN Tm, hairpins &amp; amplicons</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center" valign="top">
-      <a href="docs/images/alignment.png"><img src="docs/images/alignment.png" alt="Sequence Alignment view" width="100%"></a><br>
-      <strong>Sequence Alignment</strong> · <sub>Pairwise &amp; Kalign 4 alignments</sub>
-    </td>
-    <td width="50%" align="center" valign="top">
-      <a href="docs/images/gel.png"><img src="docs/images/gel.png" alt="Virtual Gel view" width="100%"></a><br>
-      <strong>Virtual Gel</strong> · <sub>12 DNA ladders &amp; band tracing</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center" valign="top">
-      <a href="docs/images/assembly.png"><img src="docs/images/assembly.png" alt="Assembly Planning view" width="100%"></a><br>
-      <strong>Assembly Planning</strong> · <sub>Click regions or + to assemble, sticky/blunt ends &amp; live preview</sub>
-    </td>
-    <td width="50%" align="center" valign="top">
-      <a href="docs/images/history.png"><img src="docs/images/history.png" alt="Construct History view" width="100%"></a><br>
-      <strong>Construct History</strong> · <sub>Multi-parent lineage, badges &amp; JSON/SVG export</sub>
-    </td>
-  </tr>
-</table>
+<a id="digest-and-pcr"></a>
+<a id="alignment-and-gel"></a>
+
+### Restriction digest and gel
+
+<a id="restriction-digest"></a>
+
+**Restriction digest.** The selected pUC19 fragment connects the cut map to the fragment ends, 5′ or 3′ overhangs, inherited features, and expected band. The catalogue lists 260 commercial enzymes and 395 searchable aliases. [Enzyme catalogue and simulation limits](databases/enzymes/README.md#digest-evidence)
+
+<a id="gel"></a>
+
+**Gel.** The digest and PCR lanes share a scale with the ladder. Select a band to identify its contributors or use **Fit band range** to reveal off-scale fragments. [Guide to the 12 DNA ladders](databases/ladders/README.md#supported-size-previews)
+
+<p align="center">
+  <a href="docs/images/digest.png"><img src="docs/images/digest.png" width="400" alt="Restriction digest result with a selected fragment on the source map, its end details, and predicted gel."></a>
+  <a href="docs/images/gel.png"><img src="docs/images/gel.png" width="400" alt="Gel workspace comparing digest fragments and a PCR product alongside a DNA size ladder."></a>
+</p>
+
+### PCR and alignment
+
+<a id="pcr"></a>
+
+**PCR.** The GFP example shows the predicted amplicon alongside the primer quality metrics. The workspace covers optional 5′ tails, melting temperatures (Tm and ΔTm), hairpins, and primer dimers.
+
+<a id="alignment"></a>
+
+**Alignment.** The pairwise view places mismatches and amino-acid changes at their original coordinates. Alignment supports DNA, RNA, and protein records, Kalign 4 alignments of 3–9 sequences, and aligned FASTA export.
+
+<p align="center">
+  <a href="docs/images/pcr.png"><img src="docs/images/pcr.png" width="400" alt="PCR workspace with the predicted GFP amplicon and the primer quality review."></a>
+  <a href="docs/images/alignment.png"><img src="docs/images/alignment.png" width="400" alt="Alignment of plasmid regions with mismatches and amino-acid changes at their source coordinates."></a>
+</p>
+
+### Assembly and history
+
+<a id="assembly"></a>
+
+**Assembly.** The circular schematic shows the pUC19 backbone, GFP insert, and junctions beside a live preview of the 3,428 bp product. The same view supports linear schematics, sticky or blunt ends, and automatic part orientation. Add parts from the source drawer or the schematic’s **+** control, then save the result with its parent records.
+
+<a id="history"></a>
+
+**History.** The diagram follows the saved pUC19-GFP construct to its source plasmids. Role badges and contribution bars show what each parent supplied. For a saved digest, amplicon, or assembly, History also tracks features across the circular origin and records junction and primer details. Export a cloning summary as Markdown, provenance as JSON, or a diagram as SVG, PNG, or PDF.
+
+<p align="center">
+  <a href="docs/images/assembly.png"><img src="docs/images/assembly.png" width="400" alt="Assembly view with the pUC19 backbone, GFP insert, and the circular product preview."></a>
+  <a href="docs/images/history.png"><img src="docs/images/history.png" width="400" alt="Construct ancestry linking pUC19-GFP to its digested backbone, reporter insert, and source plasmids."></a>
+</p>
 
 ### Gibson
 
-The demo vector and reporter insert form a 4,500 bp circle. J1 and J2 mark where the two parts meet. [Open the full Gibson workspace and junction table](docs/images/gibson-workspace.png)
+The blue vector (P1) and green reporter insert (P2) form a 4,500 bp circle. The J1 and J2 labels correspond to the two entries in the workspace’s junction table. [Open the full Gibson workspace](docs/images/gibson-workspace.png)
 
 <p align="center">
-  <a href="docs/images/gibson-workspace.png"><img src="docs/images/gibson-reporter-map.svg" width="600" alt="Completed circular reporter map. Blue P1 marks the vector, green P2 marks the insert, and J1 and J2 label their junctions."></a>
+  <a href="docs/images/gibson-reporter-map.svg"><img src="docs/images/gibson-reporter-map.svg" width="680" alt="Circular reporter map with blue vector P1 and green insert P2 meeting at junctions J1 and J2."></a>
 </p>
 
 ### Sequencing
 
-In this simulated read of the same construct, the highlighted base is **T** where the reference has **C**. The red and blue peaks overlap, and the shorter quality bar marks the lower-confidence call (Phred Q17).
+In a simulated read of the same construct, the highlighted call is **T** where the reference has **C**. The red and blue peaks overlap, and the short quality bar marks the lower-confidence call (Phred Q17). [Open the full Sequencing workspace](docs/images/sequencing-workspace.png)
 
 <p align="center">
-  <a href="docs/images/sequencing-workspace.png">
-    <picture>
-      <source media="(max-width: 600px)" srcset="docs/images/sequencing-call-detail.png">
-      <img src="docs/images/sequencing-workspace.png" width="700" alt="Reference and read bases above a four-color chromatogram. The selected column shows C over T, overlapping blue and red peaks, and a short red quality bar.">
-    </picture>
-  </a>
+  <a href="docs/images/sequencing-call-detail.png"><img src="docs/images/sequencing-call-detail.png" width="680" alt="Sequencing trace with the reference C above the called T, overlapping blue and red peaks, and a short red quality bar."></a>
 </p>
 
 ### Share publication-ready figures
 
+The figure exporter previews the graphic at the chosen dimensions. This vector export shows the 57 bp MCS selected in the pUC19 workspace. Open the SVG to inspect individual labels at any zoom.
+
 <p align="center">
-  <a href="docs/images/pUC19.svg">
-    <img src="docs/images/pUC19.svg" alt="Vector SVG circular plasmid map of pUC19 exported directly from OpenPlasmid" width="480">
-  </a>
+  <a href="docs/images/pUC19.svg"><img src="docs/images/pUC19.svg" width="600" alt="Exported circular pUC19 map with the 57 bp multiple cloning site highlighted."></a>
 </p>
-<p align="center"><sub>Vector <strong>SVG</strong> map of <code>pUC19</code> exported directly from OpenPlasmid for manuscripts and slides.</sub></p>
 
 ---
 
