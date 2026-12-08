@@ -36,11 +36,15 @@
   &nbsp;·&nbsp;
   <a href="#features">Features</a>
   &nbsp;·&nbsp;
+  <a href="#try-puc19">Try pUC19</a>
+  &nbsp;·&nbsp;
   <a href="#workspace-gallery">Gallery</a>
   &nbsp;·&nbsp;
   <a href="#python-api">Python</a>
   &nbsp;·&nbsp;
   <a href="#frequently-asked-questions">FAQ</a>
+  &nbsp;·&nbsp;
+  <a href="#experiment-pdf-reports">PDF reports</a>
 </p>
 
 <br>
@@ -132,12 +136,37 @@ Early `0.0.1` desktop installers ship unsigned while signing certificates are be
 
 ## Features
 
+The desktop gallery follows an annotated record through the eight workflow tabs. The top row holds open records and the row beneath it selects the workflow.
+
 - **Plasmid Maps & Sequence** — Linked circular and linear maps, scrollable bases, translations, ORF scanning, motif search, and right-click annotation editing.
 - **Restriction Digest** — **260** canonical commercial enzymes + **395** aliases (independent of NEB REBASE), exact 5′/3′/blunt ends, and Dam-methylated `DpnI`.
 - **PCR & Primer Design** — Automated primer design, 5′ cloning tails (restriction, Golden Gate, Gibson), mutagenesis oligos, **SantaLucia nearest-neighbor** `Tm` / `ΔTm`, hairpin and dimer checks, and predicted amplicons.
 - **Virtual Gel** — Compare digest and PCR lanes beside **12 built-in DNA ladders**; click any band to inspect every fragment.
 - **Sequence Alignment** — Pairwise DNA/RNA/protein alignment and 3–9 sequence multiple alignment powered by bundled **Kalign 4**.
 - **Assembly, History & Exports** — Circular & linear restriction-ligation assembly (with auto-orientation and multi-orientation support), interactive multi-parent construct history (with Markdown summaries, JSON provenance, and diagram export), portable **SQLite** projects, and **SVG**, **PNG**, and **PDF** figure exports.
+- **[Gibson / HiFi](#gibson)** — Follow ordered parts around a circular or linear construct map. Inspect junctions, reading frames, and the contribution of each part before exporting a sequencing reference.
+- **[Sequencing](#sequencing)** — Compare ABI chromatograms with a reference and review discrepancies alongside base quality and mapped read depth. FASTQ tools summarize read quality and can produce a whole-plasmid consensus, annotated record, synthetic trace, and quality report.
+
+### Following a Gibson construct into Sequencing and History
+
+Once a design is complete, **Export for Sequencing…** writes the expected construct as annotated GenBank or FASTA. Open the reference in **Sequencing** alongside the returned reads to compare calls at the same coordinates. The design’s **Export PDF…** captures the prediction for later review.
+
+**Save Construct…** opens the product in Sequence. With a project active, it also saves the named construct. When its source parts are named revisions in that project, **View in History** lets you follow the saved parent links.
+
+### Working with multiple records
+
+- **Open related files together.** Drop a selection onto the window or use **File → Open sequence…**. Matching reference and trace files can open together. Use **File → Import independent copy…** when you want a separate editing copy. [File import and companion matching](docs/importing_sequences.md)
+- **Keep selected digest products.** In **Digest fragments**, check the products you want and click **Open selected (N)**. The dialog closes and each checked fragment opens in its own sequence tab with its recorded ends and inherited annotations. [Construct and sequence annotations](docs/construct_annotations.md)
+- **Keep a record beyond the session.** A local project stores named revisions, original imports, and saved analysis history. When a close affects another workflow or unsaved material, review the close dialog before proceeding. Use **File → Back Up Project…** to make a portable copy. [Saving and reopening projects](docs/importing_sequences.md#save-and-reopen-a-project)
+
+### Try pUC19
+
+1. Open the example file in OpenPlasmid Desktop and select **MCS** in the Sequence feature list. The map and base tracks highlight the same 57-base region. [pUC19 GenBank file](databases/plasmids/maps/pUC19.gb)
+2. In the **Digest** sidebar, search for **EcoRI** and click **Digest**. The result shows one predicted linear fragment from the circular source.
+3. Choose **Export experiment PDF…** in the result dialog to save the map, fragment table, and gel together. [Compare with the illustrated report below](#experiment-pdf-reports)
+4. Choose **Add digest to Gel** to inspect the band alongside a ladder, or check the fragment and choose **Open selected** to inspect it in its own sequence tab.
+
+**Open design example** on the desktop start screen opens the bundled 4,500 bp reporter, which has its own map and digest pattern.
 
 ---
 
@@ -186,6 +215,29 @@ Click any image to view full resolution.
   </tr>
 </table>
 
+### Gibson
+
+The demo vector and reporter insert form a 4,500 bp circle. J1 and J2 mark where the two parts meet. [Open the full Gibson workspace and junction table](docs/images/gibson-workspace.png)
+
+<p align="center">
+  <a href="docs/images/gibson-workspace.png"><img src="docs/images/gibson-reporter-map.svg" width="600" alt="Completed circular reporter map. Blue P1 marks the vector, green P2 marks the insert, and J1 and J2 label their junctions."></a>
+</p>
+
+### Sequencing
+
+In this simulated read of the same construct, the highlighted base is **T** where the reference has **C**. The red and blue peaks overlap, and the shorter quality bar marks the lower-confidence call (Phred Q17).
+
+<p align="center">
+  <a href="docs/images/sequencing-workspace.png">
+    <picture>
+      <source media="(max-width: 600px)" srcset="docs/images/sequencing-call-detail.png">
+      <img src="docs/images/sequencing-workspace.png" width="700" alt="Reference and read bases above a four-color chromatogram. The selected column shows C over T, overlapping blue and red peaks, and a short red quality bar.">
+    </picture>
+  </a>
+</p>
+
+### Share publication-ready figures
+
 <p align="center">
   <a href="docs/images/pUC19.svg">
     <img src="docs/images/pUC19.svg" alt="Vector SVG circular plasmid map of pUC19 exported directly from OpenPlasmid" width="480">
@@ -205,7 +257,10 @@ Click any image to view full resolution.
 | **FASTA** | `.fasta`, `.fa`, `.fas`, `.fna`, `.faa`, `.frn` | Import & export DNA, RNA, protein, and aligned records |
 | **Plain text** | `.txt` or clipboard paste | Import & export typed DNA, RNA, or protein sequences |
 | **Binary `.dna`** | `.dna` | Read-only import; original files stay untouched |
-| **Figures & Projects** | `.svg`, `.png`, local SQLite folders | Publication figures and portable projects with full history |
+| **ABI chromatogram** | `.ab1`, `.abi` | Import or export base calls, channel signals, orientation, and quality scores |
+| **FASTQ** | `.fastq`, `.fq`, `.fastq.gz`, `.fq.gz` | Inspect reads, export quality statistics, and review a consensus and its quality report |
+| **Experiment reports** | `.pdf` | Export results with their figures and tables. [Report contents and example](#experiment-pdf-reports) |
+| **Figures & Projects** | `.svg`, `.png`, `.pdf`, local SQLite folders | Publication figures and portable projects with full history |
 
 **Included open catalogues:** [260 Restriction Enzymes (+395 aliases)](databases/enzymes/README.md) · [12 DNA Size Ladders](databases/ladders/README.md) · [Feature Fingerprints](databases/features/README.md) · [Example Plasmids (`pUC19`, GFP reporters)](databases/plasmids/README.md) · [Format Fidelity Guide](docs/importing_sequences.md)
 
@@ -341,3 +396,25 @@ Open a ticket at [GitHub Issues](https://github.com/openplasmid/openplasmid/issu
 Copyright (c) 2026 OpenPlasmid. Repository source code is licensed under the **[BSD 3-Clause License](LICENSE)**. Compiled desktop installers are free under the [Terms of Use](docs/installation/TERMS.md). Third-party libraries (**LGPLv3** Qt 6 / PySide6 / Shiboken6, **Apache-2.0** Kalign 4) and open datasets (**MIT**, **CC BY 4.0**, **CC0 1.0**) retain their own licenses ([Data Notices](docs/installation/DATA-NOTICES.md)). Provided **"AS IS"** without warranty.
 
 [License](LICENSE) · [Terms of Use](docs/installation/TERMS.md) · [Privacy Notice](docs/installation/PRIVACY.md) · [Data Notices](docs/installation/DATA-NOTICES.md)
+
+---
+
+## Experiment PDF reports
+
+Use **Export experiment PDF…** (shown as **Export PDF…** in compact toolbars) to save the selected result with its figures, tables, and recorded context. For a single map, gel, alignment, or ancestry diagram, use its figure or diagram export and choose SVG, PNG, or PDF.
+
+| Where to export | What the experiment PDF contains |
+| --- | --- |
+| **Sequence → Digest** · digest result dialog | The source map and cut sites, fragment sizes and coordinates, left and right ends, inherited features, and predicted gel. |
+| **PCR** · completed run or its result dialog | Template and primer records, binding evidence, predicted products, assay checks, and available amplicon and gel figures. |
+| **Assembly** · current candidate or selected saved construct | The selected outcome, part contributions and orientations, junctions, source records, and available product map and verification gel. |
+| **Gibson** · completed design | The annotated construct map, contributing fragments, junction and reading-frame review, oligo tables, predicted gel, and design warnings. The report includes the mix calculation when available. |
+| **History** · Ancestry, Reported parents, or Source attribution | The focal sequence, genealogy diagrams, available source snapshots, and evidence for each recorded or manually reported relationship. |
+
+### Example report for pUC19
+
+One EcoRI cut opens the 2,686 bp plasmid into a single linear fragment. The three pages show the cut map, the fragment ends and inherited annotations, and the predicted gel band, in that order.
+
+[![Three pages of the pUC19 digest report, showing the EcoRI cut map, the fragment ends and inherited annotations, and the predicted 2,686 bp gel band.](docs/images/experiment-report-preview.png)](docs/reports/pUC19-digestion.pdf)
+
+**[Read the full pUC19 report (PDF)](docs/reports/pUC19-digestion.pdf)** · [Enlarge the preview (PNG)](docs/images/experiment-report-preview.png)
