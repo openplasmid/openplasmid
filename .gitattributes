@@ -8,20 +8,23 @@
 *.ps1 text eol=crlf
 *.iss text eol=crlf
 
-# Legal/notice files checked byte-for-byte by audit_bundle.py across macOS and Windows.
+# Keep legal and third-party notice files on LF across platforms.
 LICENSE text eol=lf
 PRIVACY.md text eol=lf
 TERMS.md text eol=lf
 DATA-NOTICES.md text eol=lf
 SB2CL-LICENSE.txt text eol=lf
 TESELAGEN-LICENSE.txt text eol=lf
+/databases/enzymes/references.json text eol=lf
 
 # Deposited and gallery GenBank records retain their byte-exact source fingerprints.
 /databases/plasmids/**/*.gb -text
 /databases/references/*.gb -text
+/openplasmid/data/examples/*.gb -text
 
 # Binary assets and databases.
 *.sqlite3 binary
+*.pdf binary
 *.icns binary
 *.ico binary
 *.png binary

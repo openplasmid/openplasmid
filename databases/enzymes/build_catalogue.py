@@ -21,6 +21,7 @@ from openplasmid.storage import build_restriction_catalogue
 from openplasmid.storage.build_restriction_catalogue import (
     buildDatabase, installedSourceFiles, validateDatabase as _validate,
 )
+from openplasmid.storage.sqlite_uri import sqliteFileUri
 
 
 def _validationReport(connection: sqlite3.Connection) -> dict:
@@ -91,8 +92,10 @@ def _prepareSnapshot(snapshot: Path, source: Path, snapshotTarget: Path, sourceT
         (source / name).write_bytes(installed.read_bytes())
     database = snapshot / "restriction_enzymes.sqlite3"
     buildDatabase(database)
-    connection = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
+    connection = sqlite3.connect(sqliteFileUri(database.resolve(), "ro"), uri=True)
     try:
+        connection.execute("PRAGMA trusted_schema = OFF")
+        connection.execute("PRAGMA query_only = ON")
         metadata = dict(connection.execute("SELECT key, value FROM metadata"))
         validation = _validationReport(connection)
     finally:

@@ -309,6 +309,7 @@ def scanPeptideTags(
 def scanCanonicalMotifs(
     revision: SequenceRevision,
     *,
+    includeCanonical: bool = True,
     includePolyA: bool = False,
     onTruncated: Callable[[str], None] | None = None,
     isCanceled: Callable[[], bool] = lambda: False,
@@ -317,7 +318,14 @@ def scanCanonicalMotifs(
     if revision.moleculeType != "DNA":
         raise ValueError("DNA motif detection requires a DNA record.")
     circular = revision.topology == "circular"
-    motifs = (*_DNA_MOTIFS, _POLYA_MOTIF) if includePolyA else _DNA_MOTIFS
+    if includeCanonical and includePolyA:
+        motifs: tuple[tuple[str, str, str, tuple[tuple[str, str], ...]], ...] = (*_DNA_MOTIFS, _POLYA_MOTIF)
+    elif includeCanonical:
+        motifs = _DNA_MOTIFS
+    elif includePolyA:
+        motifs = (_POLYA_MOTIF,)
+    else:
+        motifs = ()
     hits: list[OfflineMotifHit] = []
     sequence = revision.sequence.upper()
     for label, pattern, featureType, extraQualifiers in motifs:
@@ -421,9 +429,10 @@ def scanOfflineMotifs(
     truncated: list[str] = []
     if includePeptideTags:
         hits.extend(scanPeptideTags(revision, tableId=tableId, isCanceled=isCanceled))
-    if includeDnaMotifs:
+    if includeDnaMotifs or includePolyA:
         hits.extend(scanCanonicalMotifs(
-            revision, includePolyA=includePolyA, isCanceled=isCanceled, onTruncated=truncated.append,
+            revision, includeCanonical=includeDnaMotifs, includePolyA=includePolyA,
+            isCanceled=isCanceled, onTruncated=truncated.append,
         ))
     if savedPrimerPairs:
         hits.extend(scanSavedPrimerLabels(revision, savedPrimerPairs, isCanceled=isCanceled))

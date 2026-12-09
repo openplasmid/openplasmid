@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 
 from openplasmid.domain.gibson_record import GibsonDesignPartSnapshot, GibsonDesignSnapshot
 from openplasmid.storage.codec_helpers import (
@@ -24,7 +25,10 @@ GIBSON_DESIGN_CODEC_SCHEMA = "openplasmid.project.gibson_design.v1"
 def _jsonFloat(value: object) -> float:
     if type(value) not in (int, float):
         raise ValueError("Expected a numeric value in stored Gibson design.")
-    return float(value)
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError("Expected a finite numeric value in stored Gibson design.")
+    return result
 
 
 def _encodePart(part: GibsonDesignPartSnapshot) -> dict[str, object]:

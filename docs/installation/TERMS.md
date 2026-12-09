@@ -4,16 +4,16 @@
 **Project:** OpenPlasmid  
 **Contact:** `service@openplasmid.org` · `https://openplasmid.org/terms`
 
-By downloading, installing, or running OpenPlasmid, you agree to these Terms of Use together with the OpenPlasmid Open-Core License (`LICENSE`) and the Privacy Notice (`PRIVACY.md`).
+By downloading, installing, or running OpenPlasmid, you agree to these Terms of Use and the Privacy Notice (`PRIVACY.md`), together with the applicable software license: the **BSD 3-Clause License** (`LICENSE`) for the open-source Python scientific core, or the **OpenPlasmid Open-Core License** (`Notices/OpenPlasmid/LICENSE` in compiled installers) for OpenPlasmid Desktop.
 
-## 1. Open-Core License (Free-Forever Desktop App & BSD 3-Clause Scientific Core)
+## 1. Open-Core Distribution (Free-Forever Desktop App & BSD 3-Clause Scientific Core)
 
-OpenPlasmid is distributed under an open-core model (`LICENSE`):
+OpenPlasmid uses a two-part open-core distribution model:
 
 - **OpenPlasmid Desktop application (Free Forever):** Compiled macOS and Windows desktop installers are free ($0) forever for academic research, teaching, non-profit use, and commercial R&D on unlimited computers, with no accounts, license keys, or seat caps. OpenPlasmid retains all rights to the desktop graphical user interface source code and installer packaging; you may not rebrand, repackage, sell, or redistribute compiled installers without prior written permission (except as permitted by mandatory law or LGPLv3 relinking rights for Qt).
 - **OpenPlasmid Scientific Core (BSD 3-Clause):** The open-source scientific engine, file parsers, rendering engine, and curated open reference catalogues published at `https://github.com/openplasmid/openplasmid` are licensed under the **BSD 3-Clause License**. You may inspect, audit, modify, and redistribute the scientific core in accordance with `LICENSE`.
 
-If any conflict arises between these Terms of Use and `LICENSE`, `LICENSE` governs.
+For the open-source Python scientific core, the BSD 3-Clause License (`LICENSE`) governs any conflict with these Terms of Use. For compiled OpenPlasmid Desktop installers, Part 1 of the OpenPlasmid Open-Core License (bundled in the installer's `Notices/OpenPlasmid/LICENSE`) governs any conflict with these Terms of Use.
 
 ## 2. Software Provided "AS IS" (No Warranty)
 
@@ -36,7 +36,7 @@ All sequence files, annotations, analyses, and SQLite project folders remain str
 
 ## 6. Third-Party Components & Reference Datasets
 
-OpenPlasmid bundles third-party open-source libraries (including dynamically linked LGPLv3 Qt / PySide6 / Shiboken6, Apache-2.0 Kalign and Nuitka, and Biopython) and scientific reference datasets (MIT, CC BY 4.0, CC0 1.0) that remain governed by their own licenses and notices in `DATA-NOTICES.md` and the bundled `Notices/` directory.
+OpenPlasmid bundles third-party open-source libraries (including dynamically linked LGPLv3 Qt / PySide6 / Shiboken6, Apache-2.0 Kalign and Nuitka, Biopython, NumPy, Matplotlib, and packaging) and scientific reference datasets (MIT, CC BY 4.0, CC0 1.0) that remain governed by their own licenses and notices in `DATA-NOTICES.md` and the bundled `Notices/` directory.
 
 ## 7. Contact
 

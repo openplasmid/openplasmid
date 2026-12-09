@@ -85,7 +85,7 @@ class DesignedPrimerPair:
     warnings: tuple[str, ...] = ()
 
 
-def _extractRegion(sequence: str, start: int, end: int, *, circular: bool) -> str:
+def _extractRegion(sequence: str, start: int, end: int, *, circular: bool, fullCircle: bool = False) -> str:
     length = len(sequence)
     if length == 0:
         raise ValueError("Template sequence must not be empty.")
@@ -93,7 +93,7 @@ def _extractRegion(sequence: str, start: int, end: int, *, circular: bool) -> st
         if not 0 <= start < end <= length:
             raise ValueError("Target bounds must lie inside the linear template.")
         return sequence[start:end]
-    if start == end:
+    if start == end and not fullCircle:
         raise ValueError("Target bounds must span at least one base.")
     start %= length
     end %= length
@@ -180,6 +180,7 @@ def designPcrPrimers(
     template: SequenceRevision, targetStart: int, targetEnd: int, *,
     options: PrimerDesignOptions | None = None,
     forwardName: str = "Forward", reverseName: str = "Reverse",
+    fullCircle: bool = False,
     isCanceled: Callable[[], bool] | None = None,
 ) -> tuple[DesignedPrimerPair, ...]:
     """Design ranked forward/reverse PCR primer pairs flanking ``[targetStart, targetEnd)``."""
@@ -187,7 +188,8 @@ def designPcrPrimers(
     if template.moleculeType != "DNA" or template.topology not in ("linear", "circular"):
         raise ValueError("Primer design requires DNA with linear or circular topology.")
     region = _extractRegion(
-        template.sequence.upper(), targetStart, targetEnd, circular=template.topology == "circular",
+        template.sequence.upper(), targetStart, targetEnd,
+        circular=template.topology == "circular", fullCircle=fullCircle,
     )
     if len(region) < opts.minLength:
         raise ValueError(f"Target region ({len(region)} bp) is shorter than minLength ({opts.minLength} nt).")

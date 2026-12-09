@@ -26,9 +26,10 @@ python -m openplasmid.operations.read_quality reads.fastq.gz --output reads_qc.j
 
 To choose an exchange format, start with [supported inputs and fidelity](#supported-inputs-and-fidelity). To keep captured originals and named revisions together, use [save and reopen a project](#save-and-reopen-a-project).
 
-Install Python dependencies and launch the app from the checkout root using the
-[installation guide](installation/README.md). It covers the project-local environment
-and the Conda alternative. New digests also need the local enzyme catalogue.
+Install Python dependencies from the checkout root using the
+[installation guide](installation/README.md) (which covers the project-local environment
+and the Conda alternative) to run the headless Python scientific engine; compiled desktop
+installers provide the GUI launcher (`openplasmid`). New digests also need the local enzyme catalogue.
 [Data requirements](../databases/README.md#data-for-a-local-source-checkout)
 
 ## Run the example

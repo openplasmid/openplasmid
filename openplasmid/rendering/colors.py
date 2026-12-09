@@ -88,7 +88,7 @@ def featureColor(featureType: str) -> str:
 
 def annotationColor(feature: SequenceFeature) -> str:
     """Prefer the local override, then ApE's color for the annotated strand."""
-    if feature.color:
+    if isFeatureColor(feature.color):
         return feature.color
     forward = next(iter(feature.qualifierValues("ApEinfo_fwdcolor")), None)
     reverse = next(iter(feature.qualifierValues("ApEinfo_revcolor")), None)
@@ -108,12 +108,16 @@ def recognitionMarkerColor(*, isFocused: bool, isInRecipe: bool, isDefinite: boo
 @lru_cache(maxsize=256)
 def featureBorderColor(fill: str) -> str:
     """Return a refined darker edge color derived from an opaque six-digit RGB fill."""
+    if not isFeatureColor(fill):
+        raise ValueError(f"Expected a #RRGGBB hex color, got {fill!r}.")
     r, g, b = (int(fill[offset:offset + 2], 16) for offset in (1, 3, 5))
     return f"#{int(r * 0.78):02x}{int(g * 0.78):02x}{int(b * 0.78):02x}"
 
 
 def _srgbChannels(hexColor: str) -> tuple[float, float, float]:
     """Decode a six-digit hex color into normalized sRGB channel floats."""
+    if not isFeatureColor(hexColor):
+        raise ValueError(f"Expected a #RRGGBB hex color, got {hexColor!r}.")
     return tuple(int(hexColor[offset:offset + 2], 16) / 255.0 for offset in (1, 3, 5))
 
 

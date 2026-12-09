@@ -494,7 +494,10 @@ def _killWorkerProcessTree(worker: subprocess.Popen[bytes]) -> None:
         }
         if hasattr(subprocess, "CREATE_NO_WINDOW"):
             taskkillKwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(worker.pid)], **taskkillKwargs)
+        systemRoot = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+        taskkillPath = systemRoot / "System32" / "taskkill.exe"
+        taskkillExe = str(taskkillPath) if taskkillPath.is_file() else "taskkill"
+        subprocess.run([taskkillExe, "/T", "/F", "/PID", str(worker.pid)], **taskkillKwargs)
     except (OSError, subprocess.TimeoutExpired):
         pass
     if worker.poll() is None:

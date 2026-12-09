@@ -2,20 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextlib import AbstractContextManager, closing
-from hashlib import file_digest
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, closing, contextmanager
+import errno
+from hashlib import sha256
 from itertools import pairwise
 import json
 import os
 from pathlib import Path
 import re
-import shutil
 import sqlite3
+import stat
 import sys
 from tempfile import TemporaryDirectory
 import threading
-from typing import Protocol, TypeVar
+from typing import BinaryIO, Protocol, TypeVar
 
 from openplasmid.domain.features import SnapgeneFeatureEvidence, canonicalFeature
 from openplasmid.domain.provenance import OutputReference
@@ -76,15 +77,39 @@ class _ReadableProject(Protocol):
 _ProjectRepo = TypeVar("_ProjectRepo", bound=_ReadableProject)
 
 
-def _artifactPath(root: Path, digest: str, byteCount: int) -> Path:
+@contextmanager
+def _openArtifactRead(root: Path, digest: str, byteCount: int) -> Iterator[BinaryIO]:
+    """Open a managed artifact without following symlinks or blocking on FIFOs."""
     if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
         raise ProjectError(f"Invalid managed artifact digest: {digest!r}")
-    path = root / "artifacts" / digest
-    if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+    if isinstance(byteCount, bool) or not isinstance(byteCount, int) or byteCount < 0:
+        raise ProjectError(f"Invalid managed artifact size: {byteCount!r}")
+    artifactsDir = root / "artifacts"
+    if artifactsDir.is_symlink():
         raise ProjectError(f"Missing managed artifact or invalid file: {digest}")
-    if path.stat().st_size != byteCount:
-        raise ProjectError(f"Corrupt managed artifact (size): {digest}")
-    return path
+    path = artifactsDir / digest
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as error:
+        if (
+            isinstance(error, (FileNotFoundError, IsADirectoryError, NotADirectoryError))
+            or error.errno in (errno.ELOOP, errno.ENOENT, errno.ENOTDIR)
+        ):
+            raise ProjectError(f"Missing managed artifact or invalid file: {digest}") from error
+        raise ProjectError(f"Unreadable managed artifact ({digest}): {error}") from error
+    try:
+        metadata = os.fstat(fd)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ProjectError(f"Missing managed artifact or invalid file: {digest}")
+        if metadata.st_size != byteCount:
+            raise ProjectError(f"Corrupt managed artifact (size): {digest}")
+        handle = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with handle:
+        yield handle
 
 
 def _verifyRevisions(connection: sqlite3.Connection) -> None:
@@ -534,13 +559,23 @@ def verifyProject(
     for digest, byteCount in connection.execute(
         "SELECT DISTINCT sha256, byte_count FROM artifacts WHERE kind = 'export'"
     ):
-        path = _artifactPath(root, digest, byteCount)
+        hasher = sha256()
+        totalRead = 0
         try:
-            with path.open("rb") as payload:
-                actualDigest = file_digest(payload, "sha256").hexdigest()
+            with _openArtifactRead(root, digest, byteCount) as payload:
+                while totalRead <= byteCount:
+                    chunk = payload.read(min(65_536, byteCount - totalRead + 1))
+                    if not chunk:
+                        break
+                    totalRead += len(chunk)
+                    if totalRead > byteCount:
+                        raise ProjectError(f"Corrupt managed artifact (size): {digest}")
+                    hasher.update(chunk)
         except OSError as error:
             raise ProjectError(f"Unreadable managed artifact ({digest}): {error}") from error
-        if actualDigest != digest:
+        if totalRead != byteCount:
+            raise ProjectError(f"Corrupt managed artifact (size): {digest}")
+        if hasher.hexdigest() != digest:
             raise ProjectError(f"Corrupt managed artifact (SHA-256): {digest}")
 
 
@@ -575,15 +610,28 @@ def backupProject(
         stage.mkdir()
         database = stage / DATABASE_FILENAME
         with openRead() as source, closing(sqlite3.connect(database)) as snapshot:
+            snapshot.execute("PRAGMA trusted_schema = OFF")
             source.backup(snapshot)
             # Fold committed WAL pages into the standalone backup before closing it.
             snapshot.execute("PRAGMA journal_mode=DELETE")
             for digest, byteCount in _manifest(snapshot):
-                original = _artifactPath(repository.path, digest, byteCount)
                 artifactDirectory = stage / "artifacts"
                 artifactDirectory.mkdir(exist_ok=True)
-                with original.open("rb") as reader, (artifactDirectory / digest).open("xb") as writer:
-                    shutil.copyfileobj(reader, writer)
+                with (
+                    _openArtifactRead(repository.path, digest, byteCount) as reader,
+                    (artifactDirectory / digest).open("xb") as writer,
+                ):
+                    totalCopied = 0
+                    while totalCopied <= byteCount:
+                        chunk = reader.read(min(65_536, byteCount - totalCopied + 1))
+                        if not chunk:
+                            break
+                        totalCopied += len(chunk)
+                        if totalCopied > byteCount:
+                            raise ProjectError(f"Corrupt managed artifact (size): {digest}")
+                        writer.write(chunk)
+                    if totalCopied != byteCount:
+                        raise ProjectError(f"Corrupt managed artifact (size): {digest}")
                     writer.flush()
                     syncDescriptor(writer.fileno())
         type(repository).open(stage)
@@ -599,11 +647,11 @@ def backupProject(
             # rename(2) may replace an empty directory. Reserve the name exclusively
             # so a preexisting empty destination is preserved as well.
             target.mkdir()
-            reservation = target.stat()
+            reservation = target.lstat()
             try:
                 stage.replace(target)
             except OSError:
-                if target.is_dir() and os.path.samestat(target.stat(), reservation):
+                if target.is_dir() and not target.is_symlink() and os.path.samestat(target.lstat(), reservation):
                     target.rmdir()
                 raise
         syncDirectory(target.parent)

@@ -74,7 +74,12 @@ _LITERAL_TAIL_HEADERS = ("tail", "5' tail")
 def _parseTabularPrimers(
     text: str, *, delimiter: str, allowDegenerate: bool = False,
 ) -> tuple[PairRecord, ...]:
-    rawRows = list(enumerate(csv.reader(text.splitlines(), delimiter=delimiter), start=1))
+    if "\x00" in text:
+        raise ValueError("Primer table cannot contain NUL bytes.")
+    try:
+        rawRows = list(enumerate(csv.reader(text.splitlines(), delimiter=delimiter), start=1))
+    except csv.Error as error:
+        raise ValueError(f"Invalid primer table: {error}") from error
     rows = [
         (lineNo, [cell.strip() for cell in row])
         for lineNo, row in rawRows

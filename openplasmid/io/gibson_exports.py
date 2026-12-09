@@ -38,7 +38,9 @@ _FASTA_ID_SEPARATORS = re.compile(r"[\s>]+")
 
 def sanitizeVendorIdentifierCell(value: str, fallback: str = "Oligo") -> str:
     """Keep oligo names single-line and strip leading spreadsheet formula triggers without adding quotes."""
-    cleaned = singleLineText(value).strip().lstrip("=+-@").strip()
+    cleaned = singleLineText(value).strip()
+    while cleaned and cleaned[0] in _FORMULA_TRIGGERS:
+        cleaned = cleaned.lstrip("=+-@").strip()
     return cleaned or fallback
 
 

@@ -6,6 +6,7 @@ import argparse
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+import heapq
 import logging
 from math import isfinite, log10
 from pathlib import Path
@@ -24,8 +25,9 @@ import numpy as np
 from openplasmid.domain.chromatogram import ChromatogramTrace, PileupBaseStats
 from openplasmid.domain.primers import SavedPrimerPair
 from openplasmid.domain.sequence import SequenceRevision
-from openplasmid.domain.validation import sanitizeAsciiRecordIdentifier
+from openplasmid.domain.validation import DNA_ALPHABET, sanitizeAsciiRecordIdentifier
 from openplasmid.io.abif import synthesizePileupChromatogram
+from openplasmid.io.atomic_io import MAX_FILE_BYTES
 from openplasmid.io.fastq import PHRED_OFFSET, iterFastq
 from openplasmid.io.formats import readSequence
 from openplasmid.io.markdown_text import singleLineText
@@ -447,6 +449,11 @@ def _rotateAndOrientToReference(consensus: str, reference: SequenceRevision, *, 
     return oriented[approxStart:] + oriented[:approxStart]
 
 
+_MAX_VARIANT_ALIGN_CELLS = 100_000_000
+_MAX_BUFFERED_PIPELINE_READS = 50_000
+_MAX_RECORDED_READ_LENGTHS = 200_000
+
+
 def _tryExternalFlyeConsensus(
     fastqPath: Path,
     expectedLengthBp: int,
@@ -460,25 +467,39 @@ def _tryExternalFlyeConsensus(
     flyeExe = shutil.which("flye")
     if not flyeExe:
         return None
+    resolvedFastq = Path(fastqPath).resolve()
     try:
         with TemporaryDirectory(prefix="openplasmid-flye-") as tmpDir:
             outDir = Path(tmpDir) / "flye_out"
             cmd = [
-                flyeExe, "--nano-hq", str(fastqPath), "--out-dir", str(outDir),
+                flyeExe, "--nano-hq", str(resolvedFastq), "--out-dir", str(outDir),
                 "--genome-size", f"{max(1, expectedLengthBp)}", "--threads", "4",
             ]
             if circular:
                 cmd.append("--plasmid")
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeoutSeconds, check=False)
+            runKwargs: dict[str, object] = {
+                "capture_output": True,
+                "text": True,
+                "timeout": timeoutSeconds,
+                "check": False,
+            }
+            if hasattr(subprocess, "CREATE_NO_WINDOW"):
+                runKwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+            proc = subprocess.run(cmd, **runKwargs)
             _checkCanceled(isCanceled)
             assemblyFasta = outDir / "assembly.fasta"
             if proc.returncode != 0 or not assemblyFasta.is_file():
+                return None
+            if assemblyFasta.stat().st_size > MAX_FILE_BYTES:
                 return None
             records = list(SeqIO.parse(assemblyFasta, "fasta"))
             if not records:
                 return None
             bestRec = max(records, key=lambda r: len(r.seq))
-            return str(bestRec.seq).upper()
+            bestSeq = str(bestRec.seq).upper()
+            if not bestSeq or not set(bestSeq) <= DNA_ALPHABET:
+                return None
+            return bestSeq
     except (subprocess.TimeoutExpired, OSError, ValueError) as error:
         logging.getLogger("openplasmid").warning("External Flye consensus skipped: %s", error)
         return None
@@ -662,6 +683,8 @@ def _callVariantsAgainstReference(
     refSeq = reference.sequence.upper()
     if refSeq == consensus:
         return ()
+    if len(refSeq) * len(consensus) > _MAX_VARIANT_ALIGN_CELLS:
+        raise ValueError("Reference and consensus sequences are too large for global variant alignment.")
     aligner = PairwiseAligner()
     aligner.mode = "global"
     aligner.match_score = 2.0
@@ -752,27 +775,35 @@ def runWholePlasmidPipeline(
     sampleName = rawSample or singleLineText(rawStem).strip() or "plasmid_consensus"
     circular = opts.topology == "circular"
 
-    # 1. Stream FASTQ reads and compute per-read mean Phred & length.
-    rawReads: list[tuple[float, int, str]] = []
+    # 1. Stream FASTQ reads into a bounded quality heap to cap memory on large files.
+    maxBufferedReads = max(_MAX_BUFFERED_PIPELINE_READS, opts.maxCoverage * 50)
+    rawReadsHeap: list[tuple[float, int, str]] = []
+    passingLengths: list[int] = []
     rawCount = 0
     for rec in iterFastq(sourcePath, isCanceled=isCanceled):
         rawCount += 1
         seq = rec.sequence.decode("ascii").upper().replace("U", "T")
         meanQ = (sum(rec.quality) - PHRED_OFFSET * len(rec.quality)) / len(rec.quality)
         if meanQ >= opts.minReadQuality and len(seq) >= 150:
-            rawReads.append((meanQ, len(seq), seq))
-    if not rawReads:
+            if len(passingLengths) < _MAX_RECORDED_READ_LENGTHS:
+                passingLengths.append(len(seq))
+            entry = (meanQ, len(seq), seq)
+            if len(rawReadsHeap) < maxBufferedReads:
+                heapq.heappush(rawReadsHeap, entry)
+            elif entry > rawReadsHeap[0]:
+                heapq.heapreplace(rawReadsHeap, entry)
+    if not rawReadsHeap:
         raise ValueError("No reads passed minimum length (>=150 bp) and quality filters.")
 
     refHint = len(reference) if reference is not None else None
-    modalLen = _estimateModalLength([ln for _, ln, _ in rawReads], referenceHint=refHint)
+    modalLen = _estimateModalLength(passingLengths, referenceHint=refHint)
 
     # Filter concatemers (>1.35x modal) and short fragments (<0.55x modal), then sort by quality.
     minKeep = max(150, int(modalLen * 0.55))
     maxKeep = int(modalLen * 1.35)
-    filtered = [item for item in rawReads if minKeep <= item[1] <= maxKeep]
+    filtered = [item for item in rawReadsHeap if minKeep <= item[1] <= maxKeep]
     if len(filtered) < 3:
-        filtered = rawReads
+        filtered = rawReadsHeap
     filtered.sort(key=lambda item: (item[0], -abs(item[1] - modalLen)), reverse=True)
     selectedReads = [seq for _, _, seq in filtered[: opts.maxCoverage]]
 

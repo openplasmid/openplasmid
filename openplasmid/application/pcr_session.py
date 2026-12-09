@@ -33,26 +33,31 @@ class SelectedPrimerIdea:
 
 def primerIdeaFromSelection(
     revision: SequenceRevision | None, selection: SequenceSelection | None,
-    strand: PrimerStrand, tail: str,
+    strand: PrimerStrand, tail: str, *, allowDegenerate: bool = False,
 ) -> SelectedPrimerIdea:
     """Copy one continuous template stretch, independent of annotation part order."""
     if strand not in (1, -1):
         raise ValueError("Choose a forward or reverse primer.")
-    revisionId, segments, annealing = _primerInputFromSelection(revision, selection, strand, tail)
+    revisionId, segments, annealing = _primerInputFromSelection(
+        revision, selection, strand, tail, allowDegenerate=allowDegenerate,
+    )
     return SelectedPrimerIdea(revisionId, strand, segments, annealing)
 
 
 def validatePrimerSelection(
     revision: SequenceRevision | None, selection: SequenceSelection | None,
+    *, allowDegenerate: bool = False,
 ) -> str:
     """Return validated annealing bases before the user chooses a primer role."""
-    _, _, annealing = _primerInputFromSelection(revision, selection, None, "")
+    _, _, annealing = _primerInputFromSelection(
+        revision, selection, None, "", allowDegenerate=allowDegenerate,
+    )
     return annealing
 
 
 def _primerInputFromSelection(
     revision: SequenceRevision | None, selection: SequenceSelection | None,
-    strand: PrimerStrand | None, tail: str,
+    strand: PrimerStrand | None, tail: str, *, allowDegenerate: bool = False,
 ) -> tuple[str, tuple[SelectionSegment, ...], str]:
     if revision is None or revision.moleculeType != "DNA":
         raise ValueError("Open a DNA template to use a primer selection.")
@@ -79,7 +84,7 @@ def _primerInputFromSelection(
     if strand == -1:
         bases = reverseComplementBases(bases, "DNA")
         segments = tuple(reversed(segments))
-    entry = PrimerEntry(role, bases, tail)
+    entry = PrimerEntry(role, bases, tail, allowDegenerate=allowDegenerate)
     if entry.problem:
         raise ValueError(entry.problem)
     return revision.revisionId, segments, entry.annealing

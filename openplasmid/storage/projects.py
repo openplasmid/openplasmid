@@ -17,7 +17,7 @@ from openplasmid.domain.features import SnapgeneFeatureEvidence, canonicalFeatur
 from openplasmid.domain.provenance import OutputReference, SourceArtifact
 from openplasmid.domain.sequence import MoleculeType, SequenceRevision
 from openplasmid.domain.trace_evidence import TraceAttachment
-from openplasmid.io.atomic_io import publishFileNoReplace
+from openplasmid.io.atomic_io import MAX_FILE_BYTES, publishFileNoReplace
 from openplasmid.io.file_sync import syncDirectory, syncFile, syncFilePath
 from openplasmid.io.formats import SequenceImportResult
 from openplasmid.operations.conversion import GeneticCodePreference
@@ -146,6 +146,7 @@ __all__ = (
 
 _READABLE_SCHEMA_VERSIONS = READABLE_SCHEMA_VERSIONS
 _IN_CLAUSE_CHUNK = 250
+_MAX_PROJECT_DB_BYTES = 512 * 1024 * 1024
 
 
 class _SavePreference(Enum):
@@ -179,6 +180,8 @@ def _connectDatabase(root: Path, mode: str, *, timeout: float = 30.0) -> Project
     try:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA trusted_schema = OFF")
+        if hasattr(connection, "setlimit"):
+            connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_FILE_BYTES)
     except BaseException:
         connection.close()
         raise
@@ -188,6 +191,11 @@ def _connectDatabase(root: Path, mode: str, *, timeout: float = 30.0) -> Project
 @contextmanager
 def _openProjectRead(root: Path) -> Iterator[sqlite3.Connection]:
     with closing(_connectDatabase(root, "ro")) as connection:
+        connection.execute("PRAGMA query_only = ON")
+        pageCount = int(connection.execute("PRAGMA page_count").fetchone()[0])
+        pageSize = int(connection.execute("PRAGMA page_size").fetchone()[0])
+        if pageCount * pageSize > _MAX_PROJECT_DB_BYTES:
+            raise ProjectError("OpenPlasmid project database exceeds the maximum supported size.")
         connection.execute("BEGIN")
         projectHeader(connection, readableVersions=_READABLE_SCHEMA_VERSIONS)
         yield connection
@@ -263,6 +271,11 @@ class ProjectRepository(
             raise ProjectError(f"Cannot access {DATABASE_FILENAME} at {repository.path}: {error}") from error
         if isMissingOrLink:
             raise ProjectError(f"No regular {DATABASE_FILENAME} at {repository.path}.")
+        try:
+            if databasePath.stat().st_size > _MAX_PROJECT_DB_BYTES:
+                raise ProjectError("OpenPlasmid project database exceeds the maximum supported size.")
+        except OSError as error:
+            raise ProjectError(f"Cannot access {DATABASE_FILENAME} at {repository.path}: {error}") from error
         try:
             _verifyProjectOpen(repository.path)
         except sqlite3.DatabaseError as error:

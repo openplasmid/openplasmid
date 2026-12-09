@@ -180,6 +180,8 @@ def _runKalignCli(executable: Path, filename: str, sequenceType: str) -> list[li
     """Execute the native Apache-2.0 Kalign binary and return [id, sequence] pairs."""
     typeFlag = {"dna": "dna", "rna": "rna", "protein": "protein"}.get(sequenceType.lower(), "dna")
     inputPath = Path(filename)
+    if inputPath.name.startswith("-") or inputPath.name != Path(inputPath.name).name:
+        raise ValueError(f"Invalid Kalign input filename: {inputPath.name!r}")
     command = [
         str(executable),
         "-i", inputPath.name,
@@ -193,6 +195,7 @@ def _runKalignCli(executable: Path, filename: str, sequenceType: str) -> list[li
         "text": True,
         "encoding": "utf-8",
         "errors": "replace",
+        "timeout": MULTIPLE_ALIGNMENT_TIMEOUT_SECONDS,
     }
     if sys.platform == "win32" and hasattr(subprocess, "CREATE_NO_WINDOW"):
         runKwargs["creationflags"] = subprocess.CREATE_NO_WINDOW

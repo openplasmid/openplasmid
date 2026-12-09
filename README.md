@@ -23,7 +23,7 @@
 <p>
   <a href="https://github.com/openplasmid/openplasmid/releases"><img src="https://img.shields.io/badge/release-v0.0.1-0F62FE?style=flat-square" alt="Release v0.0.1"></a>
   <a href="#download-and-install"><img src="https://img.shields.io/badge/platforms-macOS%2014.4%2B%20%7C%20Windows%2010%2F11-0F172A?style=flat-square" alt="macOS 14.4+ and Windows 10/11"></a>
-  <a href="docs/installation/PRIVACY.md"><img src="https://img.shields.io/badge/privacy-100%25%20offline-0F172A?style=flat-square" alt="100% offline"></a>
+  <a href="docs/installation/PRIVACY.md"><img src="https://img.shields.io/badge/privacy-zero%20telemetry%20%7C%20local--first-0F172A?style=flat-square" alt="Zero telemetry, local-first"></a>
   <a href="#python-api"><img src="https://img.shields.io/badge/python-3.12%2B-334155?style=flat-square" alt="Python 3.12+"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-BSD%203--Clause-334155?style=flat-square" alt="BSD 3-Clause License"></a>
 </p>
@@ -43,7 +43,7 @@
   <img src="docs/images/openplasmid-tour.gif" alt="Walkthrough of OpenPlasmid desktop tools including plasmid maps, restriction digests, PCR primer design, virtual gels, Gibson assembly, sequencing verification, and construct history" width="820">
 </a>
 
-<p><sub>One integrated desktop workspace for everyday cloning experiments — completely offline on macOS and Windows.</sub></p>
+<p><sub>One integrated desktop workspace for everyday cloning experiments — 100% local on macOS and Windows, with optional update checks you can turn off.</sub></p>
 
 </div>
 
@@ -398,9 +398,9 @@ Yes — free for students, academic labs, teaching, non-profits, and commercial 
 </details>
 
 <details>
-<summary><strong>How do I report a bug or request a feature?</strong></summary>
+<summary><strong>How do I report a bug, security issue, or request a feature?</strong></summary>
 
-Open a ticket at [GitHub Issues](https://github.com/openplasmid/openplasmid/issues) or email [`service@openplasmid.org`](mailto:service@openplasmid.org). Please avoid posting confidential sequences on public GitHub Issues.
+Open a ticket at [GitHub Issues](https://github.com/openplasmid/openplasmid/issues) or email [`service@openplasmid.org`](mailto:service@openplasmid.org) for bugs and feature requests. **Do not post security vulnerabilities or confidential sequences in public GitHub Issues** — please report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
 </details>
 
@@ -447,4 +447,4 @@ Open a ticket at [GitHub Issues](https://github.com/openplasmid/openplasmid/issu
 
 Copyright (c) 2026 OpenPlasmid. Repository source code is licensed under the **[BSD 3-Clause License](LICENSE)**. Compiled desktop installers are free under the [Terms of Use](docs/installation/TERMS.md). Third-party libraries (**LGPLv3** Qt 6 / PySide6 / Shiboken6, **Apache-2.0** Kalign 4) and open datasets (**MIT**, **CC BY 4.0**, **CC0 1.0**) retain their own licenses ([Data Notices](docs/installation/DATA-NOTICES.md)). Provided **"AS IS"** without warranty.
 
-[License](LICENSE) · [Terms of Use](docs/installation/TERMS.md) · [Privacy Notice](docs/installation/PRIVACY.md) · [Data Notices](docs/installation/DATA-NOTICES.md)
+[License](LICENSE) · [Terms of Use](docs/installation/TERMS.md) · [Privacy Notice](docs/installation/PRIVACY.md) · [Data Notices](docs/installation/DATA-NOTICES.md) · [Security Policy](SECURITY.md)

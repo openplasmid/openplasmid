@@ -44,6 +44,9 @@ _ZTR_SIGNATURE = b"\xaeZTR\r\n\x1a\n"
 _MAX_PACKET_COUNT = 65_536
 _MAX_TRACE_CANDIDATES = 64
 _MAX_EMBEDDED_TRACE_BYTES = MAX_FILE_BYTES
+_MAX_SNAPGENE_XML_BYTES = 16 * 1024 * 1024
+_MAX_SNAPGENE_XML_ELEMENTS = 200_000
+_MAX_SNAPGENE_XML_DEPTH = 32
 _TRACE_SOURCE_HELP = "Open the corresponding ABIF (.ab1) file to inspect the measured trace."
 
 
@@ -59,14 +62,49 @@ _QUALIFIER_VALUE_ATTRIBUTES = frozenset(("text", "predef", "int"))
 
 
 def _rejectXmlDtd(payload: bytes, *, context: str) -> None:
-    """Reject XML DOCTYPE or entity declarations to prevent entity-expansion attacks."""
+    """Reject XML DOCTYPE/entities, excessive size/depth/element counts, and nested features or primers."""
+    if len(payload) > _MAX_SNAPGENE_XML_BYTES:
+        raise ValueError(f"{context} exceeds the {_MAX_SNAPGENE_XML_BYTES // (1024 * 1024)} MiB XML limit.")
+
+    elementCount = 0
+    depth = 0
+    inFeature = 0
+    inPrimer = 0
+
     def forbid(*_args: object) -> None:
         raise ValueError(f"{context} cannot contain XML DOCTYPE or entity declarations.")
+
+    def onStart(name: str, _attrs: dict[str, str]) -> None:
+        nonlocal elementCount, depth, inFeature, inPrimer
+        elementCount += 1
+        depth += 1
+        if elementCount > _MAX_SNAPGENE_XML_ELEMENTS:
+            raise ValueError(f"{context} exceeds the {_MAX_SNAPGENE_XML_ELEMENTS:,}-element XML limit.")
+        if depth > _MAX_SNAPGENE_XML_DEPTH:
+            raise ValueError(f"{context} exceeds the {_MAX_SNAPGENE_XML_DEPTH}-level XML nesting limit.")
+        if name == "Feature":
+            if inFeature > 0:
+                raise ValueError(f"{context} cannot contain nested Feature elements.")
+            inFeature += 1
+        elif name == "Primer":
+            if inPrimer > 0:
+                raise ValueError(f"{context} cannot contain nested Primer elements.")
+            inPrimer += 1
+
+    def onEnd(name: str) -> None:
+        nonlocal depth, inFeature, inPrimer
+        if name == "Feature" and inFeature > 0:
+            inFeature -= 1
+        elif name == "Primer" and inPrimer > 0:
+            inPrimer -= 1
+        depth = max(0, depth - 1)
 
     parser = ParserCreate()
     parser.StartDoctypeDeclHandler = forbid
     parser.EntityDeclHandler = forbid
     parser.UnparsedEntityDeclHandler = forbid
+    parser.StartElementHandler = onStart
+    parser.EndElementHandler = onEnd
     parser.Parse(payload, True)
 
 
@@ -380,18 +418,9 @@ def recoverSnapgeneEvidence(raw: bytes, root: SequenceRevision) -> dict[str, Sna
     """Match a legacy intake's ordered parsed features to directions in its verified source bytes."""
     saved = root.toSeqRecord()
     try:
-        offset = 0
-        while offset < len(raw):
-            if len(raw) - offset < 5:
-                return {}
-            kind = raw[offset]
-            start = offset + 5
-            end = start + int.from_bytes(raw[offset + 1:start], "big")
-            if end > len(raw):
-                return {}
+        for kind, start, end in _packetRanges(raw, 0, len(raw)):
             if kind in (5, 6, 10):
                 _rejectXmlDtd(raw[start:end], context=f"SnapGene packet 0x{kind:02X}")
-            offset = end
         old = SeqIO.read(BytesIO(raw), "snapgene")
         corrected, _, _ = readSnapgeneRecord(raw)
     except (ValueError, UnicodeError, ExpatError, ParseError, StructError, TypeError, AttributeError,

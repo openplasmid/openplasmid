@@ -83,7 +83,7 @@ def overviewSvg(
     shapes = svgStart(width, 180, name)
     _mapTitle(shapes, name, 32, 34, geometry.width, pixels=18)
     shapes.extend([
-        f'<text x="32" y="58" fill="{colors.MUTED}" font-size="12">{subtitle}</text>',
+        svgText(subtitle, 32, 58, fill=colors.MUTED, pixels=12),
         f'<rect x="32" y="87" width="{width - 64}" height="16" rx="8" fill="{colors.LINE}"/>',
     ])
     selected = session.selection

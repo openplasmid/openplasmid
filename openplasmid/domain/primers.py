@@ -27,8 +27,22 @@ def isSupportedPrimerModification(mod: str) -> bool:
 
 _IDT_MOD_TOKEN = re.compile(r"/[^/\s]+/")
 _PRIME_PREFIX = re.compile(r"^\s*5\s*['′]?\s*-?\s*", re.IGNORECASE)
-_PRIME_SUFFIX = re.compile(r"\s*-?\s*3\s*['′]?\s*$", re.IGNORECASE)
 _INVISIBLE_PRIMER_CHARS = re.compile(r"[\ufeff\u00a0\u200b\u200c\u200d\u2060]")
+
+
+def _stripThreePrimeSuffix(text: str) -> str:
+    """Remove an optional trailing '-3' / \"3'\" / '3′' polarity marker in O(N) time."""
+    trimmed = text.rstrip()
+    if trimmed.endswith(("'", "′")):
+        candidate = trimmed[:-1].rstrip()
+    else:
+        candidate = trimmed
+    if not candidate.endswith("3"):
+        return text
+    before = candidate[:-1].rstrip()
+    if before.endswith("-"):
+        before = before[:-1].rstrip()
+    return before
 
 
 def normalizePrimerPaste(rawText: str) -> tuple[str, str | None, tuple[str, ...], tuple[str, ...]]:
@@ -57,7 +71,7 @@ def normalizePrimerPaste(rawText: str) -> tuple[str, str | None, tuple[str, ...]
         text = "".join(lines)
 
     stripped = _PRIME_PREFIX.sub("", text)
-    stripped = _PRIME_SUFFIX.sub("", stripped)
+    stripped = _stripThreePrimeSuffix(stripped)
     if stripped != text:
         notices.append("Removed 5′/3′ polarity markers.")
         text = stripped

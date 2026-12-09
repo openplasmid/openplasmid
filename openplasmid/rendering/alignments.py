@@ -3,6 +3,7 @@
 from itertools import groupby
 from textwrap import shorten
 
+from openplasmid.domain.features import isFeatureColor
 from openplasmid.operations.alignment import AlignmentResult
 from openplasmid.rendering import colors
 from openplasmid.rendering.svg import svgLine, xmlText
@@ -71,7 +72,8 @@ def pairwiseFigure(
                 right = left + 9 * sum(1 for _ in group)
                 if feature is not None:
                     label, color = feature
-                    parts.append(svgLine(left, trackY, right, trackY, color, 2, title=label, replacement=" "))
+                    safeColor = color if isFeatureColor(color) else colors.DEFAULT_FEATURE_COLOR
+                    parts.append(svgLine(left, trackY, right, trackY, safeColor, 2, title=label, replacement=" "))
                 left = right
     parts.append("</g></svg>")
     return "".join(parts)

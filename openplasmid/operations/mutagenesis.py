@@ -31,6 +31,8 @@ class MutagenesisDesign:
     recommendedTaC: float
     mutantSequence: str
     warnings: tuple[str, ...] = ()
+    editLength: int = 1
+    minFlankLength: int = 0
 
 
 def _circularSlice(sequence: str, start: int, length: int) -> str:
@@ -128,6 +130,8 @@ def designSiteDirectedMutagenesis(
             forward=forward, reverse=reverse, mode=mode,
             forwardBindingTmC=fwdTm, reverseBindingTmC=revTm,
             recommendedTaC=taC, mutantSequence=mutantSequence, warnings=tuple(warnings),
+            editLength=max(1, len(rep), end - start),
+            minFlankLength=min(len(fwdAnneal), len(revAnneal)),
         )
 
     if mode == "quikchange_overlapping":
@@ -172,6 +176,8 @@ def designSiteDirectedMutagenesis(
             forward=forward, reverse=reverse, mode=mode,
             forwardBindingTmC=fwdTm, reverseBindingTmC=revTm,
             recommendedTaC=taC, mutantSequence=mutantSequence, warnings=tuple(warnings),
+            editLength=max(1, len(rep), end - start),
+            minFlankLength=min(len(rightArm), len(leftArmRc)),
         )
 
     raise ValueError(f"Unsupported mutagenesis mode: {mode!r}.")

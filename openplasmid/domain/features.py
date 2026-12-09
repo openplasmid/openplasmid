@@ -171,6 +171,10 @@ class SequenceFeature:
     qualifierFlagPositions: tuple[tuple[str, tuple[int, ...]], ...] = ()
     _repeatedLabel: tuple[str, str] | None = None
 
+    def __post_init__(self) -> None:
+        if self.color is not None and not isFeatureColor(self.color):
+            raise ValueError(f"Invalid feature color: {self.color!r}. Expected '#RRGGBB'.")
+
     @property
     def displayLabel(self) -> str:
         """Prefer the first nonblank name, including later values of a repeated qualifier."""

@@ -14,6 +14,7 @@ from openplasmid.rendering import colors
 _INVALID_XML_CHARACTERS = re.compile(
     r"[^\x09\x0a\x0d\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]"
 )
+_SVG_ATTR_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_:-]*$")
 
 
 class _FontState(local):
@@ -116,9 +117,9 @@ def svgStart(
     """Build the opening SVG element, title/desc metadata, and background rect."""
     shapes = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
-        f'viewBox="0 0 {width} {height}" font-family="{fontFamily}">',
+        f'viewBox="0 0 {width} {height}" font-family="{xmlText(fontFamily)}">',
         f"<title>{xmlText(name)}</title>",
-        f'<rect width="{width}" height="{height}" fill="{background}"/>',
+        f'<rect width="{width}" height="{height}" fill="{xmlText(background)}"/>',
     ]
     if description:
         shapes.insert(2, f"<desc>{xmlText(description)}</desc>")
@@ -140,10 +141,10 @@ def svgText(
     """Build an escaped SVG text element with optional class, fill, and weight."""
     parts = []
     if cssClass is not None:
-        parts.append(f'class="{cssClass}"')
-    parts.append(f'x="{x:.2f}" y="{y:.2f}" text-anchor="{anchor}"')
+        parts.append(f'class="{xmlText(cssClass)}"')
+    parts.append(f'x="{x:.2f}" y="{y:.2f}" text-anchor="{xmlText(anchor)}"')
     if fill is not None:
-        parts.append(f'fill="{fill}"')
+        parts.append(f'fill="{xmlText(fill)}"')
     parts.append(f'font-size="{pixels}"')
     if bold is not None:
         parts.append(f'font-weight="{700 if bold else 400}"')
@@ -165,12 +166,16 @@ def svgLine(
 ) -> str:
     """Build an SVG line element with optional stroke width, attributes, and title."""
     widthAttr = f' stroke-width="{width}"' if width is not None else ""
-    extras = "".join(
-        f' {attribute.replace("_", "-")}="{value}"' for attribute, value in attributes.items()
-    )
+    extraParts: list[str] = []
+    for attribute, value in attributes.items():
+        attrName = attribute.replace("_", "-")
+        if not _SVG_ATTR_NAME.fullmatch(attrName):
+            raise ValueError(f"Invalid SVG attribute name: {attrName!r}")
+        extraParts.append(f' {attrName}="{xmlText(str(value), replacement=replacement)}"')
+    extras = "".join(extraParts)
     body = (
         f'<line x1="{x0:.2f}" y1="{y0:.2f}" x2="{x1:.2f}" y2="{y1:.2f}" '
-        f'stroke="{color}"{widthAttr}{extras}'
+        f'stroke="{xmlText(color, replacement=replacement)}"{widthAttr}{extras}'
     )
     if title is not None:
         return f"{body}><title>{xmlText(title, replacement=replacement)}</title></line>"
@@ -182,7 +187,10 @@ def svgPolygon(
 ) -> str:
     """Build an SVG polygon element from (x, y) coordinates."""
     coords = " ".join(f"{x:.2f},{y:.2f}" for x, y in points)
-    return f'<polygon points="{coords}" fill="{fill}" stroke="{stroke}" stroke-width="{width}"/>'
+    return (
+        f'<polygon points="{coords}" fill="{xmlText(fill)}" '
+        f'stroke="{xmlText(stroke)}" stroke-width="{width}"/>'
+    )
 
 
 def svgArcPath(

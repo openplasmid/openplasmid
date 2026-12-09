@@ -22,14 +22,3 @@ def compiledBundleRoot() -> Path:
     if sys.platform == "darwin":
         return executable.parents[1]
     return executable.parent
-
-
-def compiledQtPluginDirectory() -> Path | None:
-    """Return the bundled Qt plugin directory inside a compiled bundle, or None."""
-    if not isCompiledBundle():
-        return None
-    base = Path(sys.executable).resolve().parent / "PySide6"
-    for candidate in (base / "qt-plugins", base / "plugins"):
-        if candidate.is_dir():
-            return candidate
-    return None

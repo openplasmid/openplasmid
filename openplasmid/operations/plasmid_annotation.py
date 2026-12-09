@@ -20,6 +20,7 @@ from Bio.SeqFeature import CompoundLocation, SeqFeature, SimpleLocation
 from openplasmid.data import DATABASE_DIRECTORY
 from openplasmid.domain.primers import SavedPrimerPair
 from openplasmid.domain.sequence import SequenceRevision
+from openplasmid.io.atomic_io import MAX_FILE_BYTES
 from openplasmid.operations.conversion import reverseComplementBases
 from openplasmid.operations.offline_motifs import scanOfflineMotifs
 from openplasmid.operations.orfs import OrfOptions, scanOrfs
@@ -264,11 +265,19 @@ def _tryPlannotateCli(
         with TemporaryDirectory(prefix="openplasmid-plannotate-") as tmpDir:
             tmp = Path(tmpDir)
             inFasta = tmp / "input.fasta"
-            inFasta.write_text(f">{revision.name}\n{revision.sequence}\n", encoding="utf-8")
+            inFasta.write_text(f">input\n{revision.sequence}\n", encoding="utf-8")
             cmd = [exe, "batch", "-i", str(inFasta), "-o", str(tmp), "-f", "annotated"]
             if revision.topology == "linear":
                 cmd.append("--linear")
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeoutSeconds, check=False)
+            runKwargs: dict[str, object] = {
+                "capture_output": True,
+                "text": True,
+                "timeout": timeoutSeconds,
+                "check": False,
+            }
+            if hasattr(subprocess, "CREATE_NO_WINDOW"):
+                runKwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+            proc = subprocess.run(cmd, **runKwargs)
             if proc.returncode != 0:
                 if warningsOut is not None:
                     warningsOut.append(
@@ -282,7 +291,21 @@ def _tryPlannotateCli(
                         "pLannotate CLI produced no GenBank output; using built-in offline plasmid feature library."
                     )
                 return None
+            if gbFiles[0].stat().st_size > MAX_FILE_BYTES:
+                if warningsOut is not None:
+                    warningsOut.append(
+                        "pLannotate CLI output exceeded the file size limit; using built-in offline plasmid feature library."
+                    )
+                return None
             rec = SeqIO.read(gbFiles[0], "genbank")
+            if str(rec.seq).upper() != revision.sequence.upper():
+                if warningsOut is not None:
+                    warningsOut.append(
+                        "pLannotate CLI returned a modified sequence; using built-in offline plasmid feature library."
+                    )
+                return None
+            rec.name = revision.name
+            rec.id = revision.recordId
             rec.annotations["topology"] = revision.topology or "circular"
             rec.annotations["molecule_type"] = "DNA"
             return SequenceRevision.fromSeqRecord(rec, moleculeType="DNA")

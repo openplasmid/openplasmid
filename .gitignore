@@ -24,6 +24,8 @@ your_plasmid.fasta
 /installers/
 *.dmg
 *.dmg.sha256
+*.AppImage
+*-SHA256SUMS.txt
 *.pkg
 *.app/
 *.exe
@@ -125,7 +127,6 @@ MANIFEST
 *.csr
 *.jks
 *.keystore
-*.notary*
 .pypirc
 .netrc
 

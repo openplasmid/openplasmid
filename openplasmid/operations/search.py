@@ -18,6 +18,7 @@ from openplasmid.operations.conversion import reverseComplementBases
 MAX_SEARCH_MISMATCHES = 5
 MIN_MISMATCH_QUERY_LENGTH = 4
 MAX_SEARCH_HITS = 5_000
+MAX_SEARCH_QUERY_LENGTH = 10_000
 
 StrandFilter = Literal["both", "forward", "reverse"]
 
@@ -94,6 +95,8 @@ def normalizeSearchQuery(rawQuery: str, moleculeType: MoleculeType) -> tuple[str
     query = "".join(rawQuery.split())
     if not query:
         return "", ""
+    if len(query) > MAX_SEARCH_QUERY_LENGTH:
+        return "", f"Search query exceeds the {MAX_SEARCH_QUERY_LENGTH:,}-character limit."
     alphabet = SEQUENCE_ALPHABETS[moleculeType]
     # Validate the original symbols before a Unicode case conversion can expand them.
     invalid = sorted({ch for ch in query if not ch.isascii() or ch.upper() not in alphabet})
