@@ -15,9 +15,9 @@ enzymes, PCR simulation and SantaLucia nearest-neighbor primer design, virtual g
 pairwise and Kalign 4 multiple alignment, restriction-ligation and Gibson/HiFi assembly planning, chromatogram alignment and FASTQ QC, SVG figure rendering,
 GenBank/SnapGene `.dna`/FASTA/ABIF I/O, and local SQLite project storage.
 
-Free compiled desktop installers for Apple Silicon macOS (14.4+), Intel macOS (14.4+),
-and Windows 10/11 x64 are published at https://openplasmid.org/download/ and
-https://github.com/openplasmid/openplasmid/releases.
+Free compiled desktop installers for Apple Silicon macOS (14.4+) and Windows 10/11
+x64 are published at https://openplasmid.org/download/ and
+https://github.com/openplasmid/openplasmid/releases (Linux x86_64 AppImage coming soon).
 """}
 requires-python = ">=3.12"
 authors = [{name = "OpenPlasmid"}]

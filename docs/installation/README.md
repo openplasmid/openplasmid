@@ -1,12 +1,12 @@
 # Install OpenPlasmid
 
-[Mac desktop app](#install-the-mac-app) · [Windows desktop app](#install-the-windows-app) · [Python wheel](#install-a-wheel) · [Source checkout](#install-from-a-checkout)
+[Mac desktop app](#install-the-mac-app) · [Windows desktop app](#install-the-windows-app) · [Linux desktop app](#linux-desktop-app) · [Python wheel](#install-a-wheel) · [Source checkout](#install-from-a-checkout)
 
 ## Install the Mac app
 
-Official **OpenPlasmid Desktop** installers are free for students, academia, non-profits, and commercial R&D and ship as native disk images for **macOS 14.4+** on both **Apple Silicon** (`OpenPlasmid-<version>-macOS-arm64.dmg`) and **Intel** (`OpenPlasmid-<version>-macOS-x86_64.dmg`) from [openplasmid.org/download](https://openplasmid.org/download/) and [GitHub Releases](https://github.com/openplasmid/openplasmid/releases). Each Mac app bundles Python, dynamically linked LGPLv3 Qt libraries, `kalign-python` (`Apache-2.0`), and built-in scientific catalogues. Early builds may ship ad-hoc signed before Apple Developer notarization is enabled; see the [macOS first-launch steps](../../README.md#macos-blocks-openplasmid-on-first-launch) if Gatekeeper prompts on first open.
+Official **OpenPlasmid Desktop** installers are free for students, academia, non-profits, and commercial R&D and ship as native disk images for **macOS 14.4+** on **Apple Silicon** (`OpenPlasmid-<version>-macOS-arm64.dmg`, M-series `arm64`; Intel `x86_64` Macs are not supported by compiled installers) from [openplasmid.org/download](https://openplasmid.org/download/) and [GitHub Releases](https://github.com/openplasmid/openplasmid/releases). Each Mac app bundles Python, dynamically linked LGPLv3 Qt libraries, `kalign-python` (`Apache-2.0`), and built-in scientific catalogues. Early builds may ship ad-hoc signed before Apple Developer notarization is enabled; see the [macOS first-launch steps](../../README.md#macos-blocks-openplasmid-on-first-launch) if Gatekeeper prompts on first open.
 
-1. Verify the downloaded disk image against its release `SHA256SUMS.txt` (`shasum -a 256 OpenPlasmid-<version>-macOS-<arch>.dmg`).
+1. Verify the downloaded disk image against its release `SHA256SUMS.txt` (`shasum -a 256 -c OpenPlasmid-<version>-macOS-arm64-SHA256SUMS.txt`).
 2. Before upgrading from an earlier release, quit OpenPlasmid and back up each entire project folder: newer analysis engines upgrade project schemas and earlier versions may not reopen them.
 3. Open the DMG, drag **OpenPlasmid** into **Applications**, choose **Replace** if asked, eject the image, and open **Applications → OpenPlasmid**.
 4. On first launch, review and accept the license, Terms of Use ("AS IS"), and Privacy Notice in the one-time welcome dialog (no account or license key required; adjust update-check preferences or view notices later via **Help → Check for updates automatically on startup** and **Help → About OpenPlasmid & Legal Notices…**). Upgrading OpenPlasmid later preserves your local acceptance and preferences in `~/Library/Application Support/openplasmid/` automatically. [Licensing, terms & privacy](../licensing.md) · [Terms of Use](TERMS.md) · [Privacy Notice](PRIVACY.md)
@@ -18,6 +18,12 @@ The Windows x64 installer (`OpenPlasmid-<version>-Windows-x64-Setup.exe`, Window
 1. Verify the installer digest against `SHA256SUMS.txt` (`Get-FileHash OpenPlasmid-<version>-Windows-x64-Setup.exe -Algorithm SHA256`).
 2. Back up any existing project folders before upgrading, run the Setup installer (for early unsigned builds prior to Windows Authenticode signing, click **More info → Run anyway** in Windows SmartScreen), and launch **OpenPlasmid**.
 3. Review and accept the license, Terms of Use ("AS IS"), and Privacy Notice on first launch (no account or license key required; adjust update-check preferences and legal notices later via the **Help** menu). Upgrading OpenPlasmid preserves your local acceptance and preferences in `%LOCALAPPDATA%\openplasmid\` automatically. [Licensing, terms & privacy](../licensing.md) · [Terms of Use](TERMS.md) · [Privacy Notice](PRIVACY.md)
+
+<a id="linux-desktop-app"></a>
+
+## Linux desktop app (coming soon)
+
+A compiled **Linux (`x86_64`)** desktop executable (`AppImage` targeting **Ubuntu `22.04 / 24.04 LTS+`**, `glibc 2.35+`, 64-bit X11 and Wayland) is coming soon. Linux users who want to run OpenPlasmid's scientific engine right now can install from a [Python wheel](#install-a-wheel) or [source checkout](#install-from-a-checkout) below.
 
 <a id="install-a-wheel"></a>
 

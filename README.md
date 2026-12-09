@@ -244,16 +244,16 @@ Generate formatted **US Letter experiment PDF reports** for lab notebooks and cl
 
 ## Download and install
 
-Official desktop installers for **macOS `14.4+`** and **Windows `10 / 11` (`x64`)** are published free at **[openplasmid.org/download](https://openplasmid.org/download/)** and **[GitHub Releases](https://github.com/openplasmid/openplasmid/releases)**. Everything required — runtime, sequence analysis tools, and built-in scientific catalogues — is included for offline use.
+Official desktop installers for **macOS `14.4+` (Apple Silicon)** and **Windows `10 / 11` (`x64`)** are published free at **[openplasmid.org/download](https://openplasmid.org/download/)** and **[GitHub Releases](https://github.com/openplasmid/openplasmid/releases)**, with a native **Linux (`x86_64`)** executable coming soon. Everything required — runtime, sequence analysis tools, and built-in scientific catalogues — is included for offline use.
 
 | Platform | Requirement | Installer |
 | :--- | :--- | :--- |
 | **Mac · Apple Silicon** | macOS `14.4+` (`arm64` M-series) | `OpenPlasmid-0.0.1-macOS-arm64.dmg` · [Mac guide](docs/installation/README.md#install-the-mac-app) |
-| **Mac · Intel** | macOS `14.4+` (`x86_64`) | `OpenPlasmid-0.0.1-macOS-x86_64.dmg` · [Mac guide](docs/installation/README.md#install-the-mac-app) |
 | **Windows · 64-bit** | Windows `10` / `11` (`x64`) | `OpenPlasmid-0.0.1-Windows-x64-Setup.exe` · [Windows guide](docs/installation/README.md#install-the-windows-app) |
+| **Linux · x86_64** | Ubuntu `22.04 / 24.04 LTS+` (`glibc 2.35+`) | *Coming soon* (`AppImage`) · [Run Python 3.12 engine today](docs/installation/README.md#install-from-a-checkout) |
 
 > [!TIP]
-> Check **Apple menu () → About This Mac** if unsure which Mac package fits: **Chip: Apple M-series** uses `arm64`; **Processor: Intel** uses `x86_64`.
+> Check **Apple menu () → About This Mac**: **OpenPlasmid Desktop** requires **Chip: Apple M-series** (`arm64`); Intel (`x86_64`) Macs are not supported by compiled installers.
 
 <a id="first-launch-and-troubleshooting"></a>
 <a id="macos-blocks-openplasmid-on-first-launch"></a>
@@ -263,9 +263,9 @@ Official desktop installers for **macOS `14.4+`** and **Windows `10 / 11` (`x64`
 
 Early `0.0.1` installers ship unsigned while signing certificates are finalized. Verify the matching `-SHA256SUMS.txt` checksum first, then approve the one-time OS prompt:
 
-- **macOS (`arm64` or `x86_64`):**
+- **macOS (`arm64`):**
   ```sh
-  shasum -a 256 -c OpenPlasmid-0.0.1-macOS-arm64-SHA256SUMS.txt   # or x86_64
+  shasum -a 256 -c OpenPlasmid-0.0.1-macOS-arm64-SHA256SUMS.txt
   ```
   Drag **OpenPlasmid** to **Applications** and open it once; if blocked, click **Done** *(not Move to Trash)*, then open **System Settings → Privacy &amp; Security → Open Anyway**.
 - **Windows (`x64`):**
