@@ -319,10 +319,16 @@ def untreatedLane(
     )
 
 
-def linearizedPreviewLane(source: SequenceRevision) -> GelLane:
+def linearizedPreviewLane(
+    source: SequenceRevision, *, laneId: str | None = None, label: str | None = None,
+) -> GelLane:
     """Display the length of a recorded circle on the linear dsDNA scale."""
     product = GelProduct(len(source), "linear", (FragmentSpan(0, len(source)),))
-    return GelLane(str(uuid4()), source.name, source, None, (product,), linearizedPreview=True)
+    return GelLane(
+        str(uuid4()) if laneId is None else laneId,
+        source.name if label is None else label,
+        source, None, (product,), linearizedPreview=True,
+    )
 
 
 _DEFAULT_DIGEST_VERIFICATION = DigestVerification()

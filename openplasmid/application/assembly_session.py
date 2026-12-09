@@ -66,11 +66,21 @@ class AssemblySource:
     label: str
     value: SequenceRevision | AssemblyDigestInput | AssemblyPcrInput
     recordedIndex: InitVar[int | None] = None
+    sourceOriginOffsets: tuple[int, ...] = ()
 
     def __post_init__(self, recordedIndex: int | None) -> None:
         if not isAssemblySource(self.revision):
             raise ValueError("Choose a DNA input that is linear or has unspecified topology.")
         value = self.value
+        if isinstance(value, AssemblyDigestInput) and not self.sourceOriginOffsets:
+            object.__setattr__(self, "sourceOriginOffsets", value.fragment.sourceOriginOffsets)
+        if type(self.sourceOriginOffsets) is not tuple or any(
+            type(offset) is not int or not 0 <= offset < len(self.revision)
+            for offset in self.sourceOriginOffsets
+        ):
+            raise ValueError(
+                "sourceOriginOffsets must be a tuple of valid zero-based input indices."
+            )
         if isinstance(value, SequenceRevision):
             return
         if isinstance(value, AssemblyDigestInput):
@@ -175,15 +185,22 @@ class AssemblySession:
             return ()
         return tuple(pairwise(occurrences))
 
-    def assign(self, source: AssemblySource, occurrenceId: str | None) -> AssemblyOccurrence:
+    def assign(
+        self,
+        source: AssemblySource,
+        occurrenceId: str | None,
+        orientation: AssemblyOrientation = "forward",
+    ) -> AssemblyOccurrence:
         """Pin a source in an existing slot, or append a new insert when ID is absent."""
+        if orientation not in ("forward", "reverse"):
+            raise ValueError("Assembly orientation must be 'forward' or 'reverse'.")
         if occurrenceId is None:
             if len(self.occurrences) >= 9:
                 raise ValueError("An Assembly plan supports at most 9 fragments.")
-            occurrence = replace(self._emptySlot(), source=source)
+            occurrence = replace(self._emptySlot(), source=source, orientation=orientation)
             self._inserts.append(occurrence)
             return occurrence
-        occurrence = AssemblyOccurrence(occurrenceId, source)
+        occurrence = AssemblyOccurrence(occurrenceId, source, orientation)
         self._replaceOccurrence(occurrence)
         return occurrence
 
@@ -328,8 +345,8 @@ def buildPlanFromSession(session: AssemblySession) -> AssemblyPlan | None:
         source = occurrence.source
         assert source is not None
         role: AssemblyRole = "backbone" if index == 0 else "insert"
-        originOffsets: tuple[int, ...] = ()
-        if isinstance(source.value, AssemblyDigestInput):
+        originOffsets = source.sourceOriginOffsets
+        if not originOffsets and isinstance(source.value, AssemblyDigestInput):
             originOffsets = source.value.fragment.sourceOriginOffsets
         specs.append(AssemblyInputSpec(
             occurrenceId=occurrence.occurrenceId,

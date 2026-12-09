@@ -38,6 +38,7 @@ class GibsonSession:
     def __init__(self) -> None:
         self._parts: list[GibsonPartSpec] = []
         self._sourceDocIds: dict[str, str | None] = {}
+        self._sourceDocGenerations: dict[str, int] = {}
         self._spacers: dict[tuple[str, str], str] = {}
         self._stocks: dict[str, float] = {}
         self._ratioOverrides: dict[str, float | None] = {}
@@ -54,6 +55,9 @@ class GibsonSession:
 
     def sourceDocumentId(self, partId: str) -> str | None:
         return self._sourceDocIds.get(partId)
+
+    def sourceDocumentGeneration(self, partId: str) -> int | None:
+        return self._sourceDocGenerations.get(partId)
 
     def documentPartIds(self, documentId: str) -> tuple[str, ...]:
         return tuple(partId for partId, docId in self._sourceDocIds.items() if docId == documentId)
@@ -153,6 +157,7 @@ class GibsonSession:
         label: str,
         sourceRevision: SequenceRevision | None = None,
         sourceDocumentId: str | None = None,
+        sourceDocumentGeneration: int | None = None,
         orientation: GibsonOrientation = "forward",
         enzymeNames: tuple[str, ...] = (),
         digestFragmentIndex: int = 0,
@@ -181,6 +186,8 @@ class GibsonSession:
         useAutoName = self.constructName == self._defaultConstructName()
         self._parts.append(spec)
         self._sourceDocIds[partId] = sourceDocumentId
+        if sourceDocumentGeneration is not None:
+            self._sourceDocGenerations[partId] = sourceDocumentGeneration
         self.lastResult = None
         if useAutoName:
             self._refreshDefaultConstructName()
@@ -202,6 +209,7 @@ class GibsonSession:
         useAutoName = self.constructName == self._defaultConstructName()
         self._parts = [item for item in self._parts if item.partId != partId]
         self._sourceDocIds.pop(partId, None)
+        self._sourceDocGenerations.pop(partId, None)
         self._stocks.pop(partId, None)
         self._ratioOverrides.pop(partId, None)
         self._normalizeRoles()
@@ -235,6 +243,7 @@ class GibsonSession:
     def clear(self) -> None:
         self._parts.clear()
         self._sourceDocIds.clear()
+        self._sourceDocGenerations.clear()
         self._spacers.clear()
         self._stocks.clear()
         self._ratioOverrides.clear()

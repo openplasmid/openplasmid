@@ -36,6 +36,7 @@ class AssemblySaveEvidence:
     certifications: tuple[CertifiedPcrRun | CertifiedRestrictionRun, ...] = ()
     views: tuple[tuple[str, GelViewSettings], ...] = ()
     annotations: tuple[AnnotationEvidence, ...] = ()
+    directInputs: tuple[SequenceRevision, ...] = ()
 
 
 def _matchOpenCapture(
@@ -60,6 +61,7 @@ def collectAssemblySaveEvidence(
     certificationsByRun: dict[str, CertifiedPcrRun | CertifiedRestrictionRun] = {}
     viewsByOp: dict[str, GelViewSettings] = {}
     annotationsByRevision: dict[str, AnnotationEvidence] = {}
+    directInputsByRevision: dict[str, SequenceRevision] = {}
 
     def recordCapture(capture: SequenceImportResult | None, independent: bool) -> None:
         if capture is not None and capture.source.artifactId not in capturesByArtifact:
@@ -112,6 +114,13 @@ def collectAssemblySaveEvidence(
                 directAnnotation.history[-1].revisionId, directAnnotation,
             )
             recordCapture(directAnnotation.capture, directAnnotation.independent)
+        elif source.revision.outputReference is None and source.revision.sourceArtifactId is None:
+            directInputsByRevision.setdefault(source.revision.revisionId, source.revision)
+
+    directInputs = tuple(
+        rev for revId, rev in directInputsByRevision.items()
+        if revId not in annotationsByRevision
+    )
 
     return AssemblySaveEvidence(
         ancestors=tuple(ancestorsByOp.values()),
@@ -119,6 +128,7 @@ def collectAssemblySaveEvidence(
         certifications=tuple(certificationsByRun.values()),
         views=tuple(viewsByOp.items()),
         annotations=tuple(annotationsByRevision.values()),
+        directInputs=directInputs,
     )
 
 
@@ -232,6 +242,16 @@ def commitAssemblyRun(
     neededAncestors, neededCerts, neededViews, neededAnnotations = _selectMissingAncestors(
         repository, run, evidence,
     )
+    inputIds = {spec.inputRevision.revisionId for spec in run.plan.occurrences}
+    annotationChildIds = {item.history[-1].revisionId for item in evidence.annotations}
+    candidateDirect = [
+        rev for rev in evidence.directInputs
+        if rev.revisionId in inputIds and rev.revisionId not in annotationChildIds
+    ]
+    existingDirect = repository.existingRevisionIds(rev.revisionId for rev in candidateDirect)
+    neededDirectInputs = tuple(
+        rev for rev in candidateDirect if rev.revisionId not in existingDirect
+    )
     snapshots = (
         *_ancestorSnapshots(run, neededAncestors),
         *(item.history[0] for item in neededAnnotations),
@@ -260,4 +280,5 @@ def commitAssemblyRun(
         ancestorCertifications=neededCerts,
         ancestorViews=neededViews,
         ancestorAnnotations=neededAnnotations,
+        directInputs=neededDirectInputs,
     )

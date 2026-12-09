@@ -265,22 +265,24 @@ class ProjectAssemblyMixin:
         ancestorCertifications: tuple[CertifiedPcrRun | CertifiedRestrictionRun, ...] = (),
         ancestorViews: tuple[tuple[str, GelViewSettings], ...] = (),
         ancestorAnnotations: tuple[AnnotationEvidence, ...] = (),
+        directInputs: tuple[SequenceRevision, ...] = (),
         timeout: float = 30.0,
     ) -> AssemblyRun:
         """Atomically commit a certified assembly run and its exact named product.
 
         Every pinned input revision (and its generating preparation run, if any) must
         already exist in the project with an identical snapshot, or be supplied via
-        ``ancestors``, ``ancestorCaptures`` or ``ancestorAnnotations``. Each capture
-        is paired with its independent-intake flag. All evidence is registered in
-        the same transaction. The same ``requestId`` with the identical run and name
-        returns the committed run.
+        ``ancestors``, ``ancestorCaptures``, ``ancestorAnnotations``, or ``directInputs``.
+        Each capture is paired with its independent-intake flag. All evidence is
+        registered in the same transaction. The same ``requestId`` with the identical
+        run and name returns the committed run.
         """
         certified = self._certifyAssemblyForSave(
             result, name, requestId=requestId, certification=certification,
         )
         preparedAncestors = self._prepareAssemblyAncestors(
-            certified.result, ancestors, ancestorCaptures, annotations=ancestorAnnotations,
+            certified.result, ancestors, ancestorCaptures,
+            annotations=ancestorAnnotations, directInputs=directInputs,
         )
 
         with self._write(timeout=timeout) as connection:
@@ -297,6 +299,7 @@ class ProjectAssemblyMixin:
                 certifications=ancestorCertifications,
                 views=ancestorViews,
                 annotations=ancestorAnnotations,
+                directInputs=directInputs,
             )
             self._verifyAssemblyPinnedInputs(connection, certified.result)
             return self._insertAssemblyRows(connection, certified, requestId=requestId)
@@ -543,8 +546,22 @@ class ProjectAssemblyMixin:
         captures: tuple[tuple[SequenceImportResult, bool], ...],
         *,
         annotations: tuple[AnnotationEvidence, ...] = (),
+        directInputs: tuple[SequenceRevision, ...] = (),
     ) -> tuple[RestrictionDigest | PcrRun | SavedDigestion, ...]:
         """Validate and topologically order staged multi-parent ancestor runs."""
+        inputIds = {spec.inputRevision.revisionId for spec in result.plan.occurrences}
+        for rev in directInputs:
+            if not isinstance(rev, SequenceRevision):
+                raise ProjectError("Direct assembly inputs must be SequenceRevision snapshots.")
+            if (
+                rev.outputReference is not None
+                or rev.sourceArtifactId is not None
+                or rev.revisionId not in inputIds
+            ):
+                raise ProjectError(
+                    "Direct assembly inputs must be unanchored revisions used by the assembly plan."
+                )
+
         bases: dict[str, SequenceRevision] = {}
         for evidence in annotations:
             if not evidence.history:
@@ -600,6 +617,7 @@ class ProjectAssemblyMixin:
         certifications: tuple[CertifiedPcrRun | CertifiedRestrictionRun, ...] = (),
         views: tuple[tuple[str, GelViewSettings], ...] = (),
         annotations: tuple[AnnotationEvidence, ...] = (),
+        directInputs: tuple[SequenceRevision, ...] = (),
     ) -> None:
         certified, stagedViews = validateStagedViewsAndCerts(
             ancestors,
@@ -637,6 +655,16 @@ class ProjectAssemblyMixin:
         for evidence in annotations:
             if evidence.history and evidence.history[-1].revisionId in inputIds:
                 self._storeAnnotationEvidence(connection, evidence, stagingId)
+        for rev in directInputs:
+            if (
+                rev.outputReference is None
+                and rev.sourceArtifactId is None
+                and rev.revisionId in inputIds
+                and connection.execute(
+                    "SELECT 1 FROM revisions WHERE revision_id = ?", (rev.revisionId,),
+                ).fetchone() is None
+            ):
+                self._storeRevision(connection, rev, isPortableEvidence=True)
 
     def _assemblyInputBase(
         self, connection: sqlite3.Connection, revision: SequenceRevision,

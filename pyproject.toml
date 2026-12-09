@@ -18,9 +18,12 @@ GenBank/SnapGene `.dna`/FASTA/ABIF I/O, and local SQLite project storage.
 Free compiled desktop installers for Apple Silicon macOS (14.4+) and Windows 10/11
 x64 are published at https://openplasmid.org/download/ and
 https://github.com/openplasmid/openplasmid/releases (Linux x86_64 AppImage coming soon).
+Official OpenPlasmid builds are published exclusively at those locations; third-party
+forks or derivative packages must use a different name and logo and must not imply
+official endorsement.
 """}
 requires-python = ">=3.12"
-authors = [{name = "OpenPlasmid"}]
+authors = [{name = "Luis Aguilera", email = "service@openplasmid.org"}]
 license = "BSD-3-Clause AND CC-BY-4.0 AND CC0-1.0 AND MIT"
 license-files = [
     "LICENSE",
@@ -41,6 +44,7 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://openplasmid.org"
+Download = "https://openplasmid.org/download/"
 Repository = "https://github.com/openplasmid/openplasmid"
 Issues = "https://github.com/openplasmid/openplasmid/issues"
 

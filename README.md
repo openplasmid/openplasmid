@@ -383,6 +383,16 @@ Yes — free for students, academic labs, teaching, non-profits, and commercial 
 
 </details>
 
+<a id="name-and-logo"></a>
+<details>
+<summary><strong>Can I reference OpenPlasmid or fork the open-source core, and how do I spot official builds?</strong></summary>
+
+Anyone may freely use OpenPlasmid Desktop, refer to OpenPlasmid in papers, slides, teaching materials, and courses, link to `https://openplasmid.org`, and fork or modify the open-source scientific core under the **BSD 3-Clause License** ([LICENSE](LICENSE)) with no fees or royalties.
+
+To protect scientists from impersonation, modified installers, and false association, third-party forks, derivative packages, redistributed builds, and unofficial websites must use a **different name and logo** and must not imply official endorsement, sponsorship, or affiliation with OpenPlasmid or [Luis Aguilera, PhD](https://openplasmid.org/developer/) (consistent with BSD 3-Clause condition 3 and the [Terms of Use](docs/installation/TERMS.md)). Official OpenPlasmid Desktop builds are published exclusively at [openplasmid.org/download/](https://openplasmid.org/download/) and [GitHub Releases](https://github.com/openplasmid/openplasmid/releases) with `-SHA256SUMS.txt` checksum verification.
+
+</details>
+
 <details>
 <summary><strong>Does OpenPlasmid upload my DNA or collect telemetry?</strong></summary>
 
@@ -445,6 +455,6 @@ Open a ticket at [GitHub Issues](https://github.com/openplasmid/openplasmid/issu
 
 ## License
 
-Copyright (c) 2026 OpenPlasmid. Repository source code is licensed under the **[BSD 3-Clause License](LICENSE)**. Compiled desktop installers are free under the [Terms of Use](docs/installation/TERMS.md). Third-party libraries (**LGPLv3** Qt 6 / PySide6 / Shiboken6, **Apache-2.0** Kalign 4) and open datasets (**MIT**, **CC BY 4.0**, **CC0 1.0**) retain their own licenses ([Data Notices](docs/installation/DATA-NOTICES.md)). Provided **"AS IS"** without warranty.
+Copyright (c) 2026 OpenPlasmid. Repository source code is licensed under the **[BSD 3-Clause License](LICENSE)**. Compiled desktop installers are free under the [Terms of Use](docs/installation/TERMS.md). The **OpenPlasmid** name and logo identify official releases and repositories; third-party forks, derivative packages, and unofficial websites must use a different name and logo and must not imply official endorsement. Third-party libraries (**LGPLv3** Qt 6 / PySide6 / Shiboken6, **Apache-2.0** Kalign 4) and open datasets (**MIT**, **CC BY 4.0**, **CC0 1.0**) retain their own licenses ([Data Notices](docs/installation/DATA-NOTICES.md)). Provided **"AS IS"** without warranty.
 
-[License](LICENSE) · [Terms of Use](docs/installation/TERMS.md) · [Privacy Notice](docs/installation/PRIVACY.md) · [Data Notices](docs/installation/DATA-NOTICES.md) · [Security Policy](SECURITY.md)
+[License](LICENSE) · [Terms of Use](docs/installation/TERMS.md) · [Privacy Notice](docs/installation/PRIVACY.md) · [Data Notices](docs/installation/DATA-NOTICES.md) · [Security Policy](SECURITY.md) · [Cite](CITATION.cff)

@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use OpenPlasmid in research or teaching, please cite it using the metadata below."
+title: "OpenPlasmid"
+type: software
+version: "0.0.1"
+authors:
+  - family-names: "Aguilera"
+    given-names: "Luis"
+url: "https://openplasmid.org"
+repository-code: "https://github.com/openplasmid/openplasmid"
+license: "BSD-3-Clause"
+abstract: "Free, local-first desktop software and open-source BSD 3-Clause Python bioinformatics engine for plasmid design, restriction digestion, PCR primer design, virtual gels, cloning assembly, and sequence verification."
+keywords:
+  - molecular-biology
+  - plasmid-design
+  - cloning
+  - bioinformatics
+  - restriction-digestion
+  - gibson-assembly
+  - sanger-sequencing

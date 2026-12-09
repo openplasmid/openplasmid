@@ -630,7 +630,7 @@ class Workspace:
         except KeyError:
             if retained is None:
                 raise
-            return self._prepareRetainedSnapshot(retained)
+            return self._prepareRetainedSnapshot(retained, missingFromProject=True)
         if retained is not None and not sameRevisionSnapshot(revision, retained):
             raise ValueError("The stored revision conflicts with the recorded snapshot.")
         capture = None
@@ -662,7 +662,9 @@ class Workspace:
         preferences[revision.recordId] = RecordPreferenceStore.readFromProject(project, revision.recordId)
         return document
 
-    def _prepareRetainedSnapshot(self, revision: SequenceRevision) -> WorkspaceDocument:
+    def _prepareRetainedSnapshot(
+        self, revision: SequenceRevision, *, missingFromProject: bool = False,
+    ) -> WorkspaceDocument:
         """Prepare a clean tab with its original file capture if available."""
         capture = None
         independent = False
@@ -671,7 +673,8 @@ class Workspace:
                 capture = source.capture
                 independent = source.isIndependentIntake
                 break
-        return self._newDocument(revision, capture, False, independent=independent)
+        isDraft = missingFromProject and capture is None
+        return self._newDocument(revision, capture, isDraft, independent=independent)
 
     def openRestrictionProduct(
         self, revision: SequenceRevision, digestion: SavedDigestion,
@@ -884,10 +887,11 @@ class Workspace:
     def _saveDocument(
         self, target: DocumentTarget, name: str, requestId: str | None,
         project: ProjectRepository | None, closePlan: ClosePlan | None = None,
+        *, attachProject: bool = True,
     ) -> SequenceRevision:
         return saveWorkspaceDocument(
             self, self._preferences, target, name, requestId, project, closePlan,
-            self._attachProject,
+            self._attachProject if attachProject else (lambda _project: None),
         )
 
     def planClose(self, documentIds: Iterable[str] | None = None) -> ClosePlan:
@@ -916,6 +920,7 @@ class Workspace:
         self, plan: ClosePlan, *, saves: Mapping[str, str] | None = None,
         project: ProjectRepository | None = None,
         beforeRemove: Callable[[], None] | None = None,
+        attachProject: bool = True,
     ) -> None:
         """Apply reviewed saves first, then close the targets and discard other drafts.
 
@@ -932,7 +937,10 @@ class Workspace:
                 target = self.targetFor(documentId)
                 if not target.isDraft:
                     raise StaleWorkspaceError("A reviewed draft now has an existing saved record.")
-                self._saveDocument(target, saves[documentId], None, project, plan)
+                self._saveDocument(
+                    target, saves[documentId], None, project, plan,
+                    attachProject=attachProject,
+                )
                 plan = self.planClose(None if plan.closeAll else documentIds)
         if beforeRemove is not None and self.closeIsCurrent(plan):
             beforeRemove()

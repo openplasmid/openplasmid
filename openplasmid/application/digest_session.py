@@ -134,7 +134,12 @@ class DigestionSession:
     ) -> SavedDigestion:
         """Include any earlier runs and the selected original record in the saved digestion."""
         template = result.template
-        prior = self.sourceBundle(template.revisionId)
+        baseHint = (
+            annotationEvidence.history[0]
+            if annotationEvidence is not None and annotationEvidence.history
+            else template
+        )
+        prior = self.sourceBundle(baseHint.revisionId) or self.sourceBundle(template.revisionId)
         indexedSteps = {
             step.revision.revisionId: step for step in prior.annotationSteps
         } if prior is not None else {}
@@ -161,16 +166,16 @@ class DigestionSession:
                 original = capture.records[base.sourceOrdinal - 1]
                 if original.revisionId != base.revisionId:
                     intake = (original,)
-        elif template.sourceArtifactId is not None:
-            source = self.sourceBundle(template.revisionId)
-            if source is not None:
+        elif base.sourceArtifactId is not None:
+            bundle = prior or self.sourceBundle(base.revisionId)
+            if bundle is not None:
                 sources = tuple(
-                    value for value in source.sourceArtifacts
-                    if value.artifact.artifactId == template.sourceArtifactId
+                    value for value in bundle.sourceArtifacts
+                    if value.artifact.artifactId == base.sourceArtifactId
                 )
                 intake = tuple(
-                    value for value in source.intakeRevisions
-                    if value.sourceArtifactId == template.sourceArtifactId
+                    value for value in bundle.intakeRevisions
+                    if value.sourceArtifactId == base.sourceArtifactId
                 )
         return SavedDigestion(
             result, view, sourceArtifacts=sources,
