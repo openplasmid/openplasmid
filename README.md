@@ -36,6 +36,7 @@
   &nbsp;·&nbsp; <a href="#download-and-install">Install</a>
   &nbsp;·&nbsp; <a href="#python-api">Python</a>
   &nbsp;·&nbsp; <a href="#frequently-asked-questions">FAQ</a>
+  &nbsp;·&nbsp; <a href="#developer">Developer</a>
 </p>
 
 <a href="docs/images/openplasmid-tour.gif">
@@ -405,6 +406,20 @@ Open a ticket at [GitHub Issues](https://github.com/openplasmid/openplasmid/issu
 
 ---
 
+<a id="developer"></a>
+
+## Developer
+
+**OpenPlasmid** is an independent open-core project created, designed, and maintained by **[Luis Aguilera, PhD](https://openplasmid.org/developer/)** in his free time to make fast, 100% local, and scientifically auditable molecular cloning software freely available to students, academic groups, and industry researchers.
+
+<p>
+  <a href="https://github.com/luisub"><img src="https://img.shields.io/badge/GitHub-%40luisub-0F172A?style=flat-square&logo=github" alt="Luis Aguilera on GitHub (@luisub)"></a>
+  <a href="https://www.linkedin.com/in/luis-aguilera/"><img src="https://img.shields.io/badge/LinkedIn-Luis%20Aguilera-0F62FE?style=flat-square" alt="Luis Aguilera on LinkedIn"></a>
+  <a href="https://openplasmid.org/developer/"><img src="https://img.shields.io/badge/Profile-openplasmid.org%2Fdeveloper-334155?style=flat-square" alt="Developer page on openplasmid.org"></a>
+</p>
+
+---
+
 <div align="center">
 
 <p>
@@ -422,7 +437,7 @@ Open a ticket at [GitHub Issues](https://github.com/openplasmid/openplasmid/issu
   <a href="docs/licensing.md">Licensing &amp; Privacy</a>
 </p>
 
-<p><sub>Created and maintained by <a href="https://openplasmid.org/developer/">Luis Aguilera, PhD</a> (<a href="https://github.com/luisub">@luisub</a>) · <a href="mailto:service@openplasmid.org">service@openplasmid.org</a></sub></p>
+<p><sub>Created and maintained in his free time by <a href="https://openplasmid.org/developer/">Luis Aguilera, PhD</a> · <a href="https://github.com/luisub">GitHub (@luisub)</a> · <a href="https://www.linkedin.com/in/luis-aguilera/">LinkedIn</a> · <a href="mailto:service@openplasmid.org">service@openplasmid.org</a></sub></p>
 
 </div>
 
