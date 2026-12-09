@@ -1,6 +1,6 @@
 """Evaluate circular and linear DNA ligation plans and build verified assembled constructs."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
@@ -21,6 +21,7 @@ from openplasmid.domain.provenance import OutputReference
 from openplasmid.domain.sequence import SequenceRevision
 from openplasmid.domain.validation import DEFINITE_DNA_BASES, isValidIdentity, validateSpan
 from openplasmid.operations.conversion import reverseComplementBases
+from openplasmid.operations.frame_check import JunctionFrameStatus, checkJunctionReadingFrame
 
 
 ASSEMBLY_ENGINE_VERSION = 3
@@ -182,6 +183,14 @@ class JunctionEvaluation:
             raise ValueError("junctionBoundary must be a nonnegative integer or None.")
         if type(self.flankLeft) is not str or type(self.flankRight) is not str:
             raise ValueError("Junction flanks must be strings.")
+
+    @property
+    def hasNick(self) -> bool:
+        """Return True when compatible ligation leaves one single-strand 5′-OH nick."""
+        if self.status != "compatible" or self.leftEnd is None or self.rightEnd is None:
+            return False
+        chems = {self.leftEnd.fivePrimeChemistry, self.rightEnd.fivePrimeChemistry}
+        return chems == {"phosphate", "hydroxyl"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -377,18 +386,21 @@ def _assessTerminalChemistry(
             "Bottom-strand ligation requires a 5′ phosphate on the left terminus and a 3′ hydroxyl "
             "on the right terminus.",
         )
-    if leftEnd.fivePrimeChemistry == "hydroxyl" or rightEnd.fivePrimeChemistry == "hydroxyl":
+    if leftEnd.fivePrimeChemistry == "hydroxyl" and rightEnd.fivePrimeChemistry == "hydroxyl":
         return (
             "incompatible",
             "none",
-            "5′ hydroxyl (unphosphorylated) cannot form a phosphodiester bond without "
-            "5′-phosphorylated primers or T4 PNK.",
+            "Both facing termini have 5′ hydroxyls (unphosphorylated) — no phosphodiester bond "
+            "can form without 5′-phosphorylated primers or T4 PNK.",
         )
-    if leftEnd.fivePrimeChemistry != "phosphate" or rightEnd.fivePrimeChemistry != "phosphate":
+    if (
+        leftEnd.fivePrimeChemistry not in ("phosphate", "hydroxyl")
+        or rightEnd.fivePrimeChemistry not in ("phosphate", "hydroxyl")
+    ):
         return (
             "unsupported",
             "none",
-            "Ligation requires a 5′ phosphate and 3′ hydroxyl on both termini.",
+            "Ligation requires a 5′ phosphate (or single-strand nick with 5′ OH) and 3′ hydroxyl.",
         )
     return None
 
@@ -462,7 +474,132 @@ def _assessEndPair(
     if chemistryIssue is not None:
         return chemistryIssue
     assert leftEnd is not None and rightEnd is not None
-    return _assessOverhangCompatibility(leftEnd, rightEnd)
+    status, kind, reason = _assessOverhangCompatibility(leftEnd, rightEnd)
+    if status == "compatible" and (
+        leftEnd.fivePrimeChemistry == "hydroxyl" or rightEnd.fivePrimeChemistry == "hydroxyl"
+    ):
+        ohSide = "left 5′-OH / right 5′-PO4" if leftEnd.fivePrimeChemistry == "hydroxyl" else "left 5′-PO4 / right 5′-OH"
+        reason = (
+            f"{reason[:-1]} with 1 single-strand nick ({ohSide}; "
+            "repaired in vivo by E. coli LigA, or seal with T4 PNK)."
+        )
+    return status, kind, reason
+
+
+_COMMON_SIX_CUTTERS: dict[str, str] = {
+    "GAATTC": "EcoRI",
+    "GGATCC": "BamHI",
+    "AAGCTT": "HindIII",
+    "CTCGAG": "XhoI",
+    "GTCGAC": "SalI",
+    "TCTAGA": "XbaI",
+    "ACTAGT": "SpeI",
+    "GCTAGC": "NheI",
+    "AGATCT": "BglII",
+    "CCATGG": "NcoI",
+    "CATATG": "NdeI",
+    "CTGCAG": "PstI",
+    "GGTACC": "KpnI",
+    "GCATGC": "SphI",
+    "GAGCTC": "SacI",
+    "CCCGGG": "SmaI / XmaI",
+    "GATATC": "EcoRV",
+    "AGCGCT": "Eco47III",
+    "GCGCGC": "BssHII",
+    "GCGGCCGC": "NotI",
+    "ATTTAAAT": "SwaI",
+    "TTAATTAA": "PacI",
+}
+
+_ISOCAUDOMER_SCARS: dict[str, str] = {
+    "GGATCT": "BamHI / BglII hybrid scar — both sites destroyed",
+    "AGATCC": "BglII / BamHI hybrid scar — both sites destroyed",
+    "ACTAGA": "SpeI / XbaI hybrid scar — both sites destroyed",
+    "TCTAGT": "XbaI / SpeI hybrid scar — both sites destroyed",
+    "GCTAGA": "NheI / XbaI hybrid scar — both sites destroyed",
+    "TCTAGC": "XbaI / NheI hybrid scar — both sites destroyed",
+    "GCTAGT": "NheI / SpeI hybrid scar — both sites destroyed",
+    "ACTAGC": "SpeI / NheI hybrid scar — both sites destroyed",
+    "GTCGAG": "SalI / XhoI hybrid scar — both sites destroyed",
+    "CTCGAC": "XhoI / SalI hybrid scar — both sites destroyed",
+    "GAATTG": "EcoRI / MfeI hybrid scar — both sites destroyed",
+    "CAATTC": "MfeI / EcoRI hybrid scar — both sites destroyed",
+    "TCATGG": "BspHI / NcoI hybrid scar — NcoI destroyed",
+    "CCATGA": "NcoI / BspHI hybrid scar — NcoI destroyed",
+    "ACATGG": "PciI / NcoI hybrid scar — NcoI destroyed",
+    "CCATGT": "NcoI / PciI hybrid scar — NcoI destroyed",
+    "ATGCAG": "NsiI / PstI hybrid scar — both sites destroyed",
+    "CTGCAT": "PstI / NsiI hybrid scar — both sites destroyed",
+}
+
+
+def describeRestrictionScar(
+    junction: JunctionEvaluation,
+    flankLeft: str = "",
+    flankRight: str = "",
+) -> str:
+    """Identify whether a ligated junction regenerates a common enzyme site or forms a hybrid scar."""
+    if junction.status != "compatible":
+        return ""
+    left = (flankLeft or junction.flankLeft).upper()
+    right = (flankRight or junction.flankRight).upper()
+    if len(left) < 3 or len(right) < 3:
+        return ""
+    ovLen = len(junction.leftEnd.overhangSequence) if junction.leftEnd and junction.leftEnd.overhangSequence else 0
+    # Scan centered 6-mer/8-mer windows crossing the boundary index len(left).
+    mid = len(left)
+    combined = left + right
+    for size in (8, 6):
+        half = size // 2
+        for start in range(max(0, mid - size + 1), min(len(combined) - size + 1, mid)):
+            if start < mid < start + size or (ovLen > 0 and abs((start + half) - mid) <= ovLen):
+                motif = combined[start : start + size]
+                if motif in _COMMON_SIX_CUTTERS:
+                    return f"{_COMMON_SIX_CUTTERS[motif]} site ({motif})"
+                if motif in _ISOCAUDOMER_SCARS:
+                    return f"{_ISOCAUDOMER_SCARS[motif]} ({motif})"
+    if junction.kind == "blunt":
+        return "Blunt seam"
+    if junction.leftEnd and junction.leftEnd.overhangSequence:
+        return f"Cohesive {len(junction.leftEnd.overhangSequence)}-nt overhang scar"
+    return ""
+
+
+def checkAssemblyJunctionFrame(
+    product: SequenceRevision | None,
+    junction: JunctionEvaluation,
+) -> tuple[JunctionFrameStatus, str, tuple[str, ...]]:
+    """Inspect CDS reading-frame continuity across a ligated assembly junction."""
+    if product is None or junction.junctionBoundary is None:
+        return "none", "", ()
+    return checkJunctionReadingFrame(
+        product,
+        junction.junctionBoundary,
+        junction.junctionBoundary,
+        maxGapBp=150,
+    )
+
+
+def orderAssemblyOutcomes(
+    outcomes: tuple["AssemblyOrientationOutcome", ...],
+    currentOrientations: tuple[AssemblyOrientation, ...] = (),
+) -> tuple["AssemblyOrientationOutcome", ...]:
+    """Order valid assembly outcomes deterministically: all-forward first, then fewest flips from current."""
+    if not outcomes:
+        return ()
+    return tuple(sorted(
+        outcomes,
+        key=lambda o: (
+            (
+                sum(a != b for a, b in zip(currentOrientations, o.orientations, strict=True))
+                if currentOrientations and len(currentOrientations) == len(o.orientations)
+                else (0 if all(ori == "forward" for ori in o.orientations) else 1)
+            ),
+            0 if all(ori == "forward" for ori in o.orientations) else 1,
+            sum(ori == "reverse" for ori in o.orientations),
+            tuple(0 if ori == "forward" else 1 for ori in o.orientations),
+        ),
+    ))
 
 
 def areOrientedEndsCompatible(
@@ -1361,20 +1498,35 @@ def _collectBiologyNotes(
                 "Backbone ends are self-compatible — dephosphorylate vector (CIP/rSAP) "
                 "to prevent empty-vector self-ligation."
             )
-    for _, _, rev, _ in slots:
-        if rev is None or not isAssemblySource(rev) or rev.duplexGeometry is None:
-            continue
-        leftEnd = rev.duplexGeometry.leftEnd
-        rightEnd = rev.duplexGeometry.rightEnd
-        if (
-            (leftEnd is not None and leftEnd.fivePrimeChemistry == "hydroxyl")
-            or (rightEnd is not None and rightEnd.fivePrimeChemistry == "hydroxyl")
-        ):
-            notes.append(
-                "One or more ends lack a 5′ phosphate (5′-OH, typical of unphosphorylated PCR "
-                "primers) and require 5′-phosphorylated primers or T4 PNK for covalent ligation."
-            )
-            break
+    hasBothOh = False
+    hasSingleNickOh = False
+    n = len(slots)
+    if n >= 1:
+        pairCount = n if targetTopology == "circular" else max(0, n - 1)
+        for i in range(pairCount):
+            _, _, lRev, lOri = slots[i]
+            _, _, rRev, rOri = slots[(i + 1) % n]
+            if lRev is None or rRev is None or not isAssemblySource(lRev) or not isAssemblySource(rRev):
+                continue
+            lEnd = orientedAssemblyEnds(lRev, lOri)[1]
+            rEnd = orientedAssemblyEnds(rRev, rOri)[0]
+            if lEnd is None or rEnd is None:
+                continue
+            lChem, rChem = lEnd.fivePrimeChemistry, rEnd.fivePrimeChemistry
+            if lChem == "hydroxyl" and rChem == "hydroxyl":
+                hasBothOh = True
+            elif lChem == "hydroxyl" or rChem == "hydroxyl":
+                hasSingleNickOh = True
+    if hasBothOh:
+        notes.append(
+            "Both facing ends at one or more junctions lack a 5′ phosphate (5′-OH) — "
+            "phosphorylate with T4 PNK or use 5′-phosphorylated primers before ligation."
+        )
+    elif hasSingleNickOh:
+        notes.append(
+            "One or more junctions carry a single-strand 5′-OH nick (5′-OH / 5′-PO4) — "
+            "E. coli LigA repairs single nicks in vivo, or phosphorylate with T4 PNK to seal both strands in vitro."
+        )
     return tuple(notes)
 
 
@@ -1492,6 +1644,7 @@ def analyzeAssemblyOutcomes(
     targetTopology: AssemblyTargetTopology = "circular",
     maxOutcomes: int = 32,
     checkReorder: bool = True,
+    isCanceled: Callable[[], bool] | None = None,
 ) -> AssemblyOutcomeAnalysis:
     """Enumerate distinct valid orientation outcomes, reorderability, and biology notes."""
     if targetTopology not in ("circular", "linear"):
@@ -1525,7 +1678,7 @@ def analyzeAssemblyOutcomes(
         )
 
     canFixByReorder = False
-    if not outcomes and checkReorder and (
+    if not (isCanceled is not None and isCanceled()) and not outcomes and checkReorder and (
         (targetTopology == "circular" and 3 <= len(slots) <= _MAX_AUTO_ARRANGE_INSERTS + 1)
         or (targetTopology == "linear" and 2 <= len(slots) <= _MAX_AUTO_ARRANGE_INSERTS + 1)
     ):

@@ -398,10 +398,12 @@ class SequenceRevision:
         self, featureIds: tuple[str, ...], evidence: dict[str, SnapgeneFeatureEvidence],
     ) -> None:
         projections = []
-        for feature, featureId in zip(self._record.features, featureIds, strict=True):
+        for rawFeature, featureId in zip(self._record.features, featureIds, strict=True):
             if item := evidence.get(featureId):
-                feature = deepcopy(feature)
+                feature = deepcopy(rawFeature)
                 item.apply(feature)
+            else:
+                feature = rawFeature
             projection = projectFeature(feature, featureId)
             claim = projection.labelEvidence
             if claim is not None:

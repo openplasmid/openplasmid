@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterator
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from itertools import pairwise
 import re
 from typing import Literal
 from uuid import uuid4
@@ -100,7 +101,7 @@ class PcrSettings:
             raise ValueError("PCR settings need a binding mode.")
         limits = (
             (self.minProductBp, self.maxProductBp, 100_000, "Product size range (bp)"),
-            (1, self.maxTemplateBp, 1_000_000, "Template limit (bp)"),
+            (1, self.maxTemplateBp, _MAX_TOTAL_PRODUCT_BP, "Template limit (bp)"),
             (1, self.maxBindings, 4096, "Binding site limit"),
             (1, self.maxPairings, 100_000, "Site pairing limit"),
             (1, self.maxProducts, 256, "Product count limit"),
@@ -180,8 +181,8 @@ class PcrProduct:
             else:
                 mergedSources.append((left, right))
         covered = total = previousEnd = 0
-        for start, end in sorted(target.segments):
-            start = max(start, previousEnd)
+        for rawStart, end in sorted(target.segments):
+            start = max(rawStart, previousEnd)
             if end <= start:
                 continue
             total += end - start
@@ -359,30 +360,27 @@ def _matchFromThreePrime(
             matched += 1
             idx -= 1
             continue
-        # Bridge an internal mismatch block (1+ contiguous bases) only if budget allows
-        # and at least 3 contiguous bases match immediately upstream.
+        # Bridge an internal mismatch cluster (up to remainingBudget mismatches) only if
+        # at least 3 contiguous bases match immediately upstream.
         remainingBudget = maxMismatches - mismatches
         if remainingBudget >= 1:
-            runLen = 1
-            while (
-                runLen < remainingBudget
-                and idx - runLen >= 0
-                and not _primerBaseMatchesTemplate(query[idx - runLen], templateWindow[idx - runLen])
-            ):
-                runLen += 1
-            if (
-                mismatches + runLen <= maxMismatches
-                and idx >= runLen + 2
-                and all(
-                    _primerBaseMatchesTemplate(
-                        query[idx - runLen - step], templateWindow[idx - runLen - step],
-                    )
-                    for step in (0, 1, 2)
-                )
-            ):
-                mismatches += runLen
-                matched += runLen
-                idx -= runLen
+            clusterMismatches = 1
+            upstreamMatches = 0
+            cursor = idx - 1
+            while cursor >= 0 and upstreamMatches < 3:
+                if _primerBaseMatchesTemplate(query[cursor], templateWindow[cursor]):
+                    upstreamMatches += 1
+                else:
+                    clusterMismatches += 1
+                    upstreamMatches = 0
+                    if clusterMismatches > remainingBudget:
+                        break
+                cursor -= 1
+            if upstreamMatches >= 3 and clusterMismatches <= remainingBudget:
+                span = idx - (cursor + upstreamMatches)
+                mismatches += clusterMismatches
+                matched += span
+                idx -= span
                 continue
         break
     if not autoSplitTail and matched < qLen:
@@ -414,7 +412,7 @@ def _collectMismatchBindings(
             if strand == 1:
                 searchSeq = sequence + sequence[:qLen - 1] if circular else sequence
                 if seedHasDegenerate:
-                    candidateStarts = range(0, length if circular else max(0, length - seedLen + 1))
+                    candidateStarts = range(length if circular else max(0, length - seedLen + 1))
                 else:
                     candidateStarts = _findStarts(sequence, seedPlus, circular, checkpoint)
                 for seedStart in candidateStarts:
@@ -465,7 +463,7 @@ def _collectMismatchBindings(
             else:
                 seedMinus = reverseComplementBases(seedPlus, "DNA") if not seedHasDegenerate else ""
                 if seedHasDegenerate:
-                    candidateStarts = range(0, length if circular else max(0, length - seedLen + 1))
+                    candidateStarts = range(length if circular else max(0, length - seedLen + 1))
                 else:
                     candidateStarts = _findStarts(sequence, seedMinus, circular, checkpoint)
                 for seedStart in candidateStarts:
@@ -725,8 +723,18 @@ def diagnoseZeroProducts(run: PcrRun) -> tuple[str, ...]:
                     tooShort.append(size)
                 elif size > run.settings.maxProductBp:
                     tooLong.append(size)
-            else:
+            elif not run.settings.allowOverlappingProducts:
                 overlapping += 1
+            else:
+                segments = _pairSegments(
+                    first, second, run.template, allowOverlapping=True,
+                )
+                if segments:
+                    size = sum(end - start for start, end in segments) + tailLen
+                    if size < run.settings.minProductBp:
+                        tooShort.append(size)
+                    elif size > run.settings.maxProductBp:
+                        tooLong.append(size)
     reasons: list[str] = []
     if tooShort or tooLong:
         excluded = sorted(tooShort + tooLong)
@@ -924,10 +932,13 @@ def projectPcrAnnotations(
     circularLength = len(template) if template.topology == "circular" else None
     if hasSourceMetadata(source):
         warnings.append("Record annotations and cross-references remain on the PCR template.")
-    for feature, view in zip(source.features, template.features, strict=True):
+    for rawFeature, view in zip(source.features, template.features, strict=True):
         checkpoint()
-        if engineVersion not in ("1", "2", "3", "4", "5") and template.outputReference is not None:
-            feature = protectProductException(feature)
+        feature = (
+            protectProductException(rawFeature)
+            if engineVersion not in ("1", "2", "3", "4", "5") and template.outputReference is not None
+            else rawFeature
+        )
         parts = exactLocalParts(feature.location)
         if parts is None:
             warnings.append(f"Feature {view.label!r} has an unsupported PCR location; see the template.")
@@ -1038,7 +1049,7 @@ def _annotationGroups(
     if circularLength is None:
         return [[placement.location for placement in placements]]
     groups = [[placements[0].location]]
-    for previous, current in zip(placements, placements[1:]):
+    for previous, current in pairwise(placements):
         before, after = previous.location, current.location
         isStranded = after.strand in (1, -1)
         samePart = previous.sourcePart == current.sourcePart

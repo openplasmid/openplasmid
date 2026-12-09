@@ -40,6 +40,14 @@ NEB_OVERLAP_REFERENCE_CHEMISTRY = PrimerChemistry(
     saltModel="santalucia_von_ahsen",
     polymerasePreset="custom",
 )
+SANGER_SEQUENCING_CHEMISTRY = PrimerChemistry(
+    monovalentMm=50.0,
+    magnesiumMm=1.5,
+    dntpMm=0.2,
+    primerNm=250.0,
+    polymerasePreset="standard",
+    saltModel="santalucia_von_ahsen",
+)
 _NN_MODEL = "nearest-neighbor"
 _LONG_MODEL = "long-oligo approximation"
 _IUPAC_RANGE_MODEL = "IUPAC nearest-neighbor range"
@@ -369,16 +377,21 @@ class _SantaLuciaStructureEngine:
                 b3Extendable = (startB + firstSegStart == 0) and (startA + firstSegStart > 0)
                 threePrimeExtendable = a3Extendable or b3Extendable
 
-                if threePrimeExtendable and dgT <= _THREE_PRIME_DIMER_MAX_DG37 and tmC >= _THREE_PRIME_DIMER_MIN_TM_C:
+                isThreePrime = (
+                    threePrimeExtendable
+                    and dgT <= _THREE_PRIME_DIMER_MAX_DG37
+                    and tmC >= _THREE_PRIME_DIMER_MIN_TM_C
+                )
+                if isThreePrime:
                     if bestThreePrime is None or (bestThreePrime.dg37 is not None and dgT < bestThreePrime.dg37):
                         bestThreePrime = _RawStructure(True, tmC, dgT, True, tmC, dgT)
 
                 if dgT < 0.0 and tmC >= _DIMER_MIN_TM_C:
                     if best is None or (best.dg37 is not None and dgT < best.dg37):
                         best = _RawStructure(
-                            True, tmC, dgT, threePrimeExtendable,
-                            tmC if threePrimeExtendable else None,
-                            dgT if threePrimeExtendable else None,
+                            True, tmC, dgT, isThreePrime,
+                            tmC if isThreePrime else None,
+                            dgT if isThreePrime else None,
                         )
 
         if best is None:
@@ -569,6 +582,104 @@ class PrimerStructureResult:
     threePrimeDg37: float | None = None
 
 
+def _validateEntriesForStructure(entries: tuple[PrimerEntry, ...]) -> str:
+    for entry in entries:
+        reason = entry.problem
+        if not reason and len(entry.sequence) > _MAX_STRUCTURE_NT:
+            reason = f"The structure model covers complete oligos up to {_MAX_STRUCTURE_NT} nt including tails."
+        if not reason and entry.hasDegenerateBases:
+            reason = "Secondary-structure checks require unambiguous A/C/G/T bases (degenerate IUPAC oligo unassessed)."
+        if reason:
+            return reason
+    return ""
+
+
+def _evaluateStructure(
+    name: str, calcFn: Callable[[], _RawStructure],
+) -> PrimerStructureResult:
+    try:
+        result = calcFn()
+        predicted = result.structureFound
+        tmC = result.tmC if predicted else None
+        dg37 = result.dg37 if predicted else None
+        threePrimeExtendable = bool(getattr(result, "threePrimeExtendable", False)) if predicted else False
+        threePrimeTmC = getattr(result, "threePrimeTmC", None) if threePrimeExtendable else None
+        threePrimeDg37 = getattr(result, "threePrimeDg37", None) if threePrimeExtendable else None
+        if tmC is not None and not isfinite(tmC):
+            raise ValueError("The model returned a nonfinite melting temperature.")
+        if tmC is not None and tmC < -273.15:
+            raise ValueError("The model returned a melting temperature below absolute zero.")
+        if dg37 is not None and not isfinite(dg37):
+            raise ValueError("The model returned a nonfinite free energy.")
+        return PrimerStructureResult(
+            name, predicted, tmC, dg37=dg37,
+            threePrimeExtendable=threePrimeExtendable,
+            threePrimeTmC=threePrimeTmC,
+            threePrimeDg37=threePrimeDg37,
+        )
+    except (ValueError, RuntimeError, OverflowError) as error:
+        return PrimerStructureResult(name, None, reason=f"Calculation unavailable. {error}")
+
+
+def assessSinglePrimerStructures(
+    primer: PrimerEntry,
+    chemistry: PrimerChemistry | None = None,
+    *,
+    isCanceled: Callable[[], bool] | None = None,
+) -> tuple[PrimerStructureResult, ...]:
+    """Screen one primer for hairpin and homodimer without computing an unused heterodimer."""
+    if isCanceled is not None and isCanceled():
+        return ()
+    try:
+        engine = _thermoEngine(chemistry if chemistry is not None else _DEFAULT_CHEMISTRY)
+    except (RuntimeError, ValueError) as error:
+        return (
+            PrimerStructureResult(f"{primer.role} hairpin", None, reason=f"Structure engine unavailable. {error}"),
+            PrimerStructureResult(f"{primer.role} self-dimer", None, reason=f"Structure engine unavailable. {error}"),
+        )
+
+    problem = _validateEntriesForStructure((primer,))
+    if problem:
+        return (
+            PrimerStructureResult(f"{primer.role} hairpin", None, reason=problem),
+            PrimerStructureResult(f"{primer.role} self-dimer", None, reason=problem),
+        )
+
+    out: list[PrimerStructureResult] = []
+    for title, calcFn in (
+        (f"{primer.role} hairpin", lambda: engine.calcHairpin(primer.sequence)),
+        (f"{primer.role} self-dimer", lambda: engine.calcHomodimer(primer.sequence)),
+    ):
+        if isCanceled is not None and isCanceled():
+            return ()
+        out.append(_evaluateStructure(title, calcFn))
+    return out[0], out[1]
+
+
+def assessHeterodimer(
+    forward: PrimerEntry,
+    reverse: PrimerEntry,
+    chemistry: PrimerChemistry | None = None,
+    *,
+    isCanceled: Callable[[], bool] | None = None,
+) -> PrimerStructureResult | None:
+    """Assess forward–reverse heterodimer formation without computing single-primer structures."""
+    name = "Forward–reverse dimer"
+    if isCanceled is not None and isCanceled():
+        return None
+    try:
+        engine = _thermoEngine(chemistry if chemistry is not None else _DEFAULT_CHEMISTRY)
+    except (RuntimeError, ValueError) as error:
+        return PrimerStructureResult(name, None, reason=f"Structure engine unavailable. {error}")
+
+    reason = _validateEntriesForStructure((forward, reverse))
+    if reason:
+        return PrimerStructureResult(name, None, reason=reason)
+    if isCanceled is not None and isCanceled():
+        return None
+    return _evaluateStructure(name, lambda: engine.calcHeterodimer(forward.sequence, reverse.sequence))
+
+
 def assessPrimerStructures(
     forward: PrimerEntry, reverse: PrimerEntry, chemistry: PrimerChemistry | None = None,
     *, isCanceled: Callable[[], bool] | None = None,
@@ -598,40 +709,11 @@ def assessPrimerStructures(
     for name, method, entries in checks:
         if isCanceled is not None and isCanceled():
             return ()
-        reason = ""
-        for entry in entries:
-            reason = entry.problem
-            if not reason and len(entry.sequence) > _MAX_STRUCTURE_NT:
-                reason = f"The structure model covers complete oligos up to {_MAX_STRUCTURE_NT} nt including tails."
-            if not reason and entry.hasDegenerateBases:
-                reason = "Secondary-structure checks require unambiguous A/C/G/T bases (degenerate IUPAC oligo unassessed)."
-            if reason:
-                break
+        reason = _validateEntriesForStructure(entries)
         if reason:
             results.append(PrimerStructureResult(name, None, reason=reason))
             continue
-        try:
-            result = methodCalls[method](*entries)
-            predicted = result.structureFound
-            tmC = result.tmC if predicted else None
-            dg37 = result.dg37 if predicted else None
-            threePrimeExtendable = bool(getattr(result, "threePrimeExtendable", False)) if predicted else False
-            threePrimeTmC = getattr(result, "threePrimeTmC", None) if threePrimeExtendable else None
-            threePrimeDg37 = getattr(result, "threePrimeDg37", None) if threePrimeExtendable else None
-            if tmC is not None and not isfinite(tmC):
-                raise ValueError("The model returned a nonfinite melting temperature.")
-            if tmC is not None and tmC < -273.15:
-                raise ValueError("The model returned a melting temperature below absolute zero.")
-            if dg37 is not None and not isfinite(dg37):
-                raise ValueError("The model returned a nonfinite free energy.")
-            results.append(PrimerStructureResult(
-                name, predicted, tmC, dg37=dg37,
-                threePrimeExtendable=threePrimeExtendable,
-                threePrimeTmC=threePrimeTmC,
-                threePrimeDg37=threePrimeDg37,
-            ))
-        except (ValueError, RuntimeError, OverflowError) as error:
-            results.append(PrimerStructureResult(name, None, reason=f"Calculation unavailable. {error}"))
+        results.append(_evaluateStructure(name, lambda m=method, es=entries: methodCalls[m](*es)))
     return tuple(results)
 
 
@@ -656,6 +738,16 @@ def assessIsothermalOverlap(
     referenceChemistry: PrimerChemistry = NEB_OVERLAP_REFERENCE_CHEMISTRY,
 ) -> IsothermalDuplexMetrics:
     """Evaluate a DNA overlap duplex under standard NEB reference and 50°C isothermal tube conditions."""
+    if type(temperatureC) not in (int, float) or not isfinite(temperatureC):
+        return IsothermalDuplexMetrics(
+            lengthBp=0,
+            gcPercent=0.0,
+            standardTmC=None,
+            tubeTmC=None,
+            dgAtTempKcal=None,
+            temperatureC=50.0,
+            reason="Reaction temperature must be a finite number.",
+        )
     bases = sequence.strip().upper()
     if len(bases) < 2 or set(bases) - frozenset("ACGT"):
         return IsothermalDuplexMetrics(
@@ -668,21 +760,32 @@ def assessIsothermalOverlap(
             reason="Overlap thermodynamics require at least 2 definite DNA bases (A, C, G, T).",
         )
     gc = 100.0 * (bases.count("G") + bases.count("C")) / len(bases)
-    refTm, _ = _computeDuplexTm(bases, referenceChemistry)
-    tubeTm, _ = _computeDuplexTm(bases, tubeChemistry)
+    try:
+        refTm, _ = _computeDuplexTm(bases, referenceChemistry)
+        tubeTm, _ = _computeDuplexTm(bases, tubeChemistry)
 
-    # Exact SantaLucia nearest-neighbor ΔG°(T) for the paired overlap duplex at tube salt conditions.
-    comp = "".join(_COMPLEMENT[b] for b in bases)
-    dh, ds = _stemThermodynamics(bases, comp)
-    i1Dh, i1Ds = _terminalInit(bases[0])
-    i2Dh, i2Ds = _terminalInit(bases[-1])
-    totalDh = dh + i1Dh + i2Dh
-    totalDs = ds + i1Ds + i2Ds
-    if reverse_complement(bases) == bases:
-        totalDs -= 1.4
-    saltDs = 0.368 * (len(bases) - 1) * log(_monovalentEquivalentM(tubeChemistry))
-    tempK = float(temperatureC) + 273.15
-    dgAtTemp = totalDh - tempK * (totalDs + saltDs) / 1000.0
+        # Exact SantaLucia nearest-neighbor ΔG°(T) for the paired overlap duplex at tube salt conditions.
+        comp = "".join(_COMPLEMENT[b] for b in bases)
+        dh, ds = _stemThermodynamics(bases, comp)
+        i1Dh, i1Ds = _terminalInit(bases[0])
+        i2Dh, i2Ds = _terminalInit(bases[-1])
+        totalDh = dh + i1Dh + i2Dh
+        totalDs = ds + i1Ds + i2Ds
+        if reverse_complement(bases) == bases:
+            totalDs -= 1.4
+        saltDs = 0.368 * (len(bases) - 1) * log(_monovalentEquivalentM(tubeChemistry))
+        tempK = float(temperatureC) + 273.15
+        dgAtTemp = totalDh - tempK * (totalDs + saltDs) / 1000.0
+    except (ValueError, RuntimeError, OverflowError, KeyError) as error:
+        return IsothermalDuplexMetrics(
+            lengthBp=len(bases),
+            gcPercent=gc,
+            standardTmC=None,
+            tubeTmC=None,
+            dgAtTempKcal=None,
+            temperatureC=float(temperatureC),
+            reason=f"Overlap calculation unavailable. {error}",
+        )
     return IsothermalDuplexMetrics(
         lengthBp=len(bases),
         gcPercent=gc,
@@ -704,16 +807,26 @@ def assessIsothermalHairpin(
     bases = sequence.strip().upper()
     if len(bases) < 6 or set(bases) - frozenset("ACGT"):
         return PrimerStructureResult(name, False)
-    if len(bases) > _MAX_STRUCTURE_NT:
-        bases = bases[-_MAX_STRUCTURE_NT:]
     engine = _SantaLuciaStructureEngine(chemistry, temperatureC=temperatureC)
-    raw = engine.calcHairpin(bases)
-    return PrimerStructureResult(
-        name=name,
-        predicted=raw.structureFound,
-        tmC=raw.tmC if raw.structureFound else None,
-        dg37=raw.dg37 if raw.structureFound else None,
-    )
+    windows = (bases[:_MAX_STRUCTURE_NT], bases[-_MAX_STRUCTURE_NT:]) if len(bases) > _MAX_STRUCTURE_NT else (bases,)
+    worst: PrimerStructureResult | None = None
+    for window in windows:
+        raw = engine.calcHairpin(window)
+        candidate = PrimerStructureResult(
+            name=name,
+            predicted=raw.structureFound,
+            tmC=raw.tmC if raw.structureFound else None,
+            dg37=raw.dg37 if raw.structureFound else None,
+        )
+        if worst is None or (
+            candidate.predicted
+            and (
+                not worst.predicted
+                or (candidate.dg37 is not None and (worst.dg37 is None or candidate.dg37 < worst.dg37))
+            )
+        ):
+            worst = candidate
+    return worst if worst is not None else PrimerStructureResult(name, False)
 
 
 def assessIsothermalCrossHybridization(

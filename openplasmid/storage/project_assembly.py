@@ -20,6 +20,7 @@ from openplasmid.storage.assembly_codec import StoredAssemblyInput, decodeAssemb
 from openplasmid.storage.project_analysis import (
     AncestorStorageCallbacks,
     anySnapshotMatchesCapture,
+    buildAncestorCallbacks,
     indexAncestorGraph,
     orderReachableAncestors,
     storeStagedRunItem,
@@ -546,6 +547,8 @@ class ProjectAssemblyMixin:
         """Validate and topologically order staged multi-parent ancestor runs."""
         bases: dict[str, SequenceRevision] = {}
         for evidence in annotations:
+            if not evidence.history:
+                raise ProjectError("Annotation evidence does not match the requested revision.")
             self._validateAnnotationEvidence(evidence, evidence.history[-1])
             bases[evidence.history[-1].revisionId] = evidence.history[0]
 
@@ -585,17 +588,7 @@ class ProjectAssemblyMixin:
         return ordered
 
     def _assemblyAncestorCallbacks(self) -> AncestorStorageCallbacks:
-        return AncestorStorageCallbacks(
-            storeDigestion=self._storeDigestion,
-            storeDigestionAnnotations=self._storeDigestionAnnotations,
-            storeAnnotationEvidence=self._storeAnnotationEvidence,
-            storeRevision=self._storeRevision,
-            verifyRunInput=self._verifyRunInput,
-            storeRestrictionRun=self._storeRestrictionRun,
-            storeRestrictionView=self._storeRestrictionView,
-            storePcrRun=self._storePcrRun,
-            storePcrView=self._storePcrView,
-        )
+        return buildAncestorCallbacks(self)
 
     def _storeAssemblyAncestors(
         self,
@@ -642,7 +635,7 @@ class ProjectAssemblyMixin:
             )
         inputIds = {spec.inputRevision.revisionId for spec in result.plan.occurrences}
         for evidence in annotations:
-            if evidence.history[-1].revisionId in inputIds:
+            if evidence.history and evidence.history[-1].revisionId in inputIds:
                 self._storeAnnotationEvidence(connection, evidence, stagingId)
 
     def _assemblyInputBase(

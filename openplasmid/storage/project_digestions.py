@@ -17,6 +17,7 @@ from openplasmid.operations.pcr import PcrRun
 from openplasmid.storage.project_analysis import (
     AncestorStorageCallbacks,
     anySnapshotMatchesCapture,
+    buildAncestorCallbacks,
     indexAncestorGraph,
     orderReachableAncestors,
     storeStagedRunItem,
@@ -223,6 +224,8 @@ class ProjectDigestionMixin:
         """Store annotation edits and available source captures for the digestion templates."""
         templates = {run.template.revisionId for run in (*digestion.ancestorRuns, digestion.result)}
         for evidence in annotations:
+            if not evidence.history:
+                raise ProjectError("Annotation evidence does not match the requested revision.")
             if evidence.history[-1].revisionId in templates:
                 self._validateAnnotationEvidence(evidence, evidence.history[-1])
                 self._storeAnnotationEvidence(
@@ -316,6 +319,8 @@ class ProjectDigestionMixin:
             raise ProjectError("An independent analysis intake requires its source capture.")
         bases = {}
         for evidence in annotations:
+            if not evidence.history:
+                raise ProjectError("Annotation evidence does not match the requested revision.")
             self._validateAnnotationEvidence(evidence, evidence.history[-1])
             bases[evidence.history[-1].revisionId] = evidence.history[0]
         if terminalTemplate is not None:
@@ -348,17 +353,7 @@ class ProjectDigestionMixin:
         return ordered  # type: ignore[return-value]
 
     def _analysisCallbacks(self) -> AncestorStorageCallbacks:
-        return AncestorStorageCallbacks(
-            storeDigestion=self._storeDigestion,
-            storeDigestionAnnotations=self._storeDigestionAnnotations,
-            storeAnnotationEvidence=self._storeAnnotationEvidence,
-            storeRevision=self._storeRevision,
-            verifyRunInput=self._verifyRunInput,
-            storeRestrictionRun=self._storeRestrictionRun,
-            storeRestrictionView=self._storeRestrictionView,
-            storePcrRun=self._storePcrRun,
-            storePcrView=self._storePcrView,
-        )
+        return buildAncestorCallbacks(self)
 
     def _storeAnalysisRuns(
         self, connection: ProjectConnection, analyses: tuple[PcrRun | SavedDigestion, ...],

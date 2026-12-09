@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
-from typing import TYPE_CHECKING
+import sqlite3
+from typing import TYPE_CHECKING, Protocol
 
 from openplasmid.domain.sequence import SequenceRevision
 from openplasmid.io.digestion import DigestionSourceArtifact, SavedDigestion
@@ -43,6 +44,56 @@ class AncestorStorageCallbacks:
     storeRestrictionView: Callable[..., None]
     storePcrRun: Callable[..., None]
     storePcrView: Callable[..., None]
+
+
+class _AncestorStoreProtocol(Protocol):
+    """Typed mixin contract for storing staged ancestor runs and artifacts."""
+
+    def _storeDigestion(
+        self, connection: ProjectConnection, digestion: SavedDigestion, *, updateView: bool,
+    ) -> None: ...
+    def _storeDigestionAnnotations(
+        self, connection: ProjectConnection, digestion: SavedDigestion,
+        annotations: tuple[AnnotationEvidence, ...],
+    ) -> None: ...
+    def _storeAnnotationEvidence(
+        self, connection: sqlite3.Connection, evidence: AnnotationEvidence, requestId: str,
+        *, deferArtifact: bool = False,
+    ) -> SequenceImportResult | None: ...
+    def _storeRevision(
+        self, connection: sqlite3.Connection, revision: SequenceRevision, *,
+        isNamed: bool = False, isOperationOutput: bool = False, isPortableEvidence: bool = False,
+    ) -> None: ...
+    def _verifyRunInput(self, connection: sqlite3.Connection, template: SequenceRevision) -> None: ...
+    def _storeRestrictionRun(
+        self, connection: sqlite3.Connection, result: RestrictionDigest, payload: str, *, certify: bool,
+    ) -> RestrictionDigest: ...
+    def _storeRestrictionView(
+        self, connection: sqlite3.Connection, run: RestrictionDigest, view: GelViewSettings,
+        *, updateExisting: bool = True,
+    ) -> None: ...
+    def _storePcrRun(
+        self, connection: sqlite3.Connection, result: PcrRun, *, certify: bool,
+    ) -> None: ...
+    def _storePcrView(
+        self, connection: sqlite3.Connection, operationId: str, view: GelViewSettings,
+        *, updateExisting: bool = True,
+    ) -> None: ...
+
+
+def buildAncestorCallbacks(store: _AncestorStoreProtocol) -> AncestorStorageCallbacks:
+    """Construct an AncestorStorageCallbacks bundle from a repository/mixin instance."""
+    return AncestorStorageCallbacks(
+        storeDigestion=store._storeDigestion,
+        storeDigestionAnnotations=store._storeDigestionAnnotations,
+        storeAnnotationEvidence=store._storeAnnotationEvidence,
+        storeRevision=store._storeRevision,
+        verifyRunInput=store._verifyRunInput,
+        storeRestrictionRun=store._storeRestrictionRun,
+        storeRestrictionView=store._storeRestrictionView,
+        storePcrRun=store._storePcrRun,
+        storePcrView=store._storePcrView,
+    )
 
 
 def _primaryOpId(item: RestrictionDigest | PcrRun | SavedDigestion) -> str:
@@ -181,13 +232,15 @@ def indexAncestorGraph(
                     existingSource = seenSources.setdefault(source.artifact.artifactId, source)
                     if existingSource != source:
                         raise ProjectError(
-                            f"Conflicting staged ancestor operation ID {primaryOp!r}."
+                            f"Conflicting staged source artifact ID {source.artifact.artifactId!r} "
+                            f"for operation {primaryOp!r}."
                         )
                 for intake in checkedItem.intakeRevisions:
                     existingIntake = seenIntakes.setdefault(intake.revisionId, intake)
                     if not sameRevisionSnapshot(existingIntake, intake):
                         raise ProjectError(
-                            f"Conflicting staged ancestor operation ID {primaryOp!r}."
+                            f"Conflicting staged intake revision ID {intake.revisionId!r} "
+                            f"for operation {primaryOp!r}."
                         )
                 for step in checkedItem.annotationSteps:
                     existingStep = seenSteps.setdefault(step.revision.revisionId, step)
@@ -197,7 +250,8 @@ def indexAncestorGraph(
                         or not sameRevisionSnapshot(existingStep.revision, step.revision)
                     ):
                         raise ProjectError(
-                            f"Conflicting staged ancestor operation ID {primaryOp!r}."
+                            f"Conflicting staged annotation step for {step.revision.revisionId!r} "
+                            f"in operation {primaryOp!r}."
                         )
 
             for run, base in runEntries:
@@ -336,6 +390,8 @@ def storeStagedRunItem(
         return
     if type(item) is RestrictionDigest:
         for evidence in annotations:
+            if not evidence.history:
+                raise ProjectError("Annotation evidence does not match the requested revision.")
             if evidence.history[-1].revisionId == item.template.revisionId:
                 callbacks.storeAnnotationEvidence(
                     connection, evidence, f"restriction-edit-{canonicalKey(item.operationId)}",
@@ -352,6 +408,8 @@ def storeStagedRunItem(
         return
     assert type(item) is PcrRun
     for evidence in annotations:
+        if not evidence.history:
+            raise ProjectError("Annotation evidence does not match the requested revision.")
         if evidence.history[-1].revisionId == item.template.revisionId:
             callbacks.storeAnnotationEvidence(
                 connection, evidence, f"pcr-edit-{canonicalKey(item.operationId)}",

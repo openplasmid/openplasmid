@@ -4,19 +4,19 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-import json
-from math import log10
+import logging
+from math import isfinite, log10
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 from tempfile import TemporaryDirectory
 from typing import Literal
 
 from Bio import SeqIO
 from Bio.Align import PairwiseAligner
+from Bio.Data.CodonTable import TranslationError
 from Bio.Seq import Seq
 from Bio.SeqRecord import SeqRecord
 import numpy as np
@@ -24,15 +24,18 @@ import numpy as np
 from openplasmid.domain.chromatogram import ChromatogramTrace, PileupBaseStats
 from openplasmid.domain.primers import SavedPrimerPair
 from openplasmid.domain.sequence import SequenceRevision
-from openplasmid.io.abif import synthesizePileupChromatogram, writeAbif
-from openplasmid.io.atomic_io import (
-    checkExportDestination,
-    publishStagedExport,
-    resolveExportDestination,
-)
+from openplasmid.domain.validation import sanitizeAsciiRecordIdentifier
+from openplasmid.io.abif import synthesizePileupChromatogram
 from openplasmid.io.fastq import PHRED_OFFSET, iterFastq
-from openplasmid.io.file_sync import syncDirectory, syncFile
-from openplasmid.io.formats import readSequence, writeSequence
+from openplasmid.io.formats import readSequence
+from openplasmid.io.markdown_text import singleLineText
+from openplasmid.io.wps_exports import (
+    formatQcReportJson as formatQcReportJson,
+    formatQcReportMarkdown as formatQcReportMarkdown,
+    sanitizeWpsDeliverableStem as sanitizeWpsDeliverableStem,
+    wpsDeliverablePaths as wpsDeliverablePaths,
+    writeWholePlasmidDeliverables as writeWholePlasmidDeliverables,
+)
 from openplasmid.operations.conversion import reverseComplementBases
 from openplasmid.operations.plasmid_annotation import (
     PlasmidFeatureHit,
@@ -67,7 +70,7 @@ class PlasmidPipelineSettings:
             raise ValueError(f"Unsupported pipeline engine: {self.engine!r}.")
         if type(self.maxCoverage) is not int or not 10 <= self.maxCoverage <= 1_000:
             raise ValueError("maxCoverage must be an integer within 10–1,000.")
-        if type(self.minReadQuality) not in (int, float) or not 0.0 <= float(self.minReadQuality) <= 40.0:
+        if type(self.minReadQuality) not in (int, float) or not isfinite(self.minReadQuality) or not 0.0 <= float(self.minReadQuality) <= 40.0:
             raise ValueError("minReadQuality must lie within 0–40.")
         object.__setattr__(self, "minReadQuality", float(self.minReadQuality))
 
@@ -238,7 +241,12 @@ def _alignWindowedReadToDraft(
         if wEnd - wStart < 20:
             break
         rChunk = doubled[wStart:wEnd]
-        aln = aligner.align(rChunk, qChunk)[0]
+        alignments = aligner.align(rChunk, qChunk)
+        if not alignments:
+            qCursor = qEnd
+            rCursor += len(qChunk)
+            continue
+        aln = alignments[0]
         refBlocks, qryBlocks = aln.aligned
         if len(refBlocks) == 0:
             qCursor = qEnd
@@ -246,8 +254,8 @@ def _alignWindowedReadToDraft(
             continue
         prevRefEnd = int(refBlocks[0][0])
         prevQryEnd = int(qryBlocks[0][0])
-        for (rs, re), (qs, qe) in zip(refBlocks, qryBlocks):
-            rs, re, qs, qe = int(rs), int(re), int(qs), int(qe)
+        for (rawRs, rawRe), (rawQs, rawQe) in zip(refBlocks, qryBlocks, strict=True):
+            rs, re, qs, qe = int(rawRs), int(rawRe), int(rawQs), int(rawQe)
             if rs > prevRefEnd and qs == prevQryEnd:
                 # Pure deletion relative to draft.
                 for dPos in range(prevRefEnd, rs):
@@ -440,70 +448,209 @@ def _rotateAndOrientToReference(consensus: str, reference: SequenceRevision, *, 
 
 
 def _tryExternalFlyeConsensus(
-    fastqPath: Path, expectedLengthBp: int, *, circular: bool, timeoutSeconds: float = 300.0,
+    fastqPath: Path,
+    expectedLengthBp: int,
+    circular: bool = True,
+    *,
+    timeoutSeconds: float = 300.0,
+    isCanceled: Callable[[], bool] | None = None,
 ) -> str | None:
     """Optional external Flye assembler hook when engine='auto_external' and flye is installed."""
+    _checkCanceled(isCanceled)
     flyeExe = shutil.which("flye")
     if not flyeExe:
         return None
-    with TemporaryDirectory(prefix="openplasmid-flye-") as tmpDir:
-        outDir = Path(tmpDir) / "flye_out"
-        cmd = [
-            flyeExe, "--nano-hq", str(fastqPath), "--out-dir", str(outDir),
-            "--genome-size", f"{max(1, expectedLengthBp)}", "--plasmid", "--threads", "4",
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeoutSeconds, check=False)
-        assemblyFasta = outDir / "assembly.fasta"
-        if proc.returncode != 0 or not assemblyFasta.is_file():
-            return None
-        records = list(SeqIO.parse(assemblyFasta, "fasta"))
-        if not records:
-            return None
-        bestRec = max(records, key=lambda r: len(r.seq))
-        return str(bestRec.seq).upper()
+    try:
+        with TemporaryDirectory(prefix="openplasmid-flye-") as tmpDir:
+            outDir = Path(tmpDir) / "flye_out"
+            cmd = [
+                flyeExe, "--nano-hq", str(fastqPath), "--out-dir", str(outDir),
+                "--genome-size", f"{max(1, expectedLengthBp)}", "--threads", "4",
+            ]
+            if circular:
+                cmd.append("--plasmid")
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeoutSeconds, check=False)
+            _checkCanceled(isCanceled)
+            assemblyFasta = outDir / "assembly.fasta"
+            if proc.returncode != 0 or not assemblyFasta.is_file():
+                return None
+            records = list(SeqIO.parse(assemblyFasta, "fasta"))
+            if not records:
+                return None
+            bestRec = max(records, key=lambda r: len(r.seq))
+            return str(bestRec.seq).upper()
+    except (subprocess.TimeoutExpired, OSError, ValueError) as error:
+        logging.getLogger("openplasmid").warning("External Flye consensus skipped: %s", error)
+        return None
+
+
+def _parsePositiveIntQualifier(feat, key: str, default: int, *, validValues: tuple[int, ...] | None = None) -> int:
+    raw = next(iter(feat.qualifierValues(key)), "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    if validValues is not None and value not in validValues:
+        return default
+    return value if value >= 1 else default
 
 
 def _cdsVariantImpact(
     reference: SequenceRevision, pos0: int, kind: VariantKind, refBases: str, obsBases: str,
 ) -> str:
     """Compute human-readable CDS codon/amino-acid impact for a variant at 0-based ref coordinate pos0."""
+    seqUpper = reference.sequence.upper()
     for feat in reference.features:
         if feat.type != "CDS" or not feat.parts or not all(p.isSelectable for p in feat.parts):
             continue
-        fStart, fEnd, strand = feat.parts[0].start, feat.parts[-1].end, feat.parts[0].strand
-        if fStart is None or fEnd is None or strand not in (1, -1):
-            continue
-        if not (fStart <= pos0 < fEnd):
+        if not any(p.start is not None and p.end is not None and p.start <= pos0 < p.end for p in feat.parts):
             continue
         if kind in ("insertion", "deletion") and abs(len(obsBases) - len(refBases)) % 3 != 0:
             return f"{feat.displayLabel}: frameshift ({kind})"
         if kind == "substitution" and len(refBases) == 1 and len(obsBases) == 1:
-            cdsSeq = reference.sequence[fStart:fEnd].upper()
-            rel = pos0 - fStart
-            mutSeq = cdsSeq[:rel] + obsBases + cdsSeq[rel + 1 :]
-            if strand == -1:
-                cdsSeq = reverseComplementBases(cdsSeq, "DNA")
-                mutSeq = reverseComplementBases(mutSeq, "DNA")
-                codonIdx = (len(cdsSeq) - 1 - rel) // 3
-            else:
-                codonIdx = rel // 3
-            if codonIdx * 3 + 3 <= len(cdsSeq):
-                refCodon = cdsSeq[codonIdx * 3 : codonIdx * 3 + 3]
-                obsCodon = mutSeq[codonIdx * 3 : codonIdx * 3 + 3]
-                refAa = str(Seq(refCodon).translate())
-                obsAa = str(Seq(obsCodon).translate())
-                if refAa == obsAa:
-                    return f"{feat.displayLabel}: p.{refAa}{codonIdx + 1}= (synonymous)"
-                if obsAa == "*":
-                    return f"{feat.displayLabel}: p.{refAa}{codonIdx + 1}* (nonsense)"
-                return f"{feat.displayLabel}: p.{refAa}{codonIdx + 1}{obsAa} (missense)"
+            codingCoords: list[tuple[int, int]] = []
+            for part in feat.parts:
+                assert part.start is not None and part.end is not None
+                pStrand = part.strand if part.strand in (1, -1) else (feat.strand if feat.strand in (1, -1) else 1)
+                if pStrand == -1:
+                    codingCoords.extend((idx, -1) for idx in range(part.end - 1, part.start - 1, -1))
+                else:
+                    codingCoords.extend((idx, 1) for idx in range(part.start, part.end))
+            codonStart = _parsePositiveIntQualifier(feat, "codon_start", 1, validValues=(1, 2, 3))
+            translTable = _parsePositiveIntQualifier(feat, "transl_table", 1)
+            codingCoords = codingCoords[codonStart - 1 :]
+            cdsOffset = next((i for i, (idx, _) in enumerate(codingCoords) if idx == pos0), None)
+            if cdsOffset is not None:
+                codonIdx = cdsOffset // 3
+                if codonIdx * 3 + 3 <= len(codingCoords):
+                    refTriplet = []
+                    obsTriplet = []
+                    for offset in range(codonIdx * 3, codonIdx * 3 + 3):
+                        gIdx, pStrand = codingCoords[offset]
+                        base = seqUpper[gIdx]
+                        refTriplet.append(reverseComplementBases(base, "DNA") if pStrand == -1 else base)
+                        if offset == cdsOffset:
+                            mutBase = reverseComplementBases(obsBases.upper(), "DNA") if pStrand == -1 else obsBases.upper()
+                            obsTriplet.append(mutBase)
+                        else:
+                            obsTriplet.append(refTriplet[-1])
+                    refCodon = "".join(refTriplet)
+                    obsCodon = "".join(obsTriplet)
+                    try:
+                        refAa = str(Seq(refCodon).translate(table=translTable))
+                        obsAa = str(Seq(obsCodon).translate(table=translTable))
+                    except (TranslationError, KeyError, ValueError):
+                        refAa = str(Seq(refCodon).translate(table=1))
+                        obsAa = str(Seq(obsCodon).translate(table=1))
+                    if refAa == obsAa:
+                        return f"{feat.displayLabel}: p.{refAa}{codonIdx + 1}= (synonymous)"
+                    if obsAa == "*":
+                        return f"{feat.displayLabel}: p.{refAa}{codonIdx + 1}* (nonsense)"
+                    return f"{feat.displayLabel}: p.{refAa}{codonIdx + 1}{obsAa} (missense)"
         return f"{feat.displayLabel}: in-frame {kind}"
     for feat in reference.features:
-        if feat.parts and feat.parts[0].isSelectable and feat.parts[-1].isSelectable:
-            fStart, fEnd = feat.parts[0].start, feat.parts[-1].end
-            if fStart is not None and fEnd is not None and fStart <= pos0 < fEnd:
-                return f"{feat.displayLabel} ({feat.type})"
+        if any(p.isSelectable and p.start is not None and p.end is not None and p.start <= pos0 < p.end for p in feat.parts):
+            return f"{feat.displayLabel} ({feat.type})"
     return "Intergenic"
+
+
+def _pileupStatAt(pileup: Sequence[PileupBaseStats], index: int, positionHint: int) -> PileupBaseStats:
+    if not pileup:
+        return PileupBaseStats(
+            position=max(0, positionHint),
+            consensusBase="N",
+            countA=0,
+            countC=0,
+            countG=0,
+            countT=0,
+            phred=0,
+        )
+    clamped = max(0, min(len(pileup) - 1, index))
+    return pileup[clamped]
+
+
+def _emitUnalignedRegion(
+    variants: list[SequencingVariant],
+    reference: SequenceRevision,
+    refSeq: str,
+    consensus: str,
+    pileup: Sequence[PileupBaseStats],
+    prevRef: int,
+    rs: int,
+    prevObs: int,
+    os_: int,
+) -> None:
+    if rs <= prevRef and os_ <= prevObs:
+        return
+    rSlice = refSeq[prevRef:rs]
+    oSlice = consensus[prevObs:os_]
+    if rSlice and oSlice:
+        for k in range(min(len(rSlice), len(oSlice))):
+            if rSlice[k] != oSlice[k]:
+                st = _pileupStatAt(pileup, prevObs + k, prevObs + k)
+                af = (getattr(st, f"count{oSlice[k]}", 0) / st.acgtTotal) if st.acgtTotal else 1.0
+                variants.append(SequencingVariant(
+                    position=prevRef + k + 1,
+                    kind="substitution",
+                    referenceBases=rSlice[k],
+                    observedBases=oSlice[k],
+                    depth=st.depth,
+                    alleleFraction=af,
+                    phred=st.phred,
+                    featureImpact=_cdsVariantImpact(reference, prevRef + k, "substitution", rSlice[k], oSlice[k]),
+                ))
+        if len(rSlice) > len(oSlice):
+            delBases = rSlice[len(oSlice) :]
+            st = _pileupStatAt(pileup, prevObs + len(oSlice), prevObs + len(oSlice))
+            variants.append(SequencingVariant(
+                position=prevRef + len(oSlice) + 1,
+                kind="deletion",
+                referenceBases=delBases,
+                observedBases="-",
+                depth=st.depth,
+                alleleFraction=1.0,
+                phred=st.phred,
+                featureImpact=_cdsVariantImpact(reference, prevRef + len(oSlice), "deletion", delBases, ""),
+            ))
+        elif len(oSlice) > len(rSlice):
+            insBases = oSlice[len(rSlice) :]
+            st = _pileupStatAt(pileup, prevObs + len(rSlice), prevObs + len(rSlice))
+            variants.append(SequencingVariant(
+                position=prevRef + len(rSlice) + 1,
+                kind="insertion",
+                referenceBases="-",
+                observedBases=insBases,
+                depth=st.depth,
+                alleleFraction=1.0,
+                phred=st.phred,
+                featureImpact=_cdsVariantImpact(reference, prevRef + len(rSlice), "insertion", "", insBases),
+            ))
+    elif rSlice:
+        st = _pileupStatAt(pileup, max(0, prevObs - 1), max(0, prevObs - 1))
+        variants.append(SequencingVariant(
+            position=prevRef + 1,
+            kind="deletion",
+            referenceBases=rSlice,
+            observedBases="-",
+            depth=st.depth,
+            alleleFraction=1.0,
+            phred=st.phred,
+            featureImpact=_cdsVariantImpact(reference, prevRef, "deletion", rSlice, ""),
+        ))
+    elif oSlice:
+        st = _pileupStatAt(pileup, prevObs, prevObs)
+        variants.append(SequencingVariant(
+            position=prevRef + 1,
+            kind="insertion",
+            referenceBases="-",
+            observedBases=oSlice,
+            depth=st.depth,
+            alleleFraction=1.0,
+            phred=st.phred,
+            featureImpact=_cdsVariantImpact(reference, prevRef, "insertion", "", oSlice),
+        ))
 
 
 def _callVariantsAgainstReference(
@@ -521,83 +668,18 @@ def _callVariantsAgainstReference(
     aligner.mismatch_score = -2.0
     aligner.open_gap_score = -5.0
     aligner.extend_gap_score = -1.0
-    aln = aligner.align(refSeq, consensus)[0]
+    alignments = aligner.align(refSeq, consensus)
+    if not alignments:
+        return ()
+    aln = alignments[0]
     refBlocks, obsBlocks = aln.aligned
     variants: list[SequencingVariant] = []
 
     prevRef = 0
     prevObs = 0
-    for (rs, re), (os_, oe) in zip(refBlocks, obsBlocks):
-        rs, re, os_, oe = int(rs), int(re), int(os_), int(oe)
-        if rs > prevRef or os_ > prevObs:
-            rSlice = refSeq[prevRef:rs]
-            oSlice = consensus[prevObs:os_]
-            if rSlice and oSlice:
-                for k in range(min(len(rSlice), len(oSlice))):
-                    if rSlice[k] != oSlice[k]:
-                        pIdx = min(len(pileup) - 1, prevObs + k)
-                        st = pileup[pIdx]
-                        af = (getattr(st, f"count{oSlice[k]}", 0) / st.acgtTotal) if st.acgtTotal else 1.0
-                        variants.append(SequencingVariant(
-                            position=prevRef + k + 1,
-                            kind="substitution",
-                            referenceBases=rSlice[k],
-                            observedBases=oSlice[k],
-                            depth=st.depth,
-                            alleleFraction=af,
-                            phred=st.phred,
-                            featureImpact=_cdsVariantImpact(reference, prevRef + k, "substitution", rSlice[k], oSlice[k]),
-                        ))
-                if len(rSlice) > len(oSlice):
-                    delBases = rSlice[len(oSlice) :]
-                    st = pileup[min(len(pileup) - 1, prevObs + len(oSlice))]
-                    variants.append(SequencingVariant(
-                        position=prevRef + len(oSlice) + 1,
-                        kind="deletion",
-                        referenceBases=delBases,
-                        observedBases="-",
-                        depth=st.depth,
-                        alleleFraction=1.0,
-                        phred=st.phred,
-                        featureImpact=_cdsVariantImpact(reference, prevRef + len(oSlice), "deletion", delBases, ""),
-                    ))
-                elif len(oSlice) > len(rSlice):
-                    insBases = oSlice[len(rSlice) :]
-                    st = pileup[min(len(pileup) - 1, prevObs + len(rSlice))]
-                    variants.append(SequencingVariant(
-                        position=prevRef + len(rSlice) + 1,
-                        kind="insertion",
-                        referenceBases="-",
-                        observedBases=insBases,
-                        depth=st.depth,
-                        alleleFraction=1.0,
-                        phred=st.phred,
-                        featureImpact=_cdsVariantImpact(reference, prevRef + len(rSlice), "insertion", "", insBases),
-                    ))
-            elif rSlice:
-                st = pileup[min(len(pileup) - 1, max(0, prevObs - 1))]
-                variants.append(SequencingVariant(
-                    position=prevRef + 1,
-                    kind="deletion",
-                    referenceBases=rSlice,
-                    observedBases="-",
-                    depth=st.depth,
-                    alleleFraction=1.0,
-                    phred=st.phred,
-                    featureImpact=_cdsVariantImpact(reference, prevRef, "deletion", rSlice, ""),
-                ))
-            elif oSlice:
-                st = pileup[min(len(pileup) - 1, prevObs)]
-                variants.append(SequencingVariant(
-                    position=prevRef + 1,
-                    kind="insertion",
-                    referenceBases="-",
-                    observedBases=oSlice,
-                    depth=st.depth,
-                    alleleFraction=1.0,
-                    phred=st.phred,
-                    featureImpact=_cdsVariantImpact(reference, prevRef, "insertion", "", oSlice),
-                ))
+    for (rawRs, rawRe), (rawOs, rawOe) in zip(refBlocks, obsBlocks, strict=True):
+        rs, re, os_, oe = int(rawRs), int(rawRe), int(rawOs), int(rawOe)
+        _emitUnalignedRegion(variants, reference, refSeq, consensus, pileup, prevRef, rs, prevObs, os_)
 
         # Check substitutions inside aligned blocks.
         segLen = min(re - rs, oe - os_)
@@ -605,8 +687,7 @@ def _callVariantsAgainstReference(
             rb = refSeq[rs + k]
             ob = consensus[os_ + k]
             if rb != ob:
-                pIdx = min(len(pileup) - 1, os_ + k)
-                st = pileup[pIdx]
+                st = _pileupStatAt(pileup, os_ + k, os_ + k)
                 af = (getattr(st, f"count{ob}", 0) / st.acgtTotal) if st.acgtTotal else 1.0
                 variants.append(SequencingVariant(
                     position=rs + k + 1,
@@ -619,6 +700,12 @@ def _callVariantsAgainstReference(
                     featureImpact=_cdsVariantImpact(reference, rs + k, "substitution", rb, ob),
                 ))
         prevRef, prevObs = re, oe
+
+    # Emit any trailing 3'-terminal mismatch/indel tail after the final aligned block.
+    _emitUnalignedRegion(
+        variants, reference, refSeq, consensus, pileup,
+        prevRef, len(refSeq), prevObs, len(consensus),
+    )
 
     return tuple(variants)
 
@@ -651,6 +738,7 @@ def runWholePlasmidPipeline(
     settings: PlasmidPipelineSettings | None = None,
     savedPrimers: Sequence[SavedPrimerPair] = (),
     isCanceled: Callable[[], bool] | None = None,
+    externalAssembler: Callable[[Path, int, bool], str | None] | None = None,
 ) -> WholePlasmidRunResult:
     """Process Nanopore FASTQ reads into polished FASTA, annotated GBK, synthetic AB1, and QC report."""
     opts = settings if settings is not None else PlasmidPipelineSettings()
@@ -660,7 +748,8 @@ def runWholePlasmidPipeline(
         if rawStem.lower().endswith(suffix):
             rawStem = rawStem[: -len(suffix)]
             break
-    sampleName = opts.sampleName.strip() or rawStem or "plasmid_consensus"
+    rawSample = singleLineText(opts.sampleName).strip()
+    sampleName = rawSample or singleLineText(rawStem).strip() or "plasmid_consensus"
     circular = opts.topology == "circular"
 
     # 1. Stream FASTQ reads and compute per-read mean Phred & length.
@@ -691,17 +780,15 @@ def runWholePlasmidPipeline(
     engineUsed = "OpenPlasmid Built-in Offline Polisher"
     draftSeq: str | None = None
     if opts.engine == "auto_external":
-        draftSeq = _tryExternalFlyeConsensus(sourcePath, modalLen, circular=circular)
+        if externalAssembler is not None:
+            draftSeq = externalAssembler(sourcePath, modalLen, circular)
+        else:
+            draftSeq = _tryExternalFlyeConsensus(sourcePath, modalLen, circular, isCanceled=isCanceled)
         if draftSeq is not None:
             engineUsed = "Flye + OpenPlasmid Circular Pileup"
     if draftSeq is None:
-        if reference is not None and 0.80 * len(reference) <= modalLen <= 1.20 * len(reference):
-            # Start from highest-Q modal read (still strictly read-derived, never copying reference bases blindly!).
-            seedRead = selectedReads[0]
-            draftSeq = _trimCircularSelfOverlap(seedRead, modalLen) if circular else seedRead
-        else:
-            seedRead = selectedReads[0]
-            draftSeq = _trimCircularSelfOverlap(seedRead, modalLen) if circular else seedRead
+        seedRead = selectedReads[0]
+        draftSeq = _trimCircularSelfOverlap(seedRead, modalLen) if circular else seedRead
 
     # 3. Iterative multi-pass circular pileup polishing (fixes indels + substitutions from raw Nanopore reads).
     polished1, _, _ = _polishConsensusPass(
@@ -724,7 +811,7 @@ def runWholePlasmidPipeline(
 
     consensusRec = SeqRecord(
         Seq(finalConsensus),
-        id=sampleName[:24] or "consensus",
+        id=sanitizeAsciiRecordIdentifier(sampleName, "consensus", maxLength=24),
         name=sampleName,
         description=f"Whole-plasmid consensus ({len(finalConsensus):,} bp, {opts.topology})",
         annotations={"molecule_type": "DNA", "topology": opts.topology},
@@ -807,142 +894,6 @@ def runWholePlasmidPipeline(
         qcReport=qc,
         annotationHits=annResult.hits,
     )
-
-
-def formatQcReportJson(report: SequencingQcReport) -> str:
-    """Serialize SequencingQcReport to formatted JSON."""
-    payload = {
-        "schema_version": 1,
-        "sample_name": report.sampleName,
-        "source_file": report.sourcePath.name,
-        "engine": report.engineUsed,
-        "status": report.status,
-        "topology": report.topology,
-        "plasmid_length_bp": report.plasmidLengthBp,
-        "raw_read_count": report.rawReadCount,
-        "filtered_read_count": report.filteredReadCount,
-        "mapped_read_count": report.mappedReadCount,
-        "estimated_modal_length_bp": report.estimatedModalLengthBp,
-        "mean_coverage": round(report.meanCoverage, 2),
-        "min_coverage": report.minCoverage,
-        "p10_coverage": round(report.p10Coverage, 2),
-        "mean_phred": round(report.meanPhred, 2),
-        "low_quality_positions": list(report.lowQualityPositions),
-        "mixed_peak_positions": list(report.mixedPeakPositions),
-        "homopolymer_alert_positions": list(report.homopolymerAlertPositions),
-        "reference_name": report.referenceName,
-        "variants": [
-            {
-                "position": v.position,
-                "kind": v.kind,
-                "reference": v.referenceBases,
-                "observed": v.observedBases,
-                "depth": v.depth,
-                "allele_fraction": round(v.alleleFraction, 4),
-                "phred": v.phred,
-                "feature_impact": v.featureImpact,
-            }
-            for v in report.variants
-        ],
-        "warnings": list(report.warnings),
-    }
-    return json.dumps(payload, indent=2, allow_nan=False) + "\n"
-
-
-def formatQcReportMarkdown(report: SequencingQcReport) -> str:
-    """Render SequencingQcReport as a clean Markdown summary."""
-    lines = [
-        f"# Whole-Plasmid Sequencing QC — {report.sampleName}",
-        "",
-        f"- **Status**: `{report.status}`",
-        f"- **Engine**: {report.engineUsed}",
-        f"- **Consensus length**: {report.plasmidLengthBp:,} bp ({report.topology})",
-        f"- **Reads**: {report.rawReadCount:,} raw · {report.filteredReadCount:,} filtered · {report.mappedReadCount:,} mapped",
-        f"- **Coverage depth**: mean {report.meanCoverage:.1f}× · P10 {report.p10Coverage:.1f}× · min {report.minCoverage}×",
-        f"- **Mean Phred quality**: Q{report.meanPhred:.1f}",
-        f"- **Mixed-peak loci (>=10% minor allele)**: {len(report.mixedPeakPositions)}",
-        f"- **Low-quality loci (Q < 20)**: {len(report.lowQualityPositions)}",
-    ]
-    if report.referenceName:
-        lines.append(f"- **Expected reference**: {report.referenceName}")
-    lines.append("")
-    if report.variants:
-        lines.extend([
-            "## Variants vs. Reference",
-            "",
-            "| Position | Kind | Ref | Obs | Depth | Allele Freq | Phred | Impact |",
-            "| ---: | --- | --- | --- | ---: | ---: | ---: | --- |",
-        ])
-        for v in report.variants:
-            lines.append(
-                f"| {v.position:,} | {v.kind} | `{v.referenceBases}` | `{v.observedBases}` "
-                f"| {v.depth}× | {v.alleleFraction:.1%} | Q{v.phred} | {v.featureImpact} |"
-            )
-        lines.append("")
-    elif report.referenceName:
-        lines.extend(["## Variants vs. Reference", "", "No mismatches or indels detected (100% match).", ""])
-    if report.warnings:
-        lines.extend(["## QC Warnings", ""])
-        lines.extend(f"- {w}" for w in report.warnings)
-        lines.append("")
-    return "\n".join(lines)
-
-
-def _atomicWriteText(destination: Path, text: str, *, protectedPaths: Sequence[Path]) -> Path:
-    resolved = resolveExportDestination(destination)
-    checkExportDestination(resolved, protectedPaths)
-    payload = text.encode("utf-8")
-    with TemporaryDirectory(
-        prefix=".openplasmid-wps-", dir=resolved.parent, ignore_cleanup_errors=(sys.platform == "win32"),
-    ) as tmpDir:
-        staged = Path(tmpDir) / resolved.name
-        with staged.open("xb") as handle:
-            handle.write(payload)
-            syncFile(handle)
-        publishStagedExport(staged, resolved, None, requireAtomic=True)
-    syncDirectory(resolved.parent)
-    return resolved
-
-
-def writeWholePlasmidDeliverables(
-    result: WholePlasmidRunResult,
-    outputDirectory: str | Path,
-    *,
-    stem: str | None = None,
-    protectedPaths: Iterable[str | Path] = (),
-) -> dict[str, Path]:
-    """Atomically write .fasta, .gbk, .ab1, _qc.json, and _qc.md deliverables to outputDirectory."""
-    outDir = Path(outputDirectory).resolve()
-    outDir.mkdir(parents=True, exist_ok=True)
-    baseStem = stem or "".join(
-        ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in result.qcReport.sampleName
-    ).strip("_") or "plasmid_consensus"
-    protected = (result.qcReport.sourcePath, *(Path(p) for p in protectedPaths))
-
-    fastaPath = outDir / f"{baseStem}.fasta"
-    gbkPath = outDir / f"{baseStem}.gbk"
-    ab1Path = outDir / f"{baseStem}.ab1"
-    jsonPath = outDir / f"{baseStem}_qc.json"
-    mdPath = outDir / f"{baseStem}_qc.md"
-
-    writeSequence(
-        result.consensusRevision, fastaPath, formatName="fasta",
-        protectedPaths=protected, confirm=lambda _report: True,
-    )
-    writeSequence(
-        result.annotatedRevision, gbkPath, formatName="genbank",
-        protectedPaths=protected, confirm=lambda _report: True,
-    )
-    writeAbif(result.chromatogram, ab1Path, protectedPaths=protected)
-    _atomicWriteText(jsonPath, formatQcReportJson(result.qcReport), protectedPaths=protected)
-    _atomicWriteText(mdPath, formatQcReportMarkdown(result.qcReport), protectedPaths=protected)
-    return {
-        "fasta": fastaPath,
-        "gbk": gbkPath,
-        "ab1": ab1Path,
-        "qc_json": jsonPath,
-        "qc_md": mdPath,
-    }
 
 
 def main(argv: Sequence[str] | None = None) -> int:

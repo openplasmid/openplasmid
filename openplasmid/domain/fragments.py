@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 import json
 from uuid import NAMESPACE_URL, uuid5
 
@@ -255,7 +256,7 @@ def _supportedBoundaries(
         raise UnsupportedFragmentGeometry(
             f"Digest exceeds the {MAX_DIGEST_FRAGMENTS:,}-fragment limit."
         )
-    for (left, _), (right, _) in zip(boundaries, boundaries[1:]):
+    for (left, _), (right, _) in pairwise(boundaries):
         if max(left) >= min(right):
             raise UnsupportedFragmentGeometry(
                 "Overlapping strand cuts or a terminal cut leave a product without paired bases."
@@ -273,6 +274,24 @@ def validateDigestFragmentGeometry(
     uses only the template topology and strand spans.
     """
     _supportedBoundaries(template, _digestSourceGeometry(template), cuts)
+
+
+def digestFragmentLengths(
+    template: SequenceRevision, cuts: tuple[tuple[int, int], ...],
+) -> tuple[int, ...]:
+    """Return ordered linear fragment reference lengths for distinct paired breaks.
+
+    Matches :func:`buildDigestFragments` fragment lengths (including staggered overhangs)
+    without constructing ``SeqRecord`` objects or projecting annotations.
+    """
+    sourceGeometry = _digestSourceGeometry(template)
+    boundaries = _supportedBoundaries(template, sourceGeometry, cuts)
+    if not cuts:
+        return (len(template),)
+    return tuple(
+        max(forwardEnd, reverseEnd) - min(forwardStart, reverseStart)
+        for ((forwardStart, reverseStart), _), ((forwardEnd, reverseEnd), _) in pairwise(boundaries)
+    )
 
 
 def _indexTemplateFeatures(
@@ -375,7 +394,7 @@ def buildDigestFragments(
 
     featureIndex = _indexTemplateFeatures(template, source)
     products = []
-    for ordinal, (left, right) in enumerate(zip(boundaries, boundaries[1:]), start=1):
+    for ordinal, (left, right) in enumerate(pairwise(boundaries), start=1):
         if ordinal % 32 == 1 and isCanceled is not None and isCanceled():
             raise cancelError("Restriction digest canceled.")
         (forwardStart, reverseStart), leftIsCut = left

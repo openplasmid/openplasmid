@@ -12,6 +12,7 @@ from openplasmid.io.history_report import (
     HistoryReportRepository,
     exportVerifiedHistoryArtifact,
 )
+from openplasmid.io.markdown_text import markdownCodeSpan, markdownInline, markdownTableCell
 from openplasmid.operations.history import (
     HistoryInput,
     HistoryNode,
@@ -25,7 +26,7 @@ from openplasmid.operations.history import (
 
 
 def _escapeCell(value: str) -> str:
-    return value.replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+    return markdownTableCell(value)
 
 
 def _formatMoleculeLabel(revision: SequenceRevision) -> str:
@@ -46,11 +47,11 @@ def _formatHeader(root: HistoryNode) -> list[str]:
     if partialCount:
         featureSummary += f" ({partialCount:,} partial)"
     lines = [
-        f"# Cloning Summary: {revision.name}",
+        f"# Cloning Summary: {markdownInline(revision.name)}",
         "",
         f"- **Length**: {len(revision):,} {unit}",
         f"- **Topology**: {topology}",
-        f"- **Molecule type**: {_formatMoleculeLabel(revision)}",
+        f"- **Molecule type**: {markdownInline(_formatMoleculeLabel(revision))}",
         f"- **Content SHA-256**: `{revision.contentDigest[:12]}`",
         f"- **Features**: {featureSummary}",
     ]
@@ -102,8 +103,8 @@ def _formatDigestStep(
         else settingsMap.get("Right end")
     )
     lines = [
-        f"- **Enzymes**: {enzymes} ({cutLabel})",
-        f"- **Template**: {templateLabel}",
+        f"- **Enzymes**: {markdownInline(enzymes)} ({cutLabel})",
+        f"- **Template**: {markdownInline(templateLabel)}",
     ]
     if leftEnd is not None or rightEnd is not None:
         lines.append(
@@ -131,8 +132,8 @@ def _formatPcrStep(
         templateLabel += f" ({len(templateRev):,} {sequenceUnit(templateRev)})"
     endMode = settingsMap.get("End mode", "uncharacterized")
     lines = [
-        f"- **Template**: {templateLabel}",
-        f"- **Product**: {len(rev):,} {unit} (end mode: {endMode})",
+        f"- **Template**: {markdownInline(templateLabel)}",
+        f"- **Product**: {len(rev):,} {unit} (end mode: {markdownInline(endMode)})",
     ]
     extraConditions: list[str] = []
     if maxMismatches := settingsMap.get("Max mismatches"):
@@ -149,11 +150,11 @@ def _formatPcrStep(
         primer = next((item for item in node.inputs if item.role == role), None)
         if primer is None:
             continue
-        seqText = f"`5′-{primer.primerSequence}-3′`" if primer.primerSequence else "—"
+        seqText = markdownCodeSpan(f"5′-{primer.primerSequence}-3′") if primer.primerSequence else "—"
         lenText = f"{len(primer.primerSequence):,} nt" if primer.primerSequence else "—"
         endStatus = formatFivePrimeStatus(primer.primerFivePrimePhosphate)
         lines.append(
-            f"- **{label}**: {primer.sourceName} ({lenText}) · {seqText} · "
+            f"- **{label}**: {markdownInline(primer.sourceName)} ({lenText}) · {seqText} · "
             f"5′ tail: {primer.primerTailLength:,} nt · {endStatus}"
         )
     return lines
@@ -206,7 +207,7 @@ def _formatAssemblyStep(
             sourceRev = byRevision[item.sourceRevisionId].revision
             sizeNote = f" ({len(sourceRev):,} {sequenceUnit(sourceRev)})"
         lines.append(
-            f"  {idx + 1}. {roleLabel}: {item.sourceName}{sizeNote} — {_inputOrientationLabel(item)}"
+            f"  {idx + 1}. {roleLabel}: {markdownInline(item.sourceName)}{sizeNote} — {_inputOrientationLabel(item)}"
         )
     if node.junctions:
         occNames = {
@@ -260,9 +261,9 @@ def _formatAnnotationStep(node: HistoryNode) -> list[str]:
         "Renamed" if node.operation == "name" else "Annotations edited"
     )
     parent = next((item for item in node.inputs if item.role == "parent"), None)
-    lines = [f"- **Change**: {summary}"]
+    lines = [f"- **Change**: {markdownInline(summary)}"]
     if parent is not None:
-        lines.append(f"- **Previous revision**: {parent.sourceName}")
+        lines.append(f"- **Previous revision**: {markdownInline(parent.sourceName)}")
     return lines
 
 
@@ -288,7 +289,7 @@ def _formatConstructionSteps(
         title = opTitles.get(node.operation or "", "Operation")
         topo = rev.topology or "unspecified"
         lines.append(
-            f"### {index}. {title}: {rev.name} ({len(rev):,} {sequenceUnit(rev)}, {topo})"
+            f"### {index}. {title}: {markdownInline(rev.name)} ({len(rev):,} {sequenceUnit(rev)}, {topo})"
         )
         lines.append("")
         settingsMap = dict(node.settings)
@@ -302,10 +303,10 @@ def _formatConstructionSteps(
             lines.extend(_formatAnnotationStep(node))
         else:
             if node.operationSummary:
-                lines.append(f"- **Summary**: {node.operationSummary}")
+                lines.append(f"- **Summary**: {markdownInline(node.operationSummary)}")
         if node.notes:
             for note in node.notes:
-                lines.append(f"- **Note**: {note}")
+                lines.append(f"- **Note**: {markdownInline(note)}")
         lines.append("")
     if lines and lines[-1] == "":
         lines.pop()
@@ -331,7 +332,7 @@ def _formatPrimersUsed(history: RecordedHistory) -> list[str]:
             if key in seen:
                 continue
             seen.add(key)
-            seqCell = f"`{item.primerSequence}`" if item.primerSequence else "—"
+            seqCell = markdownCodeSpan(item.primerSequence, inTable=True) if item.primerSequence else "—"
             lenCell = f"{len(item.primerSequence):,} nt" if item.primerSequence else "—"
             endCell = formatFivePrimeStatus(item.primerFivePrimePhosphate)
             rows.append(
@@ -368,7 +369,10 @@ def _formatIntegrityAndNotes(
         return lines
     lines.append(f"- **Evidence gaps**: {len(gaps)}")
     for node in gaps:
-        lines.append(f"- **Gap ({node.status}) — {node.revision.name}**: {node.detail}")
+        lines.append(
+            f"- **Gap ({markdownInline(node.status)}) — {markdownInline(node.revision.name)}**: "
+            f"{markdownInline(node.detail)}"
+        )
     if declaredCount:
         unit = "revision" if declaredCount == 1 else "revisions"
         lines.append(
@@ -376,7 +380,7 @@ def _formatIntegrityAndNotes(
             "(recorded separately from verified construction steps)."
         )
     for name, note in unrecordedNotes:
-        lines.append(f"- **Note ({name})**: {note}")
+        lines.append(f"- **Note ({markdownInline(name)})**: {markdownInline(note)}")
     return lines
 
 

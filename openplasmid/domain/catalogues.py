@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from math import isfinite
 from typing import Literal, Protocol
 
-from openplasmid.domain.validation import isSha256Hex, isValidIdentity
+from openplasmid.domain.validation import isSha256Hex, isValidIdentity, isValidSpan
 
 
 DEFAULT_LADDER_ID = "psu-1kb-extended"
@@ -240,6 +240,16 @@ class FeatureHit:
     record: FeatureRecord
     segments: tuple[tuple[int, int], ...]
     strand: MatchStrand
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.segments) is not tuple
+            or not self.segments
+            or any(not isValidSpan(segment) for segment in self.segments)
+        ):
+            raise ValueError("FeatureHit requires at least one valid half-open segment.")
+        if self.strand is not None and (type(self.strand) is not int or self.strand not in (1, -1)):
+            raise ValueError("FeatureHit strand must be 1, -1, or None.")
 
     @property
     def start0(self) -> int:

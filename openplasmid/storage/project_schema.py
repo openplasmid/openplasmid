@@ -7,7 +7,8 @@ DATABASE_FILENAME = "project.sqlite3"
 APPLICATION_ID = 0x5647454E  # VGEN
 PROJECT_TABLE_VERSION = 9
 GIBSON_SCHEMA_VERSION = 14
-SCHEMA_VERSION = GIBSON_SCHEMA_VERSION
+GIBSON_DESIGN_SCHEMA_VERSION = 15
+SCHEMA_VERSION = GIBSON_DESIGN_SCHEMA_VERSION
 READABLE_SCHEMA_VERSIONS = tuple(range(1, SCHEMA_VERSION + 1))
 
 PREFERRED_NAME_COLUMN = (
@@ -310,6 +311,17 @@ GIBSON_SCHEMA = (
 )
 
 
+GIBSON_DESIGN_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS gibson_designs (
+        design_id TEXT PRIMARY KEY NOT NULL,
+        product_revision_id TEXT NOT NULL UNIQUE REFERENCES named_records(revision_id),
+        construct_name TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+    )""",
+)
+
+
 def createProjectSchemaScript() -> str:
     """Return the complete transactional DDL script for a fresh project database."""
     runSchema = ";".join(
@@ -331,7 +343,9 @@ def upgradeProjectSchema(
     errorType: type[ValueError] = ValueError,
 ) -> None:
     """Upgrade an older project schema up to PROJECT_TABLE_VERSION inside a write transaction."""
-    if version == 1:
+    if not 1 <= version <= SCHEMA_VERSION:
+        raise errorType(f"Unsupported project schema version {version}.")
+    if version < 2:
         connection.execute(f"ALTER TABLE records ADD COLUMN {PREFERRED_NAME_COLUMN}")
         if connection.execute("PRAGMA integrity_check('records')").fetchone()[0] != "ok":
             raise errorType("Could not validate the upgraded project records.")
@@ -345,7 +359,7 @@ def upgradeProjectSchema(
         for statement in PCR_SCHEMA:
             connection.execute(statement)
     if version < 6:
-        featureColumns = {row["name"] for row in connection.execute(
+        featureColumns = {row[1] for row in connection.execute(
             "PRAGMA table_info(revision_features)",
         )}
         if "annotation_payload" not in featureColumns:

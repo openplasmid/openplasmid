@@ -272,9 +272,13 @@ def _mapLegend(
     entries = tuple(entry for group in locationGroups for entry in group)
     markers, used = _locationTags(scene, entries, y) if entries else ([], 0)
     y += used
+    if not groups:
+        return [], y
     available = _WIDTH - 2 * _INSET
-    widths = (190, available - 190) if len(groups) == 2 and groups[0][0].kind == "cut" else (
-        (available / len(groups),) * len(groups)
+    widths = (
+        (190, available - 190)
+        if len(groups) == 2 and groups[0] and groups[0][0].kind == "cut"
+        else (available / len(groups),) * len(groups)
     )
     x = _INSET
     for width, group in zip(widths, visibleGroups, strict=True):
@@ -313,8 +317,11 @@ def _missingCutMarks(scene: MapScene, run: RestrictionDigest) -> list[str]:
             circular = scene.circularLayout
             if circular is not None:
                 angle = circular.angleForBoundary(boundary)
-                x, y = circular.cx + circular.backboneRadius * cos(angle), circular.cy + circular.backboneRadius * sin(angle)
-                xEnd, yEnd = x + 7 * direction * cos(angle), y + 7 * direction * sin(angle)
+                radius = circular.backboneRadius
+                x = circular.cx + (radius + direction) * cos(angle)
+                y = circular.cy + (radius + direction) * sin(angle)
+                xEnd = circular.cx + (radius + 7 * direction) * cos(angle)
+                yEnd = circular.cy + (radius + 7 * direction) * sin(angle)
             else:
                 geometry = scene.linearGeometry
                 assert geometry is not None
@@ -482,7 +489,7 @@ def gibsonDesignMapSvg(result: GibsonDesignResult) -> str:
             )
             parts.append(_spanKey(
                 f"P{index + 1}", f"{role} · {item.label}", "part",
-                _TRACK_COLORS[index % len(_TRACK_COLORS)], (span,),
+                colors.PART_PROVENANCE_COLORS[index % len(colors.PART_PROVENANCE_COLORS)], (span,),
             ))
     if not parts:
         return constructMapSvg(result.product, compact=True)
@@ -821,6 +828,7 @@ def _gelSvg(
     if marker.profile is not None:
         notes.extend(marker.profile.attributions)
     groups = (_GelColumn("DNA ladder", layout.marker.bands), *columns)
+    width = max(_WIDTH, 55 + _INSET + len(groups) * 124)
     if any(band.outsideMarkerRange for group in groups for band in group.bands):
         notes.append("* Band size outside marker range.")
     for column in columns:
@@ -830,7 +838,7 @@ def _gelSvg(
         notes.append("Selected band sizes are labeled. All sample sizes are listed in the report.")
     lines = [
         line for note in notes
-        for line in fitSvgLines(note, _WIDTH - 2 * _INSET - 3, 8, bold=False, maxLines=2)
+        for line in fitSvgLines(note, width - 2 * _INSET - 3, 8, bold=False, maxLines=2)
     ]
     shownLines = lines[:11]
     if len(shownLines) < len(lines):
@@ -838,8 +846,8 @@ def _gelSvg(
     top = 45
     plotHeight = min(292, max(170, 10 * (maximumBands - 1)))
     bottom = top + plotHeight
-    shapes = svgStart(_WIDTH, bottom + 27 + 11 * len(shownLines), "Predicted agarose gel")
-    plotLeft, plotRight = 55, _WIDTH - _INSET
+    shapes = svgStart(width, bottom + 27 + 11 * len(shownLines), "Predicted agarose gel")
+    plotLeft, plotRight = 55, width - _INSET
     shapes.append(_rect(plotLeft, top - 6, plotRight - plotLeft, plotHeight + 12,
                         colors.INSPECTOR, stroke=colors.LINE, radius=4))
     shapes.append(_text("bp", 47, 26, size=9, bold=True, anchor="end"))
@@ -940,8 +948,8 @@ def gibsonDesignGelSvg(result: GibsonDesignResult, marker: GelMarker, settings: 
     )
     layout = buildGelLayout(GelState(marker, settings, (*dsLanes, productLane)))
     columns = []
-    if len(dsLanes) <= 4:
-        for title, laneLayout in zip(laneTitles, layout.lanes[:-1]):
+    if len(dsLanes) <= 10:
+        for title, laneLayout in zip(laneTitles, layout.lanes[:-1], strict=True):
             columns.append(_GelColumn(title, laneLayout.bands, _gelNotes(laneLayout.placements)))
     elif dsLanes:
         partLayouts = layout.lanes[:-1]
@@ -953,6 +961,31 @@ def gibsonDesignGelSvg(result: GibsonDesignResult, marker: GelMarker, settings: 
     productLayout = layout.lanes[-1]
     columns.append(_GelColumn("Assembled construct", productLayout.bands, _gelNotes(productLayout.placements)))
     return _gelSvg(layout, tuple(columns), circularReference=circular)
+
+
+def gibsonDiagnosticGelSvg(
+    productDigest: RestrictionDigest,
+    referenceDigest: RestrictionDigest | None,
+    marker: GelMarker,
+    settings: GelSettings,
+    *,
+    productLabel: str = "Construct",
+    referenceLabel: str = "Vector",
+) -> str:
+    """Render a side-by-side diagnostic restriction digest verification gel."""
+    lanes = []
+    titles = []
+    if referenceDigest is not None:
+        lanes.append(digestLane(referenceDigest.template, referenceDigest, label=referenceLabel))
+        titles.append(f"Ref: {referenceLabel[:14]}")
+    lanes.append(digestLane(productDigest.template, productDigest, label=productLabel))
+    titles.append(f"New: {productLabel[:14]}")
+    layout = buildGelLayout(GelState(marker, settings, tuple(lanes)))
+    columns = tuple(
+        _GelColumn(title, laneLayout.bands, _gelNotes(laneLayout.placements))
+        for title, laneLayout in zip(titles, layout.lanes, strict=True)
+    )
+    return _gelSvg(layout, columns, circularReference=False)
 
 
 @dataclass(frozen=True, slots=True)

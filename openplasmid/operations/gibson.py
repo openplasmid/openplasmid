@@ -29,21 +29,32 @@ from openplasmid.domain.primers import (
     recommendedAnnealingC,
 )
 from openplasmid.domain.sequence import SequenceRevision
-from openplasmid.domain.validation import DEFINITE_DNA_BASES, isValidIdentity
+from openplasmid.domain.validation import (
+    DEFINITE_DNA_BASES,
+    isValidIdentity,
+    sanitizeAsciiRecordIdentifier,
+)
 from openplasmid.operations.conversion import reverseComplementBases
+from openplasmid.operations.frame_check import (
+    JunctionFrameStatus,
+    checkJunctionReadingFrame,
+    extractCircularSlice as _extractCircularSlice,
+)
 from openplasmid.operations.gibson_stoichiometry import (
     GibsonKit,
     GibsonPartMode,
     GibsonPartRole,
 )
-from openplasmid.operations.pcr import PcrSettings, previewPrimerBindings
+from openplasmid.operations.pcr import PcrSettings, findNearMatchOffTargetSites, previewPrimerBindings
 from openplasmid.operations.primer_structures import (
     ISOTHERMAL_GIBSON_CHEMISTRY,
     NEB_OVERLAP_REFERENCE_CHEMISTRY,
+    SANGER_SEQUENCING_CHEMISTRY,
     assessIsothermalCrossHybridization,
     assessIsothermalHairpin,
     assessIsothermalOverlap,
     assessPrimerStructures,
+    assessSinglePrimerStructures,
     estimateFullPrimerMelting,
     estimatePrimerMelting,
 )
@@ -56,6 +67,19 @@ GibsonTargetTopology = Literal["circular", "linear"]
 GibsonOrientation = Literal["forward", "reverse"]
 GibsonJunctionStatus = Literal["compatible", "incompatible"]
 GibsonAssemblyStatus = Literal["completed", "incompatible", "incomplete"]
+
+
+def sanitizeGibsonDisplayName(raw: str, fallback: str = "Gibson construct") -> str:
+    """Collapse control, NUL, and newline characters from display labels and construct names."""
+    cleaned = " ".join(str(raw or "").replace("\x00", "").split())
+    return cleaned or fallback
+
+
+def sanitizeGibsonIdentifier(raw: str, fallback: str = "Gibson_construct", *, maxLength: int = 24) -> str:
+    """Normalize a label or construct name into a GenBank-safe ASCII record identifier."""
+    return sanitizeAsciiRecordIdentifier(raw, fallback, maxLength=maxLength)
+
+
 GibsonOligoRole = Literal[
     "forward_primer",
     "reverse_primer",
@@ -63,7 +87,7 @@ GibsonOligoRole = Literal[
     "dsdna_synthesis",
     "sanger_verification",
 ]
-GibsonFrameStatus = Literal["none", "in_frame", "frameshift", "internal_stop"]
+GibsonFrameStatus = JunctionFrameStatus
 
 GIBSON_ENGINE_VERSION = 1
 MIN_EXISTING_OVERLAP_BP = 15
@@ -106,17 +130,6 @@ def _extractSpan(sequence: str, start: int, end: int, *, circular: bool) -> str:
     if start < end:
         return sequence[start:end]
     return sequence[start:] + sequence[:end]
-
-
-def _extractCircularSlice(sequence: str, start: int, length: int) -> str:
-    total = len(sequence)
-    if total == 0 or length <= 0:
-        return ""
-    start %= total
-    if start + length <= total:
-        return sequence[start : start + length]
-    first = sequence[start:]
-    return first + sequence[: length - len(first)]
 
 
 def _purificationTier(lengthNt: int, *, isDsDna: bool = False) -> str:
@@ -162,8 +175,12 @@ class GibsonPartSpec:
     bridgePayload: str = ""
 
     def __post_init__(self) -> None:
-        if not isValidIdentity(self.partId) or not isValidIdentity(self.label):
+        if not isValidIdentity(self.partId) or not isinstance(self.label, str):
             raise ValueError("A Gibson part requires nonblank partId and label.")
+        cleanLabel = " ".join(self.label.replace("\x00", "").split())
+        if not cleanLabel:
+            raise ValueError("A Gibson part requires nonblank partId and label.")
+        object.__setattr__(self, "label", cleanLabel)
         if self.role not in ("backbone", "insert"):
             raise ValueError(f"Unsupported Gibson part role: {self.role!r}.")
         if self.mode not in ("digest", "pcr", "dsdna_fragment", "ssdna_bridge"):
@@ -256,10 +273,12 @@ class GibsonOligoOrderItem:
 
     def toPrimerRevision(self) -> PrimerRevision:
         """Convert a PCR or Sanger primer item into an immutable PrimerRevision."""
+        hasDegenerate = bool(set(self.sequence.upper()) - DEFINITE_DNA_BASES)
         return PrimerRevision(
             name=self.name,
             sequence=self.sequence,
             tailLength=len(self.tailSequence),
+            allowDegenerate=hasDegenerate,
         )
 
 
@@ -353,6 +372,8 @@ class _ResolvedCore:
     rightEndKind: str = "blunt"
     digestEnzymes: tuple[str, ...] = ()
     digestFragmentCount: int = 0
+    leftFivePrimeOverhangBp: int = 0
+    rightFivePrimeOverhangBp: int = 0
     needsDpnI: bool = False
     sourceSpanSummary: str = ""
     warnings: list[str] | None = None
@@ -365,20 +386,35 @@ def _growHomologyArm(
     minOverlap: int,
     maxOverlap: int,
     targetTmC: float,
+    chewBackBp: int = 0,
 ) -> str:
-    """Grow a homology arm from the junction boundary until length and overlap Tm targets are met."""
+    """Grow a homology arm from the junction boundary, compensating for 5' restriction chew-back."""
     if not bases5to3:
         return ""
-    limit = min(maxOverlap, len(bases5to3))
-    startLen = min(minOverlap, limit)
-    chosen = bases5to3[-startLen:] if fromEnd else bases5to3[:startLen]
-    for size in range(startLen, limit + 1):
+    chew = max(0, chewBackBp)
+    if chew >= len(bases5to3):
+        return bases5to3
+    effectiveLimit = min(maxOverlap + chew, len(bases5to3))
+    effectiveStart = min(minOverlap + chew, effectiveLimit)
+    chosen = bases5to3[-effectiveStart:] if fromEnd else bases5to3[:effectiveStart]
+    for size in range(effectiveStart, effectiveLimit + 1):
         cand = bases5to3[-size:] if fromEnd else bases5to3[:size]
-        metrics = assessIsothermalOverlap(cand)
+        # Score annealing on the physically surviving paired duplex bases (excluding T5-chewed 5' overhang).
+        pairedCand = (cand[:-chew] if fromEnd else cand[chew:]) if chew > 0 else cand
+        metrics = assessIsothermalOverlap(pairedCand if len(pairedCand) >= 2 else cand)
         chosen = cand
         if metrics.standardTmC is not None and metrics.standardTmC >= targetTmC:
             break
     return chosen
+
+
+def _splitSpacerArms(spacer: str, minOverlap: int) -> tuple[str, str]:
+    """Split a long spacer (>= minOverlap) across opposing PCR tails so they share a ~22 bp overlap."""
+    targetCentral = min(len(spacer), max(minOverlap, 22))
+    offset = (len(spacer) - targetCentral) // 2
+    rightTailOfLeftPart = spacer[: offset + targetCentral]
+    leftTailOfRightPart = spacer[offset:]
+    return rightTailOfLeftPart, leftTailOfRightPart
 
 
 def _growSplitOverlap(
@@ -430,6 +466,7 @@ def _pickBindingCore(
     template: SequenceRevision | None,
     minLen: int = 18,
     maxLen: int = 30,
+    isCanceled: Callable[[], bool] | None = None,
 ) -> tuple[str, float, float | None, tuple[str, ...]]:
     """Select an optimal 3′ annealing core (18–30 nt) while screening full tailed primer structures."""
     targetTm = 63.0 if chemistry.polymerasePreset == "neb_q5" else 60.0
@@ -438,6 +475,8 @@ def _pickBindingCore(
     best: tuple[float, str, float, float | None, tuple[str, ...]] | None = None
 
     for length in range(minAllowed, maxAllowed + 1):
+        if isCanceled is not None and isCanceled():
+            break
         core = reverseComplementBases(coreRegion[-length:], "DNA") if isReverse else coreRegion[:length]
         if set(core) - DEFINITE_DNA_BASES:
             continue
@@ -467,14 +506,8 @@ def _pickBindingCore(
         if entry.hasThreePrimeGcClamp:
             penalty -= 1.0
 
-        # Screen full tailed primer (5′ overlap + 3′ core) for hairpins & 3′ extendable self-dimers.
-        dummy = PrimerEntry("Forward" if isReverse else "Reverse", "ACGTACGTACGTACGTAC", "")
-        checks = assessPrimerStructures(
-            dummy if isReverse else entry,
-            entry if isReverse else dummy,
-            chemistry,
-        )
-        hp, sd = (checks[2], checks[3]) if isReverse else (checks[0], checks[1])
+        # Screen single tailed primer (5′ overlap + 3′ core) without wasted dummy partner checks.
+        hp, sd = assessSinglePrimerStructures(entry, chemistry)
         if hp.predicted:
             penalty += 8.0
             warnings.append(f"Full primer hairpin ({hp.tmC:.1f} °C).")
@@ -486,7 +519,15 @@ def _pickBindingCore(
 
         if template is not None:
             rev = PrimerRevision("Core", core)
-            preview = previewPrimerBindings(template, rev, PcrSettings(chemistry=chemistry))
+            preview = previewPrimerBindings(
+                template,
+                rev,
+                PcrSettings(
+                    chemistry=chemistry,
+                    allowStickyTemplate=(template.duplexGeometry is not None),
+                    maxTemplateBp=min(8_000_000, max(1_000_000, len(template))),
+                ),
+            )
             if len(preview.sites) > 1:
                 penalty += 20.0 * (len(preview.sites) - 1)
                 warnings.append(f"3′ annealing core binds {len(preview.sites)} exact sites on template.")
@@ -499,7 +540,26 @@ def _pickBindingCore(
         fallback = reverseComplementBases(coreRegion[-minAllowed:], "DNA") if isReverse else coreRegion[:minAllowed]
         return fallback, 55.0, None, ("Could not optimize 3′ annealing core; using minimum-length binding sequence.",)
     _, core, tmC, fullTmC, warnings = best
-    return core, tmC, fullTmC, warnings
+    extraWarns = list(warnings)
+    if template is not None and (isCanceled is None or not isCanceled()):
+        nearHits = findNearMatchOffTargetSites(
+            template,
+            PrimerRevision("Core", core),
+            PcrSettings(
+                chemistry=chemistry,
+                allowStickyTemplate=(template.duplexGeometry is not None),
+                maxTemplateBp=min(8_000_000, max(1_000_000, len(template))),
+            ),
+            maxMismatches=2,
+            minSeedBp=10,
+            isCanceled=isCanceled if isCanceled is not None else (lambda: False),
+        )
+        if nearHits:
+            extraWarns.append(
+                f"3′ annealing core has {len(nearHits)} near-match off-target binding site(s) "
+                f"(≥10 nt 3′ seed with ≤2 mismatches)."
+            )
+    return core, tmC, fullTmC, tuple(dict.fromkeys(extraWarns))
 
 
 def _sliceRevisionWithFeatures(
@@ -508,7 +568,6 @@ def _sliceRevisionWithFeatures(
     end: int,
     *,
     circular: bool,
-    orientation: GibsonOrientation,
     label: str,
 ) -> SequenceRevision:
     """Create a linear sub-revision carrying surviving annotations for mapAssemblyAnnotations."""
@@ -537,25 +596,41 @@ def _sliceRevisionWithFeatures(
         for part in feat.parts:
             if not part.isSelectable or part.start is None or part.end is None:
                 continue
+            partMapped: list[SimpleLocation] = []
             cursor = 0
             for segStart, segEnd in segments:
                 ovStart = max(part.start, segStart)
                 ovEnd = min(part.end, segEnd)
                 if ovStart < ovEnd:
-                    mappedParts.append(
+                    partMapped.append(
                         SimpleLocation(cursor + (ovStart - segStart), cursor + (ovEnd - segStart), strand=part.strand)
                     )
                 cursor += segEnd - segStart
+            if len(partMapped) > 1 and part.strand != -1:
+                partMapped.reverse()
+            mappedParts.extend(partMapped)
         if not mappedParts:
             continue
-        location = mappedParts[0] if len(mappedParts) == 1 else CompoundLocation(mappedParts)
+        if len(mappedParts) == 1:
+            location = mappedParts[0]
+        else:
+            operator = feat.operator if feat.operator in ("join", "order", "bond") else "join"
+            location = CompoundLocation(mappedParts, operator=operator)
         qualifiers = {key: list(values) for key, values in feat.qualifiers}
+        # Strip stale /translation qualifiers whenever a CDS was truncated across slice boundaries.
+        if feat.type == "CDS" and "translation" in qualifiers:
+            origSpanLen = sum((p.end - p.start) for p in feat.parts if p.isSelectable and p.start is not None and p.end is not None)
+            mappedSpanLen = sum(p.end - p.start for p in mappedParts)
+            if mappedSpanLen < origSpanLen:
+                qualifiers.pop("translation", None)
         projectedFeatures.append(SeqFeature(location=location, type=feat.type, qualifiers=qualifiers))
 
+    cleanPartName = sanitizeGibsonDisplayName(label, "part")
+    partId = sanitizeGibsonIdentifier(cleanPartName, "part")
     record = SeqRecord(
         Seq(subSeq),
-        id=label[:24] or "part",
-        name=label[:24] or "part",
+        id=partId,
+        name=cleanPartName,
         description=source.description,
         annotations={"molecule_type": "DNA", "topology": "linear"},
         features=projectedFeatures,
@@ -578,18 +653,36 @@ def _resolveDigestCore(
     if catalogue is None:
         raise ValueError("Restriction enzyme catalogue is unavailable.")
     digest = digestRestriction(spec.sourceRevision, catalogue, spec.enzymeNames)
-    if digest.status != "completed" or not digest.fragments:
+    if (
+        digest.status != "completed"
+        or not digest.fragments
+        or not digest.cuts
+    ):
+        detail = digest.warnings[0] if digest.warnings else "0 cut sites found"
         raise ValueError(
-            f"{spec.label}: {', '.join(spec.enzymeNames)} did not produce a valid linear digest "
-            f"({digest.warnings[0] if digest.warnings else 'no cut sites found'})."
+            f"{spec.label}: {', '.join(spec.enzymeNames)} did not cut this DNA sequence ({detail})."
         )
-    idx = min(spec.digestFragmentIndex, len(digest.fragments) - 1)
+    if spec.digestFragmentIndex < 0 or spec.digestFragmentIndex >= len(digest.fragments):
+        raise ValueError(
+            f"{spec.label}: digest fragment index {spec.digestFragmentIndex + 1} is out of range "
+            f"for {len(digest.fragments)} digest fragment(s)."
+        )
+    idx = spec.digestFragmentIndex
     fragment: DNAFragment = digest.fragments[idx]
+    if fragment.revision.topology != "linear":
+        raise ValueError(
+            f"{spec.label}: {', '.join(spec.enzymeNames)} left {spec.label} uncut/circular (0 cuts); "
+            "pick a cutting restriction enzyme."
+        )
+    if digest.warnings:
+        warnings.extend(f"{spec.label}: {w}" for w in digest.warnings)
     geom = fragment.geometry
     leftEnd = geom.leftEnd
     rightEnd = geom.rightEnd
     leftKind = leftEnd.kind if leftEnd else "blunt"
     rightKind = rightEnd.kind if rightEnd else "blunt"
+    leftFivePrimeOv = 0
+    rightFivePrimeOv = 0
 
     if spec.sitePolicy == "remove":
         # Remove protruding restriction overhangs by keeping only the paired duplex span.
@@ -617,14 +710,19 @@ def _resolveDigestCore(
     else:
         coreStart, coreEnd = 0, len(fragment.referenceSequence)
         coreSeq = fragment.referenceSequence.upper()
+        if leftEnd is not None and leftEnd.kind == "5-prime-overhang":
+            leftFivePrimeOv = len(leftEnd.overhangSequence)
+        if rightEnd is not None and rightEnd.kind == "5-prime-overhang":
+            rightFivePrimeOv = len(rightEnd.overhangSequence)
 
     if spec.orientation == "reverse":
         coreSeq = reverseComplementBases(coreSeq, "DNA")
         leftKind, rightKind = rightKind, leftKind
+        leftFivePrimeOv, rightFivePrimeOv = rightFivePrimeOv, leftFivePrimeOv
 
     # Build sub-snapshot for accurate annotation remapping.
     subSnapshot = _sliceRevisionWithFeatures(
-        fragment.revision, coreStart, coreEnd, circular=False, orientation="forward", label=spec.label,
+        fragment.revision, coreStart, coreEnd, circular=False, label=spec.label,
     )
     if len(coreSeq) < SHORT_DSDNA_CHEWBACK_BP:
         warnings.append(
@@ -640,6 +738,8 @@ def _resolveDigestCore(
         rightEndKind=rightKind,
         digestEnzymes=spec.enzymeNames,
         digestFragmentCount=len(digest.fragments),
+        leftFivePrimeOverhangBp=leftFivePrimeOv,
+        rightFivePrimeOverhangBp=rightFivePrimeOv,
         needsDpnI=False,
         sourceSpanSummary=spanSummary,
         warnings=warnings,
@@ -676,7 +776,7 @@ def _resolvePartCore(
         end = len(seq) if spec.targetEnd is None else spec.targetEnd
         coreSeq = _extractSpan(seq, start, end, circular=circular)
         subSnapshot = _sliceRevisionWithFeatures(
-            source, start, end, circular=circular, orientation="forward", label=spec.label,
+            source, start, end, circular=circular, label=spec.label,
         )
         if spec.orientation == "reverse":
             coreSeq = reverseComplementBases(coreSeq, "DNA")
@@ -718,7 +818,7 @@ def _resolvePartCore(
             f"{spec.label} ({len(coreSeq):,} bp) exceeds typical 3 kb single-piece gBlock synthesis limits."
         )
     subSnapshot = _sliceRevisionWithFeatures(
-        source, 0, len(seq), circular=False, orientation="forward", label=spec.label,
+        source, 0, len(seq), circular=False, label=spec.label,
     )
     modeNote = "existing homology" if spec.homologyMode == "existing" else "append synthesis homology arms"
     return _ResolvedCore(
@@ -732,80 +832,97 @@ def _resolvePartCore(
     )
 
 
+def _extractCodingBases(sequence: str, feat) -> str:
+    """Extract concatenated 5'->3' coding bases for a multi-part or origin-wrapping CDS."""
+    chunks: list[str] = []
+    for part in feat.parts:
+        assert part.start is not None and part.end is not None
+        sub = sequence[part.start : part.end]
+        chunks.append(reverseComplementBases(sub, "DNA") if part.strand == -1 else sub)
+    return "".join(chunks)
+
+
+def _parseIntQualifier(feat, key: str, default: int, *, validValues: tuple[int, ...] | None = None) -> int:
+    raw = next(iter(feat.qualifierValues(key)), "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    if validValues is not None and value not in validValues:
+        return default
+    return value if value >= 1 else default
+
+
 def _checkJunctionReadingFrame(
     product: SequenceRevision,
     junctionStart: int,
     junctionEnd: int,
 ) -> tuple[GibsonFrameStatus, str, tuple[str, ...]]:
-    """Inspect whether two CDS annotations fuse across a junction in-frame or with a frameshift/stop."""
-    cdsList = [
-        feat for feat in product.features
-        if feat.type == "CDS" and feat.parts and all(part.isSelectable for part in feat.parts)
-    ]
-    if len(cdsList) < 2:
-        return "none", "", ()
-    seqLen = len(product)
-    # Find a CDS ending near junctionStart..junctionEnd and a same-strand CDS starting nearby.
-    for left in cdsList:
-        lStart, lEnd, lStrand = left.parts[0].start, left.parts[-1].end, left.parts[0].strand
-        if lStart is None or lEnd is None or lStrand not in (1, -1):
-            continue
-        for right in cdsList:
-            if right.featureId == left.featureId:
-                continue
-            rStart, rEnd, rStrand = right.parts[0].start, right.parts[-1].end, right.parts[0].strand
-            if rStart is None or rEnd is None or rStrand != lStrand:
-                continue
-            gap = (rStart - lEnd) if lEnd <= rStart else (rStart + seqLen - lEnd if product.topology == "circular" else -1)
-            nearJunction = (
-                abs(lEnd - junctionStart) <= 45
-                or abs(lEnd - junctionEnd) <= 45
-                or abs(rStart - junctionStart) <= 45
-                or abs(rStart - junctionEnd) <= 45
+    """Inspect whether two CDS annotations fuse across a junction in-frame, inverted, or with frameshift/stop."""
+    return checkJunctionReadingFrame(product, junctionStart, junctionEnd, maxGapBp=150)
+
+
+def _assessDnaFragmentSynthesis(label: str, sequence: str) -> list[str]:
+    """Screen synthetic gBlock/gene fragments (post-arm append) for common IDT/Twist manufacturability risks."""
+    warnings: list[str] = []
+    n = len(sequence)
+    if n < 125:
+        warnings.append(
+            f"{label}: total synthetic fragment length ({n} bp) is below 125 bp minimum for standard gBlocks; "
+            "consider an ssDNA bridging oligo."
+        )
+    elif n > 3000:
+        warnings.append(
+            f"{label}: total synthetic fragment length ({n:,} bp including homology arms) exceeds 3,000 bp gBlock limit."
+        )
+    if n > 0:
+        gc = 100.0 * (sequence.count("G") + sequence.count("C")) / n
+        if gc < 25.0 or gc > 65.0:
+            warnings.append(f"{label}: overall GC content ({gc:.1f}%) is outside typical 25–65% gBlock synthesis guidelines.")
+        if n >= 50:
+            worstSpike = max(
+                100.0 * (sequence[i : i + 50].count("G") + sequence[i : i + 50].count("C")) / 50.0
+                for i in range(0, n - 49, 10)
             )
-            if not (nearJunction and 0 <= gap <= 60):
-                continue
-            # Check phase from left CDS start to right CDS start.
-            leftLen = (lEnd - lStart) if lStart < lEnd else (seqLen - lStart + lEnd)
-            totalOffset = leftLen + gap
-            codonWindowStart = max(0, lEnd - 12)
-            windowLen = min(24 + gap, seqLen)
-            dnaWindow = _extractCircularSlice(product.sequence.upper(), codonWindowStart, windowLen)
-            if lStrand == -1:
-                dnaWindow = reverseComplementBases(dnaWindow, "DNA")
-            # Align translation start to left CDS reading frame.
-            frameTrim = (3 - ((codonWindowStart - lStart) % 3)) % 3
-            aligned = dnaWindow[frameTrim:]
-            aligned = aligned[: (len(aligned) // 3) * 3]
-            aa = str(Seq(aligned).translate()) if len(aligned) >= 3 else ""
-            if totalOffset % 3 != 0:
-                return (
-                    "frameshift",
-                    f"{left.displayLabel} → {right.displayLabel}: {aa} (offset +{totalOffset % 3} nt)",
-                    (
-                        f"CDS fusion frameshift between {left.displayLabel} and {right.displayLabel} "
-                        f"({gap} bp between annotations; net offset {totalOffset % 3} nt mod 3).",
-                    ),
+            lowestSpike = min(
+                100.0 * (sequence[i : i + 50].count("G") + sequence[i : i + 50].count("C")) / 50.0
+                for i in range(0, n - 49, 10)
+            )
+            if worstSpike > 80.0 or lowestSpike < 20.0:
+                warnings.append(
+                    f"{label}: extreme 50 bp local GC window ({lowestSpike:.0f}%–{worstSpike:.0f}%) may delay or block gene synthesis."
                 )
-            if "*" in aa[:-1]:
-                return (
-                    "internal_stop",
-                    f"{left.displayLabel} → {right.displayLabel}: {aa}",
-                    (
-                        f"Premature stop codon (*) across fusion seam between {left.displayLabel} "
-                        f"and {right.displayLabel}.",
-                    ),
-                )
-            return "in_frame", f"{left.displayLabel} → {right.displayLabel}: {aa}", ()
-    return "none", "", ()
+        for ch, g in groupby(sequence):
+            runLen = sum(1 for _ in g)
+            if ch in ("G", "C") and runLen >= 6:
+                warnings.append(f"{label}: contains {runLen}-bp poly-{ch} homopolymer (risk of synthesis failure).")
+                break
+            if ch in ("A", "T") and runLen >= 10:
+                warnings.append(f"{label}: contains {runLen}-bp poly-{ch} homopolymer (risk of synthesis failure).")
+                break
+        if n >= 60:
+            endWin = sequence[:50]
+            tailWin = sequence[-50:]
+            for kStart in range(len(endWin) - 17):
+                kmer = endWin[kStart : kStart + 18]
+                if kmer in tailWin or reverseComplementBases(kmer, "DNA") in tailWin:
+                    warnings.append(f"{label}: ≥18 bp terminal repeat/inverted repeat near fragment ends may impair synthesis.")
+                    break
+    return warnings
 
 
 def _designSangerVerificationPrimers(
     product: SequenceRevision,
     junctionBounds: Sequence[tuple[int, int, int]],
     chemistry: PrimerChemistry,
+    *,
+    isCanceled: Callable[[], bool] | None = None,
 ) -> tuple[GibsonOligoOrderItem, ...]:
-    """Design unique Sanger verification primers positioned 80–150 bp upstream of each Gibson seam."""
+    """Design unique Sanger verification primers positioned 80–150 bp outside each Gibson seam."""
+    _ = chemistry
+    sangerChem = SANGER_SEQUENCING_CHEMISTRY
     seq = product.sequence.upper()
     totalLen = len(seq)
     if totalLen < 160 or not junctionBounds:
@@ -815,9 +932,11 @@ def _designSangerVerificationPrimers(
     covered: set[int] = set()
 
     for jIdx, jStart, jEnd in junctionBounds:
+        if isCanceled is not None and isCanceled():
+            break
         if jIdx in covered:
             continue
-        best: tuple[float, str, float, int, str] | None = None
+        best: tuple[float, str, float, int, str, tuple[str, ...]] | None = None
         # Prefer forward primer 80–150 bp upstream of jStart so clean Sanger trace (70..650 bp) spans junction.
         for offset in range(95, 155, 5):
             if not circular and jStart - offset < 0:
@@ -827,18 +946,36 @@ def _designSangerVerificationPrimers(
                 cand = _extractCircularSlice(seq, startPos, length)
                 if len(cand) != length or set(cand) - DEFINITE_DNA_BASES:
                     continue
-                est = estimatePrimerMelting(PrimerEntry("Forward", cand, ""), chemistry)
+                est = estimatePrimerMelting(PrimerEntry("Forward", cand, ""), sangerChem)
                 if est.tmC is None or not 54.0 <= est.tmC <= 64.0:
                     continue
+                if any(sum(1 for _ in g) > 4 for _, g in groupby(cand)):
+                    continue
+                hp, sd = assessSinglePrimerStructures(PrimerEntry("Forward", cand, ""), sangerChem)
+                if hp.predicted or sd.threePrimeExtendable:
+                    continue
                 rev = PrimerRevision(f"Seq_J{jIdx}", cand)
-                preview = previewPrimerBindings(product, rev, PcrSettings(chemistry=chemistry))
+                preview = previewPrimerBindings(
+                    product,
+                    rev,
+                    PcrSettings(
+                        chemistry=sangerChem,
+                        allowStickyTemplate=(product.duplexGeometry is not None),
+                        maxTemplateBp=min(8_000_000, max(1_000_000, len(product))),
+                    ),
+                )
                 if len(preview.sites) != 1:
                     continue
                 score = abs(est.tmC - 58.0) + abs(offset - 115) * 0.05
+                if sd.predicted:
+                    score += 4.0
                 if cand[-1] in ("G", "C"):
                     score -= 0.5
+                pWarns: tuple[str, ...] = ()
+                if sd.predicted:
+                    pWarns = (f"Self-dimer predicted ({sd.tmC:.1f} °C).",)
                 if best is None or score < best[0]:
-                    best = (score, cand, est.tmC, startPos, "fwd")
+                    best = (score, cand, est.tmC, startPos, "fwd", pWarns)
             if best is not None and best[0] < 2.0:
                 break
 
@@ -853,31 +990,66 @@ def _designSangerVerificationPrimers(
                     cand = reverseComplementBases(raw, "DNA")
                     if len(cand) != length or set(cand) - DEFINITE_DNA_BASES:
                         continue
-                    est = estimatePrimerMelting(PrimerEntry("Reverse", cand, ""), chemistry)
+                    est = estimatePrimerMelting(PrimerEntry("Reverse", cand, ""), sangerChem)
                     if est.tmC is None or not 54.0 <= est.tmC <= 64.0:
                         continue
+                    if any(sum(1 for _ in g) > 4 for _, g in groupby(cand)):
+                        continue
+                    hp, sd = assessSinglePrimerStructures(PrimerEntry("Reverse", cand, ""), sangerChem)
+                    if hp.predicted or sd.threePrimeExtendable:
+                        continue
                     rev = PrimerRevision(f"Seq_J{jIdx}_R", cand)
-                    preview = previewPrimerBindings(product, rev, PcrSettings(chemistry=chemistry))
+                    preview = previewPrimerBindings(
+                        product,
+                        rev,
+                        PcrSettings(
+                            chemistry=sangerChem,
+                            allowStickyTemplate=(product.duplexGeometry is not None),
+                            maxTemplateBp=min(8_000_000, max(1_000_000, len(product))),
+                        ),
+                    )
                     if len(preview.sites) != 1:
                         continue
                     score = abs(est.tmC - 58.0) + abs(offset - 115) * 0.05
+                    if sd.predicted:
+                        score += 4.0
+                    if cand[-1] in ("G", "C"):
+                        score -= 0.5
+                    pWarns = (f"Self-dimer predicted ({sd.tmC:.1f} °C).",) if sd.predicted else ()
                     if best is None or score < best[0]:
-                        best = (score, cand, est.tmC, endPos, "rev")
+                        best = (score, cand, est.tmC, endPos, "rev", pWarns)
                 if best is not None and best[0] < 2.0:
                     break
 
         if best is None:
             continue
-        _, oligoSeq, tmC, anchorPos, direction = best
+        _, oligoSeq, tmC, anchorPos, direction, sangerWarns = best
+        nearHits = findNearMatchOffTargetSites(
+            product,
+            PrimerRevision(f"Seq_J{jIdx}", oligoSeq),
+            PcrSettings(
+                chemistry=sangerChem,
+                allowStickyTemplate=(product.duplexGeometry is not None),
+                maxTemplateBp=min(8_000_000, max(1_000_000, len(product))),
+            ),
+            maxMismatches=2,
+            minSeedBp=10,
+            isCanceled=isCanceled if isCanceled is not None else (lambda: False),
+        )
+        if nearHits:
+            sangerWarns = (*sangerWarns, f"{len(nearHits)} near-match off-target binding site(s) on construct.")
+
         # Track additional nearby junctions also covered within a 550 bp clean Sanger read window.
         coveredHere = [jIdx]
-        if direction == "fwd":
-            for otherIdx, oStart, _ in junctionBounds:
-                if otherIdx == jIdx:
-                    continue
+        for otherIdx, oStart, oEnd in junctionBounds:
+            if otherIdx == jIdx:
+                continue
+            if direction == "fwd":
                 dist = (oStart - anchorPos) % totalLen if circular else (oStart - anchorPos)
-                if 65 <= dist <= 550:
-                    coveredHere.append(otherIdx)
+            else:
+                dist = (anchorPos - oEnd) % totalLen if circular else (anchorPos - oEnd)
+            if 65 <= dist <= 550:
+                coveredHere.append(otherIdx)
         for item in coveredHere:
             covered.add(item)
         covLabel = ", ".join(f"J{num}" for num in coveredHere)
@@ -896,101 +1068,56 @@ def _designSangerVerificationPrimers(
             recommendedTaC=None,
             purification=_purificationTier(len(oligoSeq)),
             notes=f"Sanger sequencing primer covering {covLabel} (binds at {anchorPos + 1:,} bp)",
+            warnings=sangerWarns,
         ))
     return tuple(primers)
 
 
-def designGibsonAssembly(
-    parts: Sequence[GibsonPartSpec],
-    *,
-    junctionSpecs: Sequence[GibsonJunctionSpec] = (),
-    settings: GibsonDesignSettings | None = None,
-    catalogue: RestrictionCatalogueReader | None = None,
-    constructName: str = "Gibson construct",
-    isCanceled: Callable[[], bool] | None = None,
-) -> GibsonDesignResult:
-    """Design a complete multi-mode Gibson / NEBuilder HiFi assembly, primers, and verified construct."""
-    opts = settings if settings is not None else GibsonDesignSettings()
-    operationId = str(uuid4())
-    createdAt = datetime.now(timezone.utc).isoformat()
-    partTuple = tuple(parts)
-    canceled = isCanceled if isCanceled is not None else (lambda: False)
+def _isTailCapablePart(spec: GibsonPartSpec) -> bool:
+    return spec.mode == "pcr" or (spec.mode == "dsdna_fragment" and spec.homologyMode == "append_for_synthesis")
 
-    def _emptyResult(status: GibsonAssemblyStatus, warnings: tuple[str, ...]) -> GibsonDesignResult:
-        return GibsonDesignResult(
-            operationId=operationId,
-            status=status,
-            settings=opts,
-            parts=partTuple,
-            preparedParts=(),
-            junctions=(),
-            oligos=(),
-            sangerPrimers=(),
-            product=None,
-            productPartSpans=(),
-            warnings=warnings,
-            createdAt=createdAt,
-        )
 
+def _validateGibsonParts(
+    partTuple: tuple[GibsonPartSpec, ...],
+    opts: GibsonDesignSettings,
+) -> tuple[GibsonAssemblyStatus, str] | None:
     minParts = 1 if opts.targetTopology == "circular" else 2
     if len(partTuple) < minParts:
         need = "at least 1 backbone sequence" if opts.targetTopology == "circular" else "at least 2 DNA fragments"
-        return _emptyResult("incomplete", (f"Add {need} to design a {opts.targetTopology} Gibson assembly.",))
-
+        return "incomplete", f"Add {need} to design a {opts.targetTopology} Gibson assembly."
     if partTuple[0].mode == "ssdna_bridge":
-        return _emptyResult(
-            "incompatible",
-            ("The first part (backbone) must be double-stranded DNA (digest, PCR, or linear dsDNA fragment).",),
-        )
-
+        return "incompatible", "The first part (backbone) must be double-stranded DNA (digest, PCR, or linear dsDNA fragment)."
     partCount = len(partTuple)
     for idx, spec in enumerate(partTuple):
-        if spec.mode == "ssdna_bridge":
-            prevSpec = partTuple[(idx - 1) % partCount]
-            nextSpec = partTuple[(idx + 1) % partCount]
-            if prevSpec.mode == "ssdna_bridge" or nextSpec.mode == "ssdna_bridge":
-                return _emptyResult(
-                    "incompatible",
-                    (f"{spec.label}: an ssDNA bridging oligo must sit between two double-stranded DNA parts.",),
-                )
-            if opts.targetTopology == "linear" and idx in (0, partCount - 1):
-                return _emptyResult(
-                    "incompatible",
-                    (f"{spec.label}: in a linear assembly, an ssDNA bridge must sit between two internal dsDNA parts.",),
-                )
+        if spec.mode != "ssdna_bridge":
+            continue
+        prevSpec = partTuple[(idx - 1) % partCount]
+        nextSpec = partTuple[(idx + 1) % partCount]
+        if prevSpec.mode == "ssdna_bridge" or nextSpec.mode == "ssdna_bridge":
+            return "incompatible", f"{spec.label}: an ssDNA bridging oligo must sit between two double-stranded DNA parts."
+        if opts.targetTopology == "linear" and idx in (0, partCount - 1):
+            return "incompatible", f"{spec.label}: in a linear assembly, an ssDNA bridge must sit between two internal dsDNA parts."
+    return None
 
-    spacerMap = {spec.junctionIndex: spec.spacerBases for spec in junctionSpecs}
-    allWarnings: list[str] = []
 
-    # 1. Resolve physical core sequences for every part.
-    cores: list[_ResolvedCore] = []
-    for spec in partTuple:
-        if canceled():
-            return _emptyResult("incomplete", ("Gibson design canceled.",))
-        try:
-            resolved = _resolvePartCore(spec, catalogue, opts.kit)
-        except ValueError as error:
-            return _emptyResult("incompatible", (str(error),))
-        cores.append(resolved)
-        if resolved.warnings:
-            allWarnings.extend(resolved.warnings)
-
-    # 2. Plan every junction's overlap & per-part 5'/3' homology extensions.
+def _planGibsonJunctions(
+    cores: Sequence[_ResolvedCore],
+    spacerMap: dict[int, str],
+    opts: GibsonDesignSettings,
+    canceled: Callable[[], bool],
+    allWarnings: list[str],
+) -> tuple[list[str], list[str], list[int], list[dict[str, object]], bool] | None:
+    partCount = len(cores)
     junctionCount = partCount if opts.targetTopology == "circular" else (partCount - 1)
-    # Extensions applied to each part: leftExt[i] prepended to 5' top strand; rightExt[i] appended to 3' top strand.
     leftExt: list[str] = ["" for _ in range(partCount)]
     rightExt: list[str] = ["" for _ in range(partCount)]
-    # How many bases of the shared overlap are already duplicated between adjacent fixed cores (to trim on collapse).
     existingTrim: list[int] = [0 for _ in range(junctionCount)]
     junctionMeta: list[dict[str, object]] = []
     anyIncompatible = False
 
-    def _isTailCapable(spec: GibsonPartSpec) -> bool:
-        return spec.mode == "pcr" or (spec.mode == "dsdna_fragment" and spec.homologyMode == "append_for_synthesis")
-
     for j in range(junctionCount):
         if canceled():
-            return _emptyResult("incomplete", ("Gibson design canceled.",))
+            return None
         leftIdx = j
         rightIdx = (j + 1) % partCount
         leftCore = cores[leftIdx]
@@ -1000,13 +1127,13 @@ def designGibsonAssembly(
         jWarnings: list[str] = []
 
         if leftCore.spec.mode == "ssdna_bridge":
-            # Bridge oligo carries rightArm matching prefix of rightCore.
             arm = _growHomologyArm(
                 rightCore.coreSequence,
                 fromEnd=False,
-                minOverlap=opts.minOverlapBp,
-                maxOverlap=opts.maxOverlapBp,
+                minOverlap=max(opts.minOverlapBp, 25),
+                maxOverlap=max(opts.maxOverlapBp, 30),
                 targetTmC=opts.targetOverlapTmC,
+                chewBackBp=rightCore.leftFivePrimeOverhangBp,
             )
             rightExt[leftIdx] = spacer + arm
             overlapSeq = arm
@@ -1014,13 +1141,13 @@ def designGibsonAssembly(
             status: GibsonJunctionStatus = "compatible" if len(arm) >= MIN_EXISTING_OVERLAP_BP else "incompatible"
             reason = f"ssDNA bridge 3′ arm ({len(arm)} bp homology to {rightCore.spec.label})"
         elif rightCore.spec.mode == "ssdna_bridge":
-            # Bridge oligo carries leftArm matching suffix of leftCore.
             arm = _growHomologyArm(
                 leftCore.coreSequence,
                 fromEnd=True,
-                minOverlap=opts.minOverlapBp,
-                maxOverlap=opts.maxOverlapBp,
+                minOverlap=max(opts.minOverlapBp, 25),
+                maxOverlap=max(opts.maxOverlapBp, 30),
                 targetTmC=opts.targetOverlapTmC,
+                chewBackBp=leftCore.rightFivePrimeOverhangBp,
             )
             leftExt[rightIdx] = arm + spacer
             overlapSeq = arm
@@ -1028,82 +1155,115 @@ def designGibsonAssembly(
             status = "compatible" if len(arm) >= MIN_EXISTING_OVERLAP_BP else "incompatible"
             reason = f"ssDNA bridge 5′ arm ({len(arm)} bp homology to {leftCore.spec.label})"
         else:
-            leftCanTail = _isTailCapable(leftCore.spec)
-            rightCanTail = _isTailCapable(rightCore.spec)
+            leftCanTail = _isTailCapablePart(leftCore.spec)
+            rightCanTail = _isTailCapablePart(rightCore.spec)
             if leftCanTail and rightCanTail:
-                leftArm, rightArm = _growSplitOverlap(
-                    leftCore.coreSequence,
-                    rightCore.coreSequence,
-                    spacer,
-                    minOverlap=opts.minOverlapBp,
-                    maxOverlap=opts.maxOverlapBp,
-                    targetTmC=opts.targetOverlapTmC,
-                )
-                rightExt[leftIdx] = spacer + rightArm
-                leftExt[rightIdx] = leftArm + spacer
-                overlapSeq = leftArm + spacer + rightArm
-                leftTailLen = len(rightExt[leftIdx])
-                rightTailLen = len(leftExt[rightIdx])
-                status = "compatible" if len(overlapSeq) >= MIN_EXISTING_OVERLAP_BP else "incompatible"
-                reason = f"Split overlap ({len(leftArm)} bp left + {len(spacer)} bp spacer + {len(rightArm)} bp right)"
+                if len(spacer) >= opts.minOverlapBp:
+                    rightTailOfLeft, leftTailOfRight = _splitSpacerArms(spacer, opts.minOverlapBp)
+                    rightExt[leftIdx] = rightTailOfLeft
+                    leftExt[rightIdx] = leftTailOfRight
+                    sharedLen = len(rightTailOfLeft) + len(leftTailOfRight) - len(spacer)
+                    overlapSeq = rightTailOfLeft[-sharedLen:] if sharedLen > 0 else spacer
+                    leftTailLen = len(rightTailOfLeft)
+                    rightTailLen = len(leftTailOfRight)
+                    status = "compatible" if len(overlapSeq) >= MIN_EXISTING_OVERLAP_BP else "incompatible"
+                    reason = f"Split long spacer ({len(spacer)} bp spacer shared across {len(overlapSeq)} bp central overlap)"
+                else:
+                    leftArm, rightArm = _growSplitOverlap(
+                        leftCore.coreSequence,
+                        rightCore.coreSequence,
+                        spacer,
+                        minOverlap=opts.minOverlapBp,
+                        maxOverlap=opts.maxOverlapBp,
+                        targetTmC=opts.targetOverlapTmC,
+                    )
+                    rightExt[leftIdx] = spacer + rightArm
+                    leftExt[rightIdx] = leftArm + spacer
+                    overlapSeq = leftArm + spacer + rightArm
+                    leftTailLen = len(rightExt[leftIdx])
+                    rightTailLen = len(leftExt[rightIdx])
+                    status = "compatible" if len(overlapSeq) >= MIN_EXISTING_OVERLAP_BP else "incompatible"
+                    reason = f"Split overlap ({len(leftArm)} bp left + {len(spacer)} bp spacer + {len(rightArm)} bp right)"
             elif leftCanTail and not rightCanTail:
+                chewBp = rightCore.leftFivePrimeOverhangBp
                 arm = _growHomologyArm(
                     rightCore.coreSequence,
                     fromEnd=False,
                     minOverlap=opts.minOverlapBp,
                     maxOverlap=opts.maxOverlapBp,
                     targetTmC=opts.targetOverlapTmC,
+                    chewBackBp=chewBp,
                 )
                 rightExt[leftIdx] = spacer + arm
                 overlapSeq = arm
                 leftTailLen, rightTailLen = len(rightExt[leftIdx]), 0
-                status = "compatible" if len(arm) >= MIN_EXISTING_OVERLAP_BP else "incompatible"
-                reason = f"Unilateral overlap on {leftCore.spec.label} ({len(arm)} bp matching {rightCore.spec.label})"
+                effectiveArmLen = len(arm) - chewBp if chewBp > 0 else len(arm)
+                status = "compatible" if effectiveArmLen >= MIN_EXISTING_OVERLAP_BP else "incompatible"
+                chewNote = f" (+{chewBp} bp compensating T5 5′ chew-back)" if chewBp > 0 else ""
+                reason = f"Unilateral overlap on {leftCore.spec.label} ({len(arm)} bp matching {rightCore.spec.label}{chewNote})"
             elif rightCanTail and not leftCanTail:
+                chewBp = leftCore.rightFivePrimeOverhangBp
                 arm = _growHomologyArm(
                     leftCore.coreSequence,
                     fromEnd=True,
                     minOverlap=opts.minOverlapBp,
                     maxOverlap=opts.maxOverlapBp,
                     targetTmC=opts.targetOverlapTmC,
+                    chewBackBp=chewBp,
                 )
                 leftExt[rightIdx] = arm + spacer
                 overlapSeq = arm
                 leftTailLen, rightTailLen = 0, len(leftExt[rightIdx])
-                status = "compatible" if len(arm) >= MIN_EXISTING_OVERLAP_BP else "incompatible"
-                reason = f"Unilateral overlap on {rightCore.spec.label} ({len(arm)} bp matching {leftCore.spec.label})"
+                effectiveArmLen = len(arm) - chewBp if chewBp > 0 else len(arm)
+                status = "compatible" if effectiveArmLen >= MIN_EXISTING_OVERLAP_BP else "incompatible"
+                chewNote = f" (+{chewBp} bp compensating T5 5′ chew-back)" if chewBp > 0 else ""
+                reason = f"Unilateral overlap on {rightCore.spec.label} ({len(arm)} bp matching {leftCore.spec.label}{chewNote})"
+            elif spacer:
+                overlapSeq = ""
+                leftTailLen, rightTailLen = 0, 0
+                status = "incompatible"
+                reason = (
+                    "Cannot insert custom spacer bases between two fixed dsDNA fragments without PCR, "
+                    "synthesis homology arms, or an ssDNA bridge."
+                )
             else:
-                # Both sides are fixed dsDNA (digest or existing-homology gBlock): verify existing terminal homology.
-                if spacer:
-                    overlapSeq = ""
-                    leftTailLen, rightTailLen = 0, 0
+                found = _findExistingTerminalOverlap(leftCore.coreSequence, rightCore.coreSequence)
+                overlapSeq = found
+                existingTrim[j] = len(found)
+                leftTailLen, rightTailLen = 0, 0
+                if found:
+                    status = "compatible"
+                    reason = f"Existing terminal homology ({len(found)} bp)"
+                else:
                     status = "incompatible"
                     reason = (
-                        "Cannot insert custom spacer bases between two fixed dsDNA fragments without PCR, "
-                        "synthesis homology arms, or an ssDNA bridge."
+                        f"No ≥{MIN_EXISTING_OVERLAP_BP} bp terminal overlap between fixed parts "
+                        f"{leftCore.spec.label} and {rightCore.spec.label}. Switch one part to PCR, "
+                        "append synthesis arms, or insert an ssDNA bridge."
                     )
-                else:
-                    found = _findExistingTerminalOverlap(leftCore.coreSequence, rightCore.coreSequence)
-                    overlapSeq = found
-                    existingTrim[j] = len(found)
-                    leftTailLen, rightTailLen = 0, 0
-                    if found:
-                        status = "compatible"
-                        reason = f"Existing terminal homology ({len(found)} bp)"
-                    else:
-                        status = "incompatible"
-                        reason = (
-                            f"No ≥{MIN_EXISTING_OVERLAP_BP} bp terminal overlap between fixed parts "
-                            f"{leftCore.spec.label} and {rightCore.spec.label}. Switch one part to PCR, "
-                            "append synthesis arms, or insert an ssDNA bridge."
-                        )
 
         if status != "compatible":
             anyIncompatible = True
 
-        # Evaluate 50 °C overlap duplex thermodynamics & exposed 3′ overhang hairpins.
+        scoreSeq = overlapSeq
+        if leftCanTailOrBridge := (
+            leftCore.spec.mode == "digest"
+            and rightCore.spec.mode != "digest"
+            and leftCore.rightFivePrimeOverhangBp > 0
+            and len(overlapSeq) > leftCore.rightFivePrimeOverhangBp
+        ):
+            scoreSeq = overlapSeq[:-leftCore.rightFivePrimeOverhangBp]
+        elif (
+            rightCore.spec.mode == "digest"
+            and leftCore.spec.mode != "digest"
+            and rightCore.leftFivePrimeOverhangBp > 0
+            and len(overlapSeq) > rightCore.leftFivePrimeOverhangBp
+        ):
+            scoreSeq = overlapSeq[rightCore.leftFivePrimeOverhangBp:]
+        _ = leftCanTailOrBridge
+
         metrics = assessIsothermalOverlap(
-            overlapSeq,
+            scoreSeq if len(scoreSeq) >= 2 else overlapSeq,
             temperatureC=50.0,
             tubeChemistry=ISOTHERMAL_GIBSON_CHEMISTRY,
             referenceChemistry=NEB_OVERLAP_REFERENCE_CHEMISTRY,
@@ -1118,9 +1278,13 @@ def designGibsonAssembly(
                     f"J{j + 1}: weak 50 °C overlap stability (ΔG°50 = {metrics.dgAtTempKcal:.1f} kcal/mol)."
                 )
 
-        # Exposed 3′ overhang window (~60 nt on right end of left fragment).
-        exposedWindow = (leftCore.coreSequence[-40:] + rightExt[leftIdx])[-60:]
-        hpCheck = assessIsothermalHairpin(exposedWindow, temperatureC=50.0, name=f"J{j + 1} 3′ overhang hairpin")
+        exposedTopWindow = (leftCore.coreSequence[-40:] + rightExt[leftIdx])[-60:]
+        exposedBottomWindow = reverseComplementBases((leftExt[rightIdx] + rightCore.coreSequence[:40])[:60], "DNA")
+        hpTop = assessIsothermalHairpin(exposedTopWindow, temperatureC=50.0, name=f"J{j + 1} 3′ top overhang hairpin")
+        hpBot = assessIsothermalHairpin(exposedBottomWindow, temperatureC=50.0, name=f"J{j + 1} 3′ bottom overhang hairpin")
+        hpCheck = hpTop
+        if hpBot.predicted and (not hpTop.predicted or (hpBot.dg37 is not None and (hpTop.dg37 is None or hpBot.dg37 < hpTop.dg37))):
+            hpCheck = hpBot
         if hpCheck.predicted and hpCheck.dg37 is not None and hpCheck.dg37 <= -2.5:
             jWarnings.append(
                 f"J{j + 1}: stable 50 °C hairpin in exposed 3′ overhang "
@@ -1142,16 +1306,34 @@ def designGibsonAssembly(
             "hpCheck": hpCheck,
             "reason": reason,
             "warnings": jWarnings,
-            "exposedWindow": exposedWindow,
+            "exposedWindow": exposedTopWindow,
+            "exposedBottomWindow": exposedBottomWindow,
         })
 
-    # 3. Build prepared sequences, PCR primers, ssDNA bridge oligos, and gBlock synthesis items.
+    return leftExt, rightExt, existingTrim, junctionMeta, anyIncompatible
+
+
+def _designPartOligos(
+    cores: Sequence[_ResolvedCore],
+    leftExt: Sequence[str],
+    rightExt: Sequence[str],
+    opts: GibsonDesignSettings,
+    canceled: Callable[[], bool],
+    allWarnings: list[str],
+) -> tuple[list[GibsonPreparedPart], list[GibsonOligoOrderItem]] | None:
     preparedParts: list[GibsonPreparedPart] = []
     oligos: list[GibsonOligoOrderItem] = []
+    usedPrefixes: dict[str, int] = {}
+
+    def _uniquePrefix(rawLabel: str, fallback: str) -> str:
+        base = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in rawLabel).strip("_")[:22] or fallback
+        count = usedPrefixes.get(base, 0) + 1
+        usedPrefixes[base] = count
+        return base if count == 1 else f"{base}_{count}"
 
     for idx, core in enumerate(cores):
         if canceled():
-            return _emptyResult("incomplete", ("Gibson design canceled.",))
+            return None
         spec = core.spec
         lTail = leftExt[idx]
         rTail = rightExt[idx]
@@ -1169,6 +1351,7 @@ def designGibsonAssembly(
                 tail5to3=lTail,
                 chemistry=opts.chemistry,
                 template=spec.sourceRevision,
+                isCanceled=canceled,
             )
             revTail5to3 = reverseComplementBases(rTail, "DNA") if rTail else ""
             revCore, revTm, revFullTm, revWarn = _pickBindingCore(
@@ -1177,15 +1360,16 @@ def designGibsonAssembly(
                 tail5to3=revTail5to3,
                 chemistry=opts.chemistry,
                 template=spec.sourceRevision,
+                isCanceled=canceled,
             )
             taC = recommendedAnnealingC(fwdTm, revTm, opts.chemistry)
             extSec = _extensionSecondsForLength(len(preparedSeq), opts.chemistry)
 
-            # Pairwise heterodimer screening on complete tailed oligos.
             pairChecks = assessPrimerStructures(
                 PrimerEntry("Forward", fwdCore, lTail),
                 PrimerEntry("Reverse", revCore, revTail5to3),
                 opts.chemistry,
+                isCanceled=canceled,
             )
             het = pairChecks[-1]
             pairWarn: list[str] = []
@@ -1196,11 +1380,9 @@ def designGibsonAssembly(
             if abs(fwdTm - revTm) > 5.0:
                 pairWarn.append(f"3′ core ΔTm is {abs(fwdTm - revTm):.1f} °C (> 5 °C).")
 
-            safePrefix = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in spec.label).strip("_")[:24] or f"Part{idx + 1}"
+            safePrefix = _uniquePrefix(spec.label, f"Part{idx + 1}")
             fwdSeq = lTail + fwdCore
             revSeq = revTail5to3 + revCore
-            fwdPur = _purificationTier(len(fwdSeq))
-            revPur = _purificationTier(len(revSeq))
             fwdItem = GibsonOligoOrderItem(
                 name=f"{safePrefix}_Gib_F",
                 role="forward_primer",
@@ -1213,7 +1395,7 @@ def designGibsonAssembly(
                 coreTmC=fwdTm,
                 fullTmC=fwdFullTm,
                 recommendedTaC=taC,
-                purification=fwdPur,
+                purification=_purificationTier(len(fwdSeq)),
                 notes=f"5′ tail {len(lTail)} nt + 3′ core {len(fwdCore)} nt · Ta {taC:.1f} °C",
                 warnings=tuple(dict.fromkeys((*fwdWarn, *pairWarn))),
             )
@@ -1229,16 +1411,18 @@ def designGibsonAssembly(
                 coreTmC=revTm,
                 fullTmC=revFullTm,
                 recommendedTaC=taC,
-                purification=revPur,
+                purification=_purificationTier(len(revSeq)),
                 notes=f"5′ tail {len(revTail5to3)} nt + 3′ core {len(revCore)} nt · Ta {taC:.1f} °C",
                 warnings=tuple(dict.fromkeys((*revWarn, *pairWarn))),
             )
             oligos.extend((fwdItem, revItem))
+            pWarnings.extend(f"{fwdItem.name}: {w}" for w in fwdWarn)
+            pWarnings.extend(f"{revItem.name}: {w}" for w in revWarn)
             pWarnings.extend(pairWarn)
             if len(fwdSeq) > 60 or len(revSeq) > 60:
                 pWarnings.append(f"{spec.label}: primer exceeds 60 nt; PAGE or Ultramer purification recommended.")
         elif spec.mode == "ssdna_bridge":
-            safePrefix = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in spec.label).strip("_")[:24] or f"Bridge{idx + 1}"
+            safePrefix = _uniquePrefix(spec.label, f"Bridge{idx + 1}")
             if len(preparedSeq) > MAX_SSDNA_BRIDGE_NT:
                 pWarnings.append(
                     f"{spec.label}: ssDNA bridge oligo ({len(preparedSeq)} nt) exceeds {MAX_SSDNA_BRIDGE_NT} nt; "
@@ -1253,7 +1437,7 @@ def designGibsonAssembly(
                 pWarnings.append(
                     f"{spec.label}: ssDNA bridge forms a 50 °C hairpin (Tm {bridgeHp.tmC:.1f} °C, ΔG°50 {bridgeHp.dg37:.1f} kcal/mol)."
                 )
-            bridgeItem = GibsonOligoOrderItem(
+            oligos.append(GibsonOligoOrderItem(
                 name=f"{safePrefix}_ssBridge",
                 role="ssdna_bridge",
                 partId=spec.partId,
@@ -1265,10 +1449,10 @@ def designGibsonAssembly(
                 purification=_purificationTier(len(preparedSeq)),
                 notes=f"Single-stranded bridging oligo ({len(lTail)} nt left + {len(core.coreSequence)} nt payload + {len(rTail)} nt right)",
                 warnings=tuple(dict.fromkeys(pWarnings)),
-            )
-            oligos.append(bridgeItem)
+            ))
         elif spec.mode == "dsdna_fragment" and spec.homologyMode == "append_for_synthesis":
-            safePrefix = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in spec.label).strip("_")[:24] or f"gBlock{idx + 1}"
+            pWarnings.extend(_assessDnaFragmentSynthesis(spec.label, preparedSeq))
+            safePrefix = _uniquePrefix(spec.label, f"gBlock{idx + 1}")
             oligos.append(GibsonOligoOrderItem(
                 name=f"{safePrefix}_gBlock",
                 role="dsdna_synthesis",
@@ -1309,15 +1493,26 @@ def designGibsonAssembly(
             warnings=tuple(dict.fromkeys(pWarnings)),
         ))
 
-    # 4. Cross-junction 50 °C mis-annealing specificity matrix (non-cognate exposed 3′ tails).
-    if len(junctionMeta) >= 2:
-        for a in range(len(junctionMeta)):
-            for b in range(a + 1, len(junctionMeta)):
-                winA = str(junctionMeta[a]["exposedWindow"])
-                winB = str(junctionMeta[b]["exposedWindow"])
-                # Compare right 3′ tail of junction A against complementary left 3′ tail of junction B.
-                compB = reverseComplementBases(winB, "DNA")
-                cross = assessIsothermalCrossHybridization(winA, compB, temperatureC=50.0)
+    return preparedParts, oligos
+
+
+def _screenCrossJunctionSpecificity(junctionMeta: list[dict[str, object]], allWarnings: list[str]) -> None:
+    if len(junctionMeta) < 2:
+        return
+    for a in range(len(junctionMeta)):
+        winA = str(junctionMeta[a]["exposedWindow"])
+        botA = str(junctionMeta[a].get("exposedBottomWindow") or "")
+        for b in range(a + 1, len(junctionMeta)):
+            winB = str(junctionMeta[b]["exposedWindow"])
+            botB = str(junctionMeta[b].get("exposedBottomWindow") or "")
+            pairs = [
+                (winA, reverseComplementBases(winB, "DNA"), "internal part could be skipped"),
+                (winA, winB, "inverted repeat could cause head-to-head recombination"),
+            ]
+            if botA and botB:
+                pairs.append((botA, botB, "bottom-strand inverted crosstalk"))
+            for qLeft, qRight, detail in pairs:
+                cross = assessIsothermalCrossHybridization(qLeft, qRight, temperatureC=50.0)
                 if (
                     cross.predicted
                     and cross.tmC is not None
@@ -1327,134 +1522,187 @@ def designGibsonAssembly(
                 ):
                     msg = (
                         f"Cross-junction mis-annealing risk between J{a + 1} and J{b + 1} "
-                        f"(Tm {cross.tmC:.1f} °C, ΔG°50 {cross.dg37:.1f} kcal/mol) — internal part could be skipped."
+                        f"(Tm {cross.tmC:.1f} °C, ΔG°50 {cross.dg37:.1f} kcal/mol) — {detail}."
                     )
                     allWarnings.append(msg)
                     junctionMeta[a]["warnings"].append(msg)
                     junctionMeta[b]["warnings"].append(msg)
+                    break
 
-    # 5. Assemble single-copy collapsed final construct & remap GenBank annotations.
-    productRevision: SequenceRevision | None = None
+
+def _assembleGibsonProduct(
+    cores: Sequence[_ResolvedCore],
+    existingTrim: Sequence[int],
+    spacerMap: dict[int, str],
+    junctionMeta: list[dict[str, object]],
+    opts: GibsonDesignSettings,
+    constructName: str,
+    operationId: str,
+    allWarnings: list[str],
+) -> tuple[SequenceRevision | None, list[tuple[str, int, int]], list[tuple[int, int, int]], bool]:
+    partCount = len(cores)
+    junctionCount = len(existingTrim)
+    seqChunks: list[str] = []
+    placements: list[AssemblyOccurrencePlacement] = []
     partSpans: list[tuple[str, int, int]] = []
     junctionBounds: list[tuple[int, int, int]] = []
+    cursor = 0
 
-    if not anyIncompatible:
-        seqChunks: list[str] = []
-        placements: list[AssemblyOccurrencePlacement] = []
-        cursor = 0
-        for idx, core in enumerate(cores):
-            trimPrefix = existingTrim[idx - 1] if idx > 0 else 0
-            trimSuffix = existingTrim[junctionCount - 1] if (opts.targetTopology == "circular" and idx == partCount - 1 and junctionCount == partCount) else 0
-            # For circular 1-part self-circularization, existingTrim[0] trims suffix once.
-            if partCount == 1 and opts.targetTopology == "circular":
-                trimPrefix = 0
-                trimSuffix = existingTrim[0]
-            contrib = core.coreSequence[trimPrefix : len(core.coreSequence) - trimSuffix if trimSuffix else None]
-            partStart = cursor
-            seqChunks.append(contrib)
-            cursor += len(contrib)
-            partSpans.append((core.spec.partId, partStart, cursor))
-
-            if core.sourceSnapshot is not None and len(contrib) > 0:
-                if trimPrefix or trimSuffix:
-                    sub = _sliceRevisionWithFeatures(
-                        core.sourceSnapshot,
-                        trimPrefix,
-                        len(core.sourceSnapshot) - trimSuffix,
-                        circular=False,
-                        orientation="forward",
-                        label=core.spec.label,
-                    )
-                else:
-                    sub = core.sourceSnapshot
-                placements.append(AssemblyOccurrencePlacement(
-                    occurrenceId=core.spec.partId,
-                    inputRevision=sub,
-                    orientation=1 if core.spec.orientation == "forward" else -1,
-                    unrotatedOffset=partStart,
-                ))
-
-            # Append junction spacer once after this part (if this part has a following junction).
-            if idx < junctionCount:
-                spacer = spacerMap.get(idx + 1, "")
-                if spacer:
-                    seqChunks.append(spacer)
-                    cursor += len(spacer)
-
-        productSeq = "".join(seqChunks)
-        if not productSeq:
-            anyIncompatible = True
-            allWarnings.append("Assembled sequence would be empty.")
-        else:
-            record = SeqRecord(
-                Seq(productSeq),
-                id=constructName[:24] or "Gibson_construct",
-                name=constructName.strip() or "Gibson construct",
-                description=f"Assembled via {'NEBuilder HiFi' if opts.kit == 'nebuilder_hifi' else 'Gibson Assembly'} ({partCount} parts)",
-                annotations={"molecule_type": "DNA", "topology": opts.targetTopology},
+    for idx, core in enumerate(cores):
+        trimPrefix = existingTrim[idx - 1] if idx > 0 else 0
+        trimSuffix = (
+            existingTrim[junctionCount - 1]
+            if (opts.targetTopology == "circular" and idx == partCount - 1 and junctionCount == partCount)
+            else 0
+        )
+        if partCount == 1 and opts.targetTopology == "circular":
+            trimPrefix = 0
+            trimSuffix = existingTrim[0]
+        if (
+            (len(core.coreSequence) == 0 and core.spec.mode != "ssdna_bridge")
+            or (len(core.coreSequence) > 0 and trimPrefix + trimSuffix >= len(core.coreSequence))
+        ):
+            allWarnings.append(
+                f"{core.spec.label}: combined terminal overlap trim ({trimPrefix + trimSuffix} bp) "
+                f"exceeds fragment length ({len(core.coreSequence)} bp)."
             )
-            if placements:
-                _, mapWarnings = mapAssemblyAnnotations(
-                    tuple(placements),
-                    record,
-                    productLength=len(productSeq),
-                    originOffset=0,
-                    makeFeatureId=lambda occId, featId, ordinal: _derivedId(operationId, occId, featId, str(ordinal)),
-                    circular=opts.targetTopology == "circular",
-                )
-                allWarnings.extend(mapWarnings)
+            return None, [], [], True
+        contrib = core.coreSequence[trimPrefix : len(core.coreSequence) - trimSuffix if trimSuffix else None]
+        partStart = cursor
+        seqChunks.append(contrib)
+        cursor += len(contrib)
+        partSpans.append((core.spec.partId, partStart, cursor))
 
-            # Locate every junction overlap span on the final assembled construct & optionally annotate it.
-            prodLen = len(productSeq)
-            for j, meta in enumerate(junctionMeta):
-                leftIdx = int(meta["leftIdx"])
-                _, _, boundaryPos = partSpans[leftIdx]
-                overlapSeq = str(meta["overlapSequence"])
-                ovLen = len(overlapSeq)
-                jStart = boundaryPos % prodLen if opts.targetTopology == "circular" else boundaryPos
-                # Anchor overlap span accurately across boundaryPos by checking productSeq around boundary.
-                if ovLen > 0:
-                    leftArmGuess = max(0, ovLen - int(meta["leftTailLengthBp"]))
-                    candStart = (boundaryPos - leftArmGuess) % prodLen if opts.targetTopology == "circular" else max(0, boundaryPos - leftArmGuess)
-                    if _extractCircularSlice(productSeq, candStart, ovLen) != overlapSeq:
-                        # Search local neighborhood around boundary for exact single-copy overlap placement.
-                        windowStart = (boundaryPos - ovLen - 20) % prodLen if opts.targetTopology == "circular" else max(0, boundaryPos - ovLen - 20)
-                        window = _extractCircularSlice(productSeq, windowStart, min(prodLen, ovLen * 2 + 40))
-                        rel = window.find(overlapSeq)
-                        if rel >= 0:
-                            candStart = (windowStart + rel) % prodLen if opts.targetTopology == "circular" else (windowStart + rel)
-                    jStart = candStart
-                    jEnd = (jStart + ovLen) % prodLen if opts.targetTopology == "circular" else min(prodLen, jStart + ovLen)
+        if core.sourceSnapshot is not None and len(contrib) > 0:
+            if trimPrefix or trimSuffix:
+                if core.spec.orientation == "reverse":
+                    snapStart = trimSuffix
+                    snapEnd = len(core.sourceSnapshot) - trimPrefix
                 else:
-                    jEnd = jStart
-                meta["productStart"] = jStart
-                meta["productEnd"] = jEnd
-                junctionBounds.append((j + 1, jStart, jEnd))
+                    snapStart = trimPrefix
+                    snapEnd = len(core.sourceSnapshot) - trimSuffix
+                sub = _sliceRevisionWithFeatures(
+                    core.sourceSnapshot,
+                    snapStart,
+                    snapEnd,
+                    circular=False,
+                    label=core.spec.label,
+                )
+            else:
+                sub = core.sourceSnapshot
+            placements.append(AssemblyOccurrencePlacement(
+                occurrenceId=core.spec.partId,
+                inputRevision=sub,
+                orientation=1 if core.spec.orientation == "forward" else -1,
+                unrotatedOffset=partStart,
+            ))
 
-                if opts.annotateJunctions and ovLen > 0:
-                    if opts.targetTopology == "circular" and jStart >= jEnd:
-                        loc = CompoundLocation([
-                            SimpleLocation(jStart, prodLen, strand=1),
-                            SimpleLocation(0, jEnd, strand=1),
-                        ])
-                    else:
-                        loc = SimpleLocation(jStart, max(jStart + 1, jEnd), strand=1)
-                    tmStr = f"{meta['metrics'].standardTmC:.1f} °C" if meta["metrics"].standardTmC is not None else "n/a"
-                    dgStr = f"{meta['metrics'].dgAtTempKcal:.1f} kcal/mol" if meta["metrics"].dgAtTempKcal is not None else "n/a"
-                    record.features.append(SeqFeature(
-                        location=loc,
-                        type="misc_recomb",
-                        qualifiers={
-                            "label": [f"J{j + 1}"],
-                            "note": [
-                                f"Gibson / HiFi junction J{j + 1} ({ovLen} bp, Tm {tmStr}, ΔG°50 {dgStr})"
-                            ],
-                        },
-                    ))
+        if idx < junctionCount:
+            spacer = spacerMap.get(idx + 1, "")
+            if spacer:
+                seqChunks.append(spacer)
+                cursor += len(spacer)
 
-            productRevision = SequenceRevision.fromSeqRecord(record, moleculeType="DNA")
+    productSeq = "".join(seqChunks)
+    if not productSeq:
+        allWarnings.append("Assembled sequence would be empty.")
+        return None, partSpans, junctionBounds, True
 
-    # 6. Finalize GibsonJunctionResult objects (including CDS fusion reading-frame check) + Sanger primers.
+    cleanConstructName = sanitizeGibsonDisplayName(constructName, "Gibson construct")
+    constructId = sanitizeGibsonIdentifier(cleanConstructName, "Gibson_construct")
+    record = SeqRecord(
+        Seq(productSeq),
+        id=constructId,
+        name=cleanConstructName,
+        description=f"Assembled via {'NEBuilder HiFi' if opts.kit == 'nebuilder_hifi' else 'Gibson Assembly'} ({partCount} parts)",
+        annotations={"molecule_type": "DNA", "topology": opts.targetTopology},
+    )
+    if placements:
+        _, mapWarnings = mapAssemblyAnnotations(
+            tuple(placements),
+            record,
+            productLength=len(productSeq),
+            originOffset=0,
+            makeFeatureId=lambda occId, featId, ordinal: _derivedId(operationId, occId, featId, str(ordinal)),
+            circular=opts.targetTopology == "circular",
+        )
+        allWarnings.extend(mapWarnings)
+
+    for core, (_, pStart, pEnd) in zip(cores, partSpans, strict=True):
+        if core.spec.mode == "ssdna_bridge" and pEnd > pStart:
+            record.features.append(SeqFeature(
+                location=SimpleLocation(pStart, pEnd, strand=1),
+                type="misc_feature",
+                qualifiers={
+                    "label": [core.spec.label],
+                    "note": [f"Inserted via ssDNA bridging oligo ({pEnd - pStart} bp)"],
+                },
+            ))
+
+    prodLen = len(productSeq)
+    for j, meta in enumerate(junctionMeta):
+        leftIdx = int(meta["leftIdx"])
+        _, _, boundaryPos = partSpans[leftIdx]
+        overlapSeq = str(meta["overlapSequence"])
+        ovLen = len(overlapSeq)
+        jStart = boundaryPos % prodLen if opts.targetTopology == "circular" else boundaryPos
+        if ovLen > 0:
+            spacerStr = str(meta["spacerBases"])
+            leftTailLen = int(meta["leftTailLengthBp"])
+            if cores[leftIdx].spec.mode == "ssdna_bridge" or leftTailLen == ovLen + len(spacerStr):
+                candStartRaw = boundaryPos + len(spacerStr)
+            else:
+                leftArmGuess = max(0, ovLen - leftTailLen)
+                candStartRaw = boundaryPos - leftArmGuess
+            candStart = candStartRaw % prodLen if opts.targetTopology == "circular" else max(0, candStartRaw)
+            if _extractCircularSlice(productSeq, candStart, ovLen) != overlapSeq:
+                windowStart = (boundaryPos - ovLen - 20) % prodLen if opts.targetTopology == "circular" else max(0, boundaryPos - ovLen - 20)
+                window = _extractCircularSlice(productSeq, windowStart, min(prodLen, ovLen * 2 + 40))
+                rel = window.find(overlapSeq)
+                if rel >= 0:
+                    candStart = (windowStart + rel) % prodLen if opts.targetTopology == "circular" else (windowStart + rel)
+            jStart = candStart
+            rawEnd = jStart + ovLen
+            jEnd = (rawEnd % prodLen) if opts.targetTopology == "circular" else min(prodLen, rawEnd)
+        else:
+            rawEnd = jStart
+            jEnd = jStart
+        meta["productStart"] = jStart
+        meta["productEnd"] = jEnd
+        junctionBounds.append((j + 1, jStart, jEnd))
+
+        if opts.annotateJunctions and ovLen > 0:
+            if opts.targetTopology == "circular" and rawEnd > prodLen:
+                loc = CompoundLocation([
+                    SimpleLocation(jStart, prodLen, strand=1),
+                    SimpleLocation(0, jEnd, strand=1),
+                ])
+            elif opts.targetTopology == "circular" and rawEnd == prodLen:
+                loc = SimpleLocation(jStart, prodLen, strand=1)
+            else:
+                loc = SimpleLocation(jStart, max(jStart + 1, jEnd), strand=1)
+            tmStr = f"{meta['metrics'].standardTmC:.1f} °C" if meta["metrics"].standardTmC is not None else "n/a"
+            dgStr = f"{meta['metrics'].dgAtTempKcal:.1f} kcal/mol" if meta["metrics"].dgAtTempKcal is not None else "n/a"
+            record.features.append(SeqFeature(
+                location=loc,
+                type="misc_recomb",
+                qualifiers={
+                    "label": [f"J{j + 1}"],
+                    "note": [
+                        f"Gibson / HiFi junction J{j + 1} ({ovLen} bp, Tm {tmStr}, ΔG°50 {dgStr})"
+                    ],
+                },
+            ))
+
+    return SequenceRevision.fromSeqRecord(record, moleculeType="DNA"), partSpans, junctionBounds, False
+
+
+def _finalizeGibsonJunctions(
+    cores: Sequence[_ResolvedCore],
+    junctionMeta: list[dict[str, object]],
+    productRevision: SequenceRevision | None,
+    allWarnings: list[str],
+) -> tuple[GibsonJunctionResult, ...]:
     junctionResults: list[GibsonJunctionResult] = []
     for meta in junctionMeta:
         leftIdx = int(meta["leftIdx"])
@@ -1498,23 +1746,108 @@ def designGibsonAssembly(
             reason=str(meta["reason"]),
             warnings=tuple(dict.fromkeys(jWarnings)),
         ))
+    return tuple(junctionResults)
 
+
+def designGibsonAssembly(
+    parts: Sequence[GibsonPartSpec],
+    *,
+    junctionSpecs: Sequence[GibsonJunctionSpec] = (),
+    settings: GibsonDesignSettings | None = None,
+    catalogue: RestrictionCatalogueReader | None = None,
+    constructName: str = "Gibson construct",
+    isCanceled: Callable[[], bool] | None = None,
+    operationId: str | None = None,
+    createdAt: str | None = None,
+) -> GibsonDesignResult:
+    """Design a complete multi-mode Gibson / NEBuilder HiFi assembly, primers, and verified construct."""
+    opts = settings if settings is not None else GibsonDesignSettings()
+    resolvedOperationId = operationId if operationId is not None else str(uuid4())
+    resolvedCreatedAt = createdAt if createdAt is not None else datetime.now(timezone.utc).isoformat()
+    partTuple = tuple(parts)
+    canceled = isCanceled if isCanceled is not None else (lambda: False)
+
+    def _emptyResult(status: GibsonAssemblyStatus, warnings: tuple[str, ...]) -> GibsonDesignResult:
+        return GibsonDesignResult(
+            operationId=resolvedOperationId,
+            status=status,
+            settings=opts,
+            parts=partTuple,
+            preparedParts=(),
+            junctions=(),
+            oligos=(),
+            sangerPrimers=(),
+            product=None,
+            productPartSpans=(),
+            warnings=warnings,
+            createdAt=resolvedCreatedAt,
+        )
+
+    validationError = _validateGibsonParts(partTuple, opts)
+    if validationError is not None:
+        return _emptyResult(validationError[0], (validationError[1],))
+
+    spacerMap = {spec.junctionIndex: spec.spacerBases for spec in junctionSpecs}
+    allWarnings: list[str] = []
+    if opts.kit == "classic_gibson" and any(part.mode == "ssdna_bridge" for part in partTuple):
+        allWarnings.append(
+            "Single-stranded DNA (ssDNA) bridging oligos require NEBuilder HiFi DNA Assembly Master Mix "
+            "(with 3′ proofreading); Classic Gibson Master Mix is unsupported for ssDNA bridging."
+        )
+
+    cores: list[_ResolvedCore] = []
+    for spec in partTuple:
+        if canceled():
+            return _emptyResult("incomplete", ("Gibson design canceled.",))
+        try:
+            resolved = _resolvePartCore(spec, catalogue, opts.kit)
+        except ValueError as error:
+            return _emptyResult("incompatible", (str(error),))
+        cores.append(resolved)
+        if resolved.warnings:
+            allWarnings.extend(resolved.warnings)
+
+    planned = _planGibsonJunctions(cores, spacerMap, opts, canceled, allWarnings)
+    if planned is None:
+        return _emptyResult("incomplete", ("Gibson design canceled.",))
+    leftExt, rightExt, existingTrim, junctionMeta, anyIncompatible = planned
+
+    designed = _designPartOligos(cores, leftExt, rightExt, opts, canceled, allWarnings)
+    if designed is None:
+        return _emptyResult("incomplete", ("Gibson design canceled.",))
+    preparedParts, oligos = designed
+
+    _screenCrossJunctionSpecificity(junctionMeta, allWarnings)
+
+    productRevision: SequenceRevision | None = None
+    partSpans: list[tuple[str, int, int]] = []
+    junctionBounds: list[tuple[int, int, int]] = []
+    if not anyIncompatible:
+        productRevision, partSpans, junctionBounds, overTrimmed = _assembleGibsonProduct(
+            cores, existingTrim, spacerMap, junctionMeta, opts, constructName, resolvedOperationId, allWarnings,
+        )
+        if overTrimmed:
+            anyIncompatible = True
+
+    junctionResults = _finalizeGibsonJunctions(cores, junctionMeta, productRevision, allWarnings)
     sangerPrimers: tuple[GibsonOligoOrderItem, ...] = ()
     if productRevision is not None and opts.designSangerPrimers and not canceled():
-        sangerPrimers = _designSangerVerificationPrimers(productRevision, junctionBounds, opts.chemistry)
+        sangerPrimers = _designSangerVerificationPrimers(
+            productRevision, junctionBounds, opts.chemistry, isCanceled=canceled,
+        )
 
     finalStatus: GibsonAssemblyStatus = "completed" if productRevision is not None and not anyIncompatible else "incompatible"
     return GibsonDesignResult(
-        operationId=operationId,
+        operationId=resolvedOperationId,
         status=finalStatus,
         settings=opts,
         parts=partTuple,
         preparedParts=tuple(preparedParts),
-        junctions=tuple(junctionResults),
+        junctions=junctionResults,
         oligos=tuple(oligos),
         sangerPrimers=sangerPrimers,
         product=productRevision,
         productPartSpans=tuple(partSpans),
         warnings=tuple(dict.fromkeys(allWarnings)),
-        createdAt=createdAt,
+        createdAt=resolvedCreatedAt,
     )

@@ -119,42 +119,42 @@ class _PublicationWitness:
 def _observeTarget(path: Path, byteCount: int, *, sync: bool = False) -> _ObservedTarget | None:
     try:
         info = path.lstat()
-    except FileNotFoundError:
-        return None
-    if not stat.S_ISREG(info.st_mode):
-        raise ExportPendingError(f"Export destination is not a regular file: {path}")
-    if info.st_size != byteCount:
-        return _ObservedTarget(info, None)
-    if os.name == "nt":
-        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        if not stat.S_ISREG(info.st_mode):
+            raise ExportPendingError(f"Export destination is not a regular file: {path}")
+        if info.st_size != byteCount:
+            return _ObservedTarget(info, None)
+        if os.name == "nt":
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+            with os.fdopen(os.open(path, flags), "rb") as source:
+                opened = os.fstat(source.fileno())
+                if fileStatVersion(opened) != fileStatVersion(info):
+                    raise ExportPendingError(f"Export destination changed during verification: {path}")
+                raw = source.read(byteCount + 1)
+                finished = os.fstat(source.fileno())
+                if (
+                    fileStatVersion(finished) != fileStatVersion(opened)
+                    or finished.st_ctime_ns != opened.st_ctime_ns
+                    or fileStatVersion(path.lstat()) != fileStatVersion(info)
+                    or len(raw) != byteCount
+                ):
+                    raise ExportPendingError(f"Export destination changed during verification: {path}")
+            if sync:
+                syncFilePath(path)
+                if fileStatVersion(path.lstat()) != fileStatVersion(info):
+                    raise ExportPendingError(f"Export destination changed during verification: {path}")
+            return _ObservedTarget(info, raw)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         with os.fdopen(os.open(path, flags), "rb") as source:
-            opened = os.fstat(source.fileno())
-            if fileStatVersion(opened) != fileStatVersion(info):
+            if fileStatVersion(os.fstat(source.fileno())) != fileStatVersion(info):
                 raise ExportPendingError(f"Export destination changed during verification: {path}")
             raw = source.read(byteCount + 1)
-            finished = os.fstat(source.fileno())
-            if (
-                fileStatVersion(finished) != fileStatVersion(opened)
-                or finished.st_ctime_ns != opened.st_ctime_ns
-                or fileStatVersion(path.lstat()) != fileStatVersion(info)
-                or len(raw) != byteCount
-            ):
-                raise ExportPendingError(f"Export destination changed during verification: {path}")
-        if sync:
-            syncFilePath(path)
-            if fileStatVersion(path.lstat()) != fileStatVersion(info):
+            if sync:
+                syncDescriptor(source.fileno())
+            if fileStatVersion(path.lstat()) != fileStatVersion(info) or len(raw) != byteCount:
                 raise ExportPendingError(f"Export destination changed during verification: {path}")
         return _ObservedTarget(info, raw)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    with os.fdopen(os.open(path, flags), "rb") as source:
-        if fileStatVersion(os.fstat(source.fileno())) != fileStatVersion(info):
-            raise ExportPendingError(f"Export destination changed during verification: {path}")
-        raw = source.read(byteCount + 1)
-        if sync:
-            syncDescriptor(source.fileno())
-        if fileStatVersion(path.lstat()) != fileStatVersion(info) or len(raw) != byteCount:
-            raise ExportPendingError(f"Export destination changed during verification: {path}")
-    return _ObservedTarget(info, raw)
+    except FileNotFoundError:
+        return None
 
 
 def _publicationWitness(row: sqlite3.Row) -> _PublicationWitness | None:

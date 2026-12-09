@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import AbstractContextManager, closing
 from hashlib import file_digest
+from itertools import pairwise
 import json
 import os
 from pathlib import Path
@@ -49,7 +50,7 @@ from openplasmid.storage.project_core import (
 )
 from openplasmid.storage.project_edits import validateAnnotationStep
 from openplasmid.storage.project_exports import verifyExportRows
-from openplasmid.storage.project_gibson import verifyGibsonRecords
+from openplasmid.storage.project_gibson import verifyGibsonDesigns, verifyGibsonRecords
 from openplasmid.storage.project_parents import verifyDeclaredParents
 from openplasmid.storage.project_pcr import loadPcrRun, verifyPcrRuns
 from openplasmid.storage.project_runs import (
@@ -93,7 +94,8 @@ def _verifyRevisions(connection: sqlite3.Connection) -> None:
         "SELECT child_revision_id, parent_revision_id FROM annotation_steps",
     )) if hasAnnotations else {}
     verified = set()
-    for revisionId in steps:
+    for startRevisionId in steps:
+        revisionId = startRevisionId
         seen = set()
         while revisionId in steps and revisionId not in verified:
             if revisionId in seen:
@@ -277,7 +279,7 @@ def _verifyAnnotationRequest(
         step = loadAnnotationStep(connection, savedId)
         if step is None or tuple(step) != (revisionIds[-1], 1):
             return False
-    for parent, child in zip(revisionIds, revisionIds[1:]):
+    for parent, child in pairwise(revisionIds):
         step = loadAnnotationStep(connection, child)
         if step is None or tuple(step) != (parent, 0):
             return False
@@ -498,6 +500,7 @@ def verifyProject(
         if version >= 8:
             verifyDeclaredParents(connection)
         verifyGibsonRecords(connection, version)
+        verifyGibsonDesigns(connection, version)
         if version >= 2:
             for recordId, preferredName in connection.execute(
                 "SELECT record_id, preferred_name FROM records WHERE preferred_name IS NOT NULL"

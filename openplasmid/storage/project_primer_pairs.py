@@ -1,6 +1,6 @@
 """Store a project's named pairs while sharing immutable primer revisions with PCR runs."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 import sqlite3
 
@@ -152,6 +152,41 @@ def saveProjectPrimerPair(
         if stored is not None:
             _releasePairRevisions(connection, stored)
     return pair
+
+
+def saveProjectPrimerPairs(
+    openWrite: Callable[..., AbstractContextManager[sqlite3.Connection]],
+    pairs: Sequence[SavedPrimerPair],
+    *,
+    timeout: float = 30.0,
+) -> tuple[SavedPrimerPair, ...]:
+    """Store multiple primer pairs in one atomic write transaction, deduplicating existing entries."""
+    if not pairs:
+        return ()
+    storedList: list[SavedPrimerPair] = []
+    with openWrite(timeout=timeout) as connection:
+        existing = listStoredPrimerPairs(connection) if projectHeader(connection) >= 9 else ()
+        seenKeys = {
+            (item.name.casefold(), item.forward.sequence.upper(), item.reverse.sequence.upper())
+            for item in existing
+        }
+        for pair in pairs:
+            key = (pair.name.casefold(), pair.forward.sequence.upper(), pair.reverse.sequence.upper())
+            if key in seenKeys:
+                continue
+            seenKeys.add(key)
+            storePrimerRevision(connection, pair.forward)
+            storePrimerRevision(connection, pair.reverse)
+            connection.execute(
+                "INSERT INTO saved_primer_pairs "
+                "(pair_id, name, forward_primer_revision_id, reverse_primer_revision_id) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT(pair_id) DO NOTHING",
+                (pair.pairId, pair.name, pair.forward.revisionId, pair.reverse.revisionId),
+            )
+            storedList.append(pair)
+        if not storedList:
+            connection.rollback()
+    return tuple(storedList)
 
 
 def deleteProjectPrimerPair(

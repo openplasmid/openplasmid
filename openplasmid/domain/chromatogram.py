@@ -83,6 +83,8 @@ class PileupBaseStats:
     def __post_init__(self) -> None:
         if type(self.position) is not int or self.position < 0:
             raise ValueError("Pileup position must be a non-negative integer.")
+        if type(self.consensusBase) is not str:
+            raise ValueError(f"Unsupported consensus base: {self.consensusBase!r}.")
         base = self.consensusBase.upper()
         if base not in ("A", "C", "G", "T", "N"):
             raise ValueError(f"Unsupported consensus base: {self.consensusBase!r}.")

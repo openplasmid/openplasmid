@@ -165,6 +165,49 @@ def _existingAnnotationContext(
     return sameLocus, tuple(dict.fromkeys(overlaps))
 
 
+def _scanTagInStream(
+    revision: SequenceRevision,
+    tagLabel: str,
+    peptide: str,
+    protein: str,
+    codons: Sequence[CodonPlacement],
+    strand: int,
+    sourceName: str,
+    hits: list[OfflineMotifHit],
+    seenKeys: set[tuple[tuple[SelectionSegment, ...], int, str]],
+    coveredByLongerTag: dict[int, list[set[int]]],
+) -> None:
+    startIdx = 0
+    while (foundAt := protein.find(peptide, startIdx)) != -1:
+        startIdx = foundAt + 1
+        matchedCodons = codons[foundAt:foundAt + len(peptide)]
+        parts = _codonsToParts(matchedCodons, strand)
+        if not parts or not revision.containsStrandParts(parts, strand):
+            continue
+        key = (parts, strand, tagLabel)
+        if key in seenKeys:
+            continue
+        baseSet = _partsBaseSet(parts)
+        # Suppress shorter embedded tags (e.g. 6xHis inside 8xHis, FLAG inside 3xFLAG).
+        if any(baseSet.issubset(existing) for existing in coveredByLongerTag.get(strand, ())):
+            continue
+        seenKeys.add(key)
+        coveredByLongerTag.setdefault(strand, []).append(baseSet)
+        already, overlaps = _existingAnnotationContext(revision, parts, strand, tagLabel)
+        hits.append(OfflineMotifHit(
+            hitId=_hitId(tagLabel, "misc_feature", "peptide_tag", parts, strand),
+            label=tagLabel,
+            featureType="misc_feature",
+            category="peptide_tag",
+            parts=parts,
+            strand=strand,
+            matchedSequence=peptide,
+            evidence=f"Translated peptide tag ({peptide}) in {sourceName}",
+            alreadyAnnotated=already,
+            overlappingLabels=overlaps,
+        ))
+
+
 def _scanCodingStream(
     revision: SequenceRevision,
     protein: str,
@@ -176,35 +219,10 @@ def _scanCodingStream(
     coveredByLongerTag: dict[int, list[set[int]]],
 ) -> None:
     for tagLabel, peptide in _PEPTIDE_TAGS:
-        startIdx = 0
-        while (foundAt := protein.find(peptide, startIdx)) != -1:
-            startIdx = foundAt + 1
-            matchedCodons = codons[foundAt:foundAt + len(peptide)]
-            parts = _codonsToParts(matchedCodons, strand)
-            if not parts or not revision.containsStrandParts(parts, strand):
-                continue
-            key = (parts, strand, tagLabel)
-            if key in seenKeys:
-                continue
-            baseSet = _partsBaseSet(parts)
-            # Suppress shorter embedded tags (e.g. 6xHis inside 8xHis, FLAG inside 3xFLAG).
-            if any(baseSet.issubset(existing) for existing in coveredByLongerTag.get(strand, ())):
-                continue
-            seenKeys.add(key)
-            coveredByLongerTag.setdefault(strand, []).append(baseSet)
-            already, overlaps = _existingAnnotationContext(revision, parts, strand, tagLabel)
-            hits.append(OfflineMotifHit(
-                hitId=_hitId(tagLabel, "misc_feature", "peptide_tag", parts, strand),
-                label=tagLabel,
-                featureType="misc_feature",
-                category="peptide_tag",
-                parts=parts,
-                strand=strand,
-                matchedSequence=peptide,
-                evidence=f"Translated peptide tag ({peptide}) in {sourceName}",
-                alreadyAnnotated=already,
-                overlappingLabels=overlaps,
-            ))
+        _scanTagInStream(
+            revision, tagLabel, peptide, protein, codons, strand,
+            sourceName, hits, seenKeys, coveredByLongerTag,
+        )
 
 
 def _translateCandidateCodons(
@@ -246,15 +264,13 @@ def scanPeptideTags(
     coveredByLongerTag: dict[int, list[set[int]]] = {}
 
     preference = GeneticCodePreference(tableId=tableId)
+    streams: list[tuple[str, Sequence[CodonPlacement], int, str]] = []
     for cds in translateAllCds(revision, preference):
         if isCanceled():
             raise InterruptedError("Motif scan was canceled.")
         if not cds.isValid or cds.strand not in (1, -1):
             continue
-        _scanCodingStream(
-            revision, cds.proteinSequence, cds.codons, cds.strand,
-            f"CDS {cds.label}", hits, seenKeys, coveredByLongerTag,
-        )
+        streams.append((cds.proteinSequence, cds.codons, cds.strand, f"CDS {cds.label}"))
 
     if includeOrfs:
         orfReview = scanOrfs(
@@ -271,10 +287,21 @@ def scanPeptideTags(
             protein, codons = _translateCandidateCodons(
                 forwardLetters, reverseLetters, candidate.parts, candidate.strand, table, tableId,
             )
-            _scanCodingStream(
-                revision, protein, codons, candidate.strand,
+            streams.append((
+                protein,
+                codons,
+                candidate.strand,
                 f"ORF ({candidate.lengthAa:,} aa, frame {candidate.frame:+d})",
-                hits, seenKeys, coveredByLongerTag,
+            ))
+
+    # Scan longest/most-specific tags first across all streams so longer ORF tags subsume shorter CDS tags.
+    for tagLabel, peptide in _PEPTIDE_TAGS:
+        if isCanceled():
+            raise InterruptedError("Motif scan was canceled.")
+        for protein, codons, strand, sourceName in streams:
+            _scanTagInStream(
+                revision, tagLabel, peptide, protein, codons, strand,
+                sourceName, hits, seenKeys, coveredByLongerTag,
             )
     return tuple(hits)
 
@@ -346,7 +373,7 @@ def scanSavedPrimerLabels(
     )
     hits: list[OfflineMotifHit] = []
     seenLoci: set[tuple[tuple[SelectionSegment, ...], int, str]] = set()
-    for (_name, _fullSequence, _tailLength), (displayName, primer) in seenPrimers.items():
+    for displayName, primer in seenPrimers.values():
         if isCanceled():
             raise InterruptedError("Motif scan was canceled.")
         preview = previewPrimerBindings(revision, primer, settings, isCanceled=isCanceled)

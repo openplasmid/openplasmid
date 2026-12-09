@@ -6,9 +6,15 @@ from graphlib import CycleError, TopologicalSorter
 import json
 import sqlite3
 
-from openplasmid.domain.gibson_record import GibsonRecord
+from openplasmid.domain.gibson_record import GibsonDesignSnapshot, GibsonRecord
+from openplasmid.storage.gibson_codec import decodeGibsonDesignPayload, encodeGibsonDesignPayload
 from openplasmid.storage.project_core import ProjectError, projectHeader, requireSequencingReader
-from openplasmid.storage.project_schema import GIBSON_SCHEMA, GIBSON_SCHEMA_VERSION
+from openplasmid.storage.project_schema import (
+    GIBSON_DESIGN_SCHEMA,
+    GIBSON_DESIGN_SCHEMA_VERSION,
+    GIBSON_SCHEMA,
+    GIBSON_SCHEMA_VERSION,
+)
 
 
 def _readRecords(
@@ -143,3 +149,112 @@ def saveGibsonRecord(
             ((childId, ordinal, parentId) for ordinal, parentId in enumerate(record.parentRevisionIds)),
         )
         _verifyAcyclic(_readRecords(connection))
+
+
+def verifyGibsonDesigns(connection: sqlite3.Connection, version: int) -> None:
+    """Validate stored v15 Gibson design snapshot rows when opening or backing up a project."""
+    table = connection.execute(
+        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'gibson_designs'",
+    ).fetchone()
+    if version < GIBSON_DESIGN_SCHEMA_VERSION:
+        if table is not None:
+            raise ProjectError(
+                f"Gibson design snapshots require project schema version {GIBSON_DESIGN_SCHEMA_VERSION}."
+            )
+        return
+    if table is None:
+        raise ProjectError("Missing Gibson design snapshots table.")
+    for designId, productRevId, constructName, createdAt, payloadJson in connection.execute(
+        "SELECT d.design_id, d.product_revision_id, d.construct_name, d.created_at, d.payload_json "
+        "FROM gibson_designs d",
+    ):
+        named = connection.execute(
+            "SELECT json_extract(r.payload, '$.molecule_type') "
+            "FROM named_records n JOIN revisions r USING (record_id, revision_id) "
+            "WHERE n.revision_id = ?",
+            (productRevId,),
+        ).fetchone()
+        if named is None or named[0] != "DNA":
+            raise ProjectError(
+                f"Invalid Gibson design product revision {productRevId!r} on {designId!r}."
+            )
+        try:
+            snap = decodeGibsonDesignPayload(payloadJson)
+        except ValueError as error:
+            raise ProjectError(f"Corrupt Gibson design snapshot {designId!r}: {error}") from error
+        if (
+            snap.designId != designId
+            or snap.productRevisionId != productRevId
+            or snap.constructName != constructName
+            or snap.createdAt != createdAt
+        ):
+            raise ProjectError(f"Gibson design snapshot metadata mismatch on {designId!r}.")
+
+
+def getGibsonDesign(connection: sqlite3.Connection, productRevisionId: str) -> GibsonDesignSnapshot | None:
+    """Return the saved reconstructable Gibson design snapshot for a product revision, if any."""
+    if projectHeader(connection) < GIBSON_DESIGN_SCHEMA_VERSION:
+        return None
+    row = connection.execute(
+        "SELECT payload_json FROM gibson_designs WHERE product_revision_id = ?",
+        (productRevisionId,),
+    ).fetchone()
+    if row is None:
+        return None
+    return decodeGibsonDesignPayload(row[0])
+
+
+def listGibsonDesigns(connection: sqlite3.Connection) -> tuple[GibsonDesignSnapshot, ...]:
+    """Return all saved Gibson design snapshots ordered newest first."""
+    if projectHeader(connection) < GIBSON_DESIGN_SCHEMA_VERSION:
+        return ()
+    rows = connection.execute(
+        "SELECT payload_json FROM gibson_designs ORDER BY created_at DESC, design_id DESC",
+    ).fetchall()
+    return tuple(decodeGibsonDesignPayload(row[0]) for row in rows)
+
+
+def saveGibsonDesign(
+    openWrite: Callable[[], AbstractContextManager[sqlite3.Connection]],
+    snapshot: GibsonDesignSnapshot,
+) -> None:
+    """Persist a reconstructable Gibson design snapshot, lazily upgrading to schema v15."""
+    payloadJson = encodeGibsonDesignPayload(snapshot)
+    with openWrite() as connection:
+        named = connection.execute(
+            "SELECT json_extract(r.payload, '$.molecule_type') "
+            "FROM named_records n JOIN revisions r USING (record_id, revision_id) "
+            "WHERE n.revision_id = ?",
+            (snapshot.productRevisionId,),
+        ).fetchone()
+        if named is None:
+            raise KeyError(f"No named project revision {snapshot.productRevisionId!r}.")
+        if named[0] != "DNA":
+            raise ProjectError(f"Gibson designs require a named DNA product revision ({snapshot.productRevisionId!r}).")
+        version = projectHeader(connection)
+        if version < GIBSON_SCHEMA_VERSION:
+            requireSequencingReader(connection)
+            for statement in GIBSON_SCHEMA:
+                connection.execute(statement)
+            connection.execute(f"PRAGMA user_version = {GIBSON_SCHEMA_VERSION}")
+            version = GIBSON_SCHEMA_VERSION
+        if version < GIBSON_DESIGN_SCHEMA_VERSION:
+            for statement in GIBSON_DESIGN_SCHEMA:
+                connection.execute(statement)
+            connection.execute(f"PRAGMA user_version = {GIBSON_DESIGN_SCHEMA_VERSION}")
+        connection.execute(
+            "INSERT INTO gibson_designs (design_id, product_revision_id, construct_name, created_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(product_revision_id) DO UPDATE SET "
+            "design_id = excluded.design_id, "
+            "construct_name = excluded.construct_name, "
+            "created_at = excluded.created_at, "
+            "payload_json = excluded.payload_json",
+            (
+                snapshot.designId,
+                snapshot.productRevisionId,
+                snapshot.constructName,
+                snapshot.createdAt,
+                payloadJson,
+            ),
+        )

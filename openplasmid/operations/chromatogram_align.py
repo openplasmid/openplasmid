@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
-from itertools import islice
+from itertools import islice, pairwise
 
 from Bio.Align import Alignment, PairwiseAligner, substitution_matrices
 from Bio.Data import IUPACData
@@ -134,11 +134,11 @@ def _mappedPositions(
     positions: list[int | None] = [None] * len(query)
     coordinates = alignment.coordinates.T.tolist()
     paired = matches = 0
-    for (refStart, queryStart), (refEnd, queryEnd) in zip(coordinates, coordinates[1:]):
+    for (refStart, queryStart), (refEnd, queryEnd) in pairwise(coordinates):
         if refStart == refEnd or queryStart == queryEnd:
             continue
         paired += refEnd - refStart
-        for refIndex, queryIndex in zip(range(refStart, refEnd), range(queryStart, queryEnd)):
+        for refIndex, queryIndex in zip(range(refStart, refEnd), range(queryStart, queryEnd), strict=True):
             absolutePosition = windowStart + refIndex
             positions[queryIndex] = absolutePosition % referenceLength
             base = query[queryIndex]
@@ -149,6 +149,34 @@ def _mappedPositions(
     if paired < minimumPaired or matches < minimumMatches or 5 * matches < 3 * paired:
         return None
     return tuple(positions)
+
+
+def _matchLocus(match: _Match) -> tuple[int, int, int, int, int]:
+    firstQ = next(i for i, pos in enumerate(match.positions) if pos is not None)
+    lastQ = next(i for i in range(len(match.positions) - 1, -1, -1) if match.positions[i] is not None)
+    firstRef = match.positions[firstQ]
+    lastRef = match.positions[lastQ]
+    assert firstRef is not None and lastRef is not None
+    return (match.strand, firstQ, firstRef, lastQ, lastRef)
+
+
+def _preferCanonicalPlacement(
+    candidate: tuple[int | None, ...], current: tuple[int | None, ...], referenceLength: int,
+) -> bool:
+    """Resolve equivalent gap placements at the same locus deterministically (left-aligned)."""
+    for idx, (candPos, curPos) in enumerate(zip(candidate, current, strict=True)):
+        if candPos == curPos:
+            continue
+        if candPos is None:
+            return True
+        if curPos is None:
+            return False
+        if idx > 0 and candidate[idx - 1] is not None and candidate[idx - 1] == current[idx - 1]:
+            prev = candidate[idx - 1]
+            assert prev is not None
+            return (candPos - prev) % referenceLength > (curPos - prev) % referenceLength
+        return candPos < curPos
+    return False
 
 
 def _searchWindows(
@@ -186,8 +214,11 @@ def _searchWindows(
                 if match is None or score > match.score:
                     match, ambiguous = candidate, False
                 elif candidate != match:
-                    ambiguous = True
-                    break
+                    if _matchLocus(candidate) != _matchLocus(match):
+                        ambiguous = True
+                        break
+                    if _preferCanonicalPlacement(candidate.positions, match.positions, referenceLength):
+                        match = candidate
     return match, ambiguous, invalidScore
 
 

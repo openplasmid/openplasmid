@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import groupby
+from math import isfinite
+import re
 
 from Bio.Data.IUPACData import ambiguous_dna_values
 
@@ -19,7 +22,7 @@ from openplasmid.operations.pcr import (
     PcrSettings, findNearMatchOffTargetSites, previewPrimerBindings,
 )
 from openplasmid.operations.primer_structures import (
-    assessPrimerStructures, estimatePrimerMelting,
+    assessHeterodimer, assessSinglePrimerStructures, estimatePrimerMelting,
 )
 
 
@@ -44,11 +47,27 @@ class PrimerDesignOptions:
     maxCandidates: int = 5
 
     def __post_init__(self) -> None:
-        if not 10 <= self.minLength <= self.maxLength <= 60:
+        if (
+            type(self.minLength) is not int
+            or type(self.maxLength) is not int
+            or not 10 <= self.minLength <= self.maxLength <= 60
+        ):
             raise ValueError("Primer length bounds must lie within 10–60 nt.")
+        for fieldName in ("minTmC", "targetTmC", "maxTmC", "maxTmDiffC", "minGcPercent", "maxGcPercent"):
+            val = getattr(self, fieldName)
+            if type(val) not in (int, float) or not isfinite(val):
+                raise ValueError(f"{fieldName} must be a finite number.")
         if not 0.0 <= self.minTmC <= self.targetTmC <= self.maxTmC <= 95.0:
             raise ValueError("Primer Tm bounds must satisfy minTmC <= targetTmC <= maxTmC.")
-        if self.maxCandidates < 1:
+        if not 0.0 <= self.maxTmDiffC <= 50.0:
+            raise ValueError("maxTmDiffC must lie within 0–50 °C.")
+        if not 0.0 <= self.minGcPercent <= self.maxGcPercent <= 100.0:
+            raise ValueError("Primer GC bounds must satisfy 0 <= minGcPercent <= maxGcPercent <= 100.")
+        if type(self.maxHomopolymer) is not int or self.maxHomopolymer < 1:
+            raise ValueError("maxHomopolymer must be a positive integer.")
+        if not isinstance(self.chemistry, PrimerChemistry):
+            raise ValueError("chemistry must be a PrimerChemistry instance.")
+        if type(self.maxCandidates) is not int or self.maxCandidates < 1:
             raise ValueError("maxCandidates must be at least 1.")
 
 
@@ -68,10 +87,14 @@ class DesignedPrimerPair:
 
 def _extractRegion(sequence: str, start: int, end: int, *, circular: bool) -> str:
     length = len(sequence)
+    if length == 0:
+        raise ValueError("Template sequence must not be empty.")
     if not circular:
         if not 0 <= start < end <= length:
             raise ValueError("Target bounds must lie inside the linear template.")
         return sequence[start:end]
+    if start == end:
+        raise ValueError("Target bounds must span at least one base.")
     start %= length
     end %= length
     if end <= start:
@@ -115,12 +138,10 @@ def _singlePrimerScore(
         warnings.append(f"{role} lacks a 3′ GC clamp.")
 
     # Evaluate hairpin and self-dimer on the candidate oligo.
-    partner = PrimerEntry("Reverse" if role == "Forward" else "Forward", "ACGTACGTACGTACGTAC", "")
-    pairArgs = (entry, partner) if role == "Forward" else (partner, entry)
-    checks = assessPrimerStructures(*pairArgs, options.chemistry, isCanceled=canceled)
-    if canceled():
+    checks = assessSinglePrimerStructures(entry, options.chemistry, isCanceled=canceled)
+    if canceled() or len(checks) != 2:
         return None
-    hp, sd = (checks[0], checks[1]) if role == "Forward" else (checks[2], checks[3])
+    hp, sd = checks
     if hp.predicted:
         penalty += 8.0
         warnings.append(f"{role} hairpin ({hp.tmC:.1f} °C).")
@@ -132,14 +153,19 @@ def _singlePrimerScore(
 
     # Check whole-template uniqueness (exact + near-match off-target binding).
     rev = PrimerRevision(role, sequence)
-    exactPreview = previewPrimerBindings(template, rev, PcrSettings(chemistry=options.chemistry))
+    pcrSettings = PcrSettings(
+        chemistry=options.chemistry,
+        allowStickyTemplate=(template.duplexGeometry is not None),
+        maxTemplateBp=min(8_000_000, max(1_000_000, len(template))),
+    )
+    exactPreview = previewPrimerBindings(template, rev, pcrSettings, isCanceled=canceled)
     if canceled():
         return None
     if len(exactPreview.sites) != 1:
         penalty += 25.0 * abs(len(exactPreview.sites) - 1)
         warnings.append(f"{role} has {len(exactPreview.sites)} exact template sites.")
     nearSites = findNearMatchOffTargetSites(
-        template, rev, PcrSettings(chemistry=options.chemistry), isCanceled=canceled,
+        template, rev, pcrSettings, isCanceled=canceled,
     )
     if canceled():
         return None
@@ -202,13 +228,12 @@ def designPcrPrimers(
             if tmDiff > opts.maxTmDiffC:
                 pairPenalty += (tmDiff - opts.maxTmDiffC) * 5.0
                 warnings.append(f"Primer ΔTm ({tmDiff:.1f} °C) exceeds {opts.maxTmDiffC:.1f} °C.")
-            checks = assessPrimerStructures(
+            het = assessHeterodimer(
                 PrimerEntry("Forward", fSeq, ""), PrimerEntry("Reverse", rSeq, ""), opts.chemistry,
                 isCanceled=canceled,
             )
-            if canceled() or not checks:
+            if canceled() or het is None:
                 return ()
-            het = checks[-1]
             if het.predicted:
                 pairPenalty += 18.0 if het.threePrimeExtendable else 9.0
                 warnings.append(
@@ -239,23 +264,37 @@ def _concreteMotif(motif: str) -> str:
     return "".join(resolved)
 
 
+@lru_cache(maxsize=256)
+def _degenerateMotifRegex(motif: str) -> re.Pattern[str]:
+    parts = []
+    for ch in motif:
+        letters = ambiguous_dna_values[ch]
+        parts.append(letters if len(letters) == 1 else f"[{letters}]")
+    return re.compile(f"(?={''.join(parts)})")
+
+
 def _motifMatchesRegion(motif: str, sequence: str) -> int:
-    """Count occurrences of an IUPAC motif on either strand of an unmethylated dsDNA amplicon."""
+    """Count overlapping occurrences of an IUPAC motif on either strand of an unmethylated dsDNA amplicon."""
     seq = sequence.upper()
-    revSeq = reverseComplementBases(seq, "DNA")
     m = motif.upper()
     mLen = len(m)
     if mLen == 0 or "|" in m or len(seq) < mLen:
         return 0
     if any(ch not in ambiguous_dna_values for ch in m):
         return 0
-    allowed = [frozenset(ambiguous_dna_values[ch]) for ch in m]
     palindromic = reverseComplementBases(m, "DNA") == m
+    strands = (seq,) if palindromic else (seq, reverseComplementBases(seq, "DNA"))
     hits = 0
-    for strandSeq in (seq,) if palindromic else (seq, revSeq):
-        for pos in range(len(strandSeq) - mLen + 1):
-            if all(strandSeq[pos + k] in allowed[k] for k in range(mLen)):
+    if set(m) <= DEFINITE_DNA_BASES:
+        for strandSeq in strands:
+            pos = strandSeq.find(m)
+            while pos != -1:
                 hits += 1
+                pos = strandSeq.find(m, pos + 1)
+    else:
+        pattern = _degenerateMotifRegex(m)
+        for strandSeq in strands:
+            hits += sum(1 for _ in pattern.finditer(strandSeq))
     return hits
 
 

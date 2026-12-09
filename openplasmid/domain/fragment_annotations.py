@@ -3,7 +3,7 @@
 from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
-from itertools import groupby
+from itertools import groupby, pairwise
 from typing import TYPE_CHECKING
 
 from Bio.SeqFeature import CompoundLocation, SeqFeature, SimpleLocation
@@ -140,7 +140,7 @@ def groupCircularAnnotationPlacements(
     adjacent = [()]
     adjacent.extend(
         _uncertainAdjacentDirections(before, after, length, unverifiedTraversal)
-        for before, after in zip(parts, parts[1:])
+        for before, after in pairwise(parts)
     )
     adjacent.append(())
     ordered = []
@@ -163,7 +163,7 @@ def groupCircularAnnotationPlacements(
         for piece in ordered
     ]
     groups = [[ordered[0].location]]
-    for index, (previous, current) in enumerate(zip(ordered, ordered[1:])):
+    for index, (previous, current) in enumerate(pairwise(ordered)):
         delta = offsets[index + 1] - offsets[index]
         before, after = parts[previous.sourcePart], parts[current.sourcePart]
         if previous.sourcePart == current.sourcePart:
@@ -218,7 +218,7 @@ def _splitPlacements(
     if not placements:
         return []
     groups = [[placements[0].location]]
-    for previous, current in zip(placements, placements[1:]):
+    for previous, current in pairwise(placements):
         strand = current.location.strand
         isSamePart = current.sourcePart == previous.sourcePart
         canSplit = previous.location.strand == strand and (
@@ -345,22 +345,31 @@ def mapDigestAnnotations(
     outputFeatures = []
     mappings = []
     pairs = featurePairs if featurePairs is not None else zip(template.features, source.features, strict=True)
-    for projection, original in pairs:
-        if preserveCdsEvidence and template.outputReference is not None:
-            original = protectProductException(original)
+    for projection, sourceFeature in pairs:
+        original = (
+            protectProductException(sourceFeature)
+            if preserveCdsEvidence and template.outputReference is not None
+            else sourceFeature
+        )
         if isUncut:
-            projected, partial = [original], hasPartialQualifier(
-                original,
+            uncutFeature = SeqFeature(
+                original.location,
+                type=original.type,
+                id=original.id,
+                qualifiers=deepcopy(original.qualifiers),
+            )
+            projected, partial = [uncutFeature], hasPartialQualifier(
+                uncutFeature,
                 includePcr=preserveAnnotationIntegrity,
                 includeAssembly=preserveAnnotationIntegrity,
             )
-            if preserveCdsEvidence and partial and original.type == "CDS":
-                original.qualifiers.pop("translation", None)
+            if preserveCdsEvidence and partial and uncutFeature.type == "CDS":
+                uncutFeature.qualifiers.pop("translation", None)
                 warnings.extend(retireProteinIdentity(
-                    original, f"only part of CDS {projection.label!r} is retained", sameLocus=True,
+                    uncutFeature, f"only part of CDS {projection.label!r} is retained", sameLocus=True,
                 ))
-            if preserveCdsEvidence and original.type == "CDS" and "transl_except" in original.qualifiers:
-                original.qualifiers[CDS_EXCEPTION_MAP] = deepcopy(original.qualifiers["transl_except"])
+            if preserveCdsEvidence and uncutFeature.type == "CDS" and "transl_except" in uncutFeature.qualifiers:
+                uncutFeature.qualifiers[CDS_EXCEPTION_MAP] = deepcopy(uncutFeature.qualifiers["transl_except"])
         else:
             projected, partial, featureWarnings = _projectFeature(
                 original, projection.label, sourceSpans, geometry,
@@ -544,9 +553,12 @@ def mapAssemblyAnnotations(
         if not metadataWarned and hasSourceMetadata(source):
             warnings.append("Record annotations and cross-references remain on the assembly inputs.")
             metadataWarned = True
-        for projection, original in zip(revision.features, source.features, strict=True):
-            if preserveCdsEvidence and revision.outputReference is not None:
-                original = protectProductException(original)
+        for projection, sourceFeature in zip(revision.features, source.features, strict=True):
+            original = (
+                protectProductException(sourceFeature)
+                if preserveCdsEvidence and revision.outputReference is not None
+                else sourceFeature
+            )
             child, partial, featureWarnings = _projectAssemblyFeature(
                 original, projection.label, geometry, placement.orientation,
                 placement.unrotatedOffset, originOffset, productLength,

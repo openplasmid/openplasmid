@@ -517,13 +517,9 @@ def resolveHistory(
                 continue
             checkpoint()
             active.add(revisionId)
-            try:
-                inspectedNode, inspectedParents = _inspectNode(
-                    current, project, sessionRuns, editSteps, checkpoint,
-                )
-            except BaseException:
-                active.discard(revisionId)
-                raise
+            inspectedNode, inspectedParents = _inspectNode(
+                current, project, sessionRuns, editSteps, checkpoint,
+            )
             cyclicParent = next((parent for parent in inspectedParents if parent.revisionId in active), None)
             if cyclicParent is not None:
                 detail = f"Ancestry returns to revision {cyclicParent.revisionId!r}."

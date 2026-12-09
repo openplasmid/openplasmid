@@ -92,7 +92,7 @@ def _verifyNewRestrictionRun(result: RestrictionDigest) -> None:
         raise ValueError("The recorded digest policies differ from the modeled policies.")
     if len(result.cuts) != len(expected.cuts):
         raise ValueError(f"Expected {len(expected.cuts)} cuts, recorded {len(result.cuts)}.")
-    for n, (recorded, modeled) in enumerate(zip(result.cuts, expected.cuts), 1):
+    for n, (recorded, modeled) in enumerate(zip(result.cuts, expected.cuts, strict=True), 1):
         if recorded != modeled:
             raise ValueError(
                 f"Cleavage boundaries or site evidence differ at cut {n}. "
@@ -281,7 +281,8 @@ class ProjectRunMixin:
         ):
             raise ProjectError("Restriction certification belongs to another result.")
         prepared = ()
-        if ancestors or ancestorCapture is not None or ancestorIndependent or ancestorViews:
+        if (ancestors or ancestorCapture is not None or ancestorIndependent
+                or ancestorViews or ancestorCertifications or ancestorAnnotations):
             prepared = self._prepareAnalysisRuns(
                 ancestors, ancestorCapture, ancestorIndependent, terminalTemplate=result.template,
                 annotations=ancestorAnnotations,
@@ -305,7 +306,7 @@ class ProjectRunMixin:
                 connection, prepared, ancestorCapture, ancestorIndependent,
                 certifications=ancestorCertifications, views=ancestorViews,
                 annotations=ancestorAnnotations,
-            ) if prepared or ancestorViews else None
+            ) if prepared or ancestorViews or ancestorCertifications or ancestorAnnotations else None
             newCapture = False
             if capture is not None:
                 capture, newCapture = self._registerCapture(
@@ -329,10 +330,16 @@ class ProjectRunMixin:
                 self._storeRestrictionView(connection, retained, view)
             if newCapture:
                 stagingId = f"restriction-{canonicalKey(operationId)}"
-                self._preserveArtifact(capture.source, capture.captureBytes, stagingId)
+                self._preserveArtifact(
+                    capture.source, capture.captureBytes, stagingId,
+                    promotedPaths=connection.newManagedArtifacts,
+                )
             if newAncestorCapture is not None:
                 stagingId = f"restriction-ancestor-{canonicalKey(operationId)}"
-                self._preserveArtifact(newAncestorCapture.source, newAncestorCapture.captureBytes, stagingId)
+                self._preserveArtifact(
+                    newAncestorCapture.source, newAncestorCapture.captureBytes, stagingId,
+                    promotedPaths=connection.newManagedArtifacts,
+                )
             return retained
 
     def _storeRestrictionRun(
@@ -358,7 +365,13 @@ class ProjectRunMixin:
                         f"Cannot certify a new run from restriction engine {result.engineVersion!r}. "
                         f"{error}"
                     ) from error
-            if int(result.engineVersion) >= 7:
+            try:
+                engineNumber = int(result.engineVersion)
+            except ValueError as error:
+                raise ProjectError(
+                    f"Unsupported restriction engine version {result.engineVersion!r}."
+                ) from error
+            if engineNumber >= 7:
                 requireCatalogueDigestReader(connection)
             elif result.engineVersion == "6":
                 requireCdsProjectionReader(connection)

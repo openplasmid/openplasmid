@@ -4,6 +4,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import astuple, dataclass, replace
 from functools import lru_cache
+from itertools import pairwise
 import json
 from math import isfinite
 import os
@@ -616,7 +617,7 @@ def _gapBoundaries(positions: tuple[int, ...], offset: int, strand: int) -> tupl
 def _alignedRows(reference: str, query: str, path: _Path) -> tuple[str, str]:
     referenceChunks = []
     queryChunks = []
-    for (refStart, queryStart), (refEnd, queryEnd) in zip(path, path[1:]):
+    for (refStart, queryStart), (refEnd, queryEnd) in pairwise(path):
         span = max(refEnd - refStart, queryEnd - queryStart)
         referenceChunks.append(reference[refStart:refEnd] or "-" * span)
         queryChunks.append(query[queryStart:queryEnd] or "-" * span)

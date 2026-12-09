@@ -208,7 +208,7 @@ def _candidateStarts(
     seen: set[int] = set()
     for index in range(seedCount):
         if isCanceled is not None and isCanceled():
-            return []
+            raise InterruptedError("Sequence search was canceled.")
         seedLen = q + (1 if index < rem else 0)
         seed = pattern[offset:offset + seedLen]
         maxSeedPos = limitStart + offset
@@ -272,7 +272,7 @@ def _matchNucleic(
     hits: list[SequenceSearchHit] = []
     for localStart in candidates:
         if isCanceled is not None and isCanceled():
-            break
+            raise InterruptedError("Sequence search was canceled.")
         mismatches = 0
         offsets: list[int] = []
         for idx in range(m):
@@ -330,7 +330,7 @@ def _matchProtein(
     hits: list[SequenceSearchHit] = []
     for localStart in candidates:
         if isCanceled is not None and isCanceled():
-            break
+            raise InterruptedError("Sequence search was canceled.")
         mismatches = 0
         offsets: list[int] = []
         for idx in range(m):
@@ -371,6 +371,10 @@ def searchSequence(
     isCanceled: Callable[[], bool] | None = None,
 ) -> SequenceSearchResult:
     """Search ``sequence`` for ``rawQuery`` allowing optional substitution mismatches."""
+    if strandFilter not in ("both", "forward", "reverse"):
+        raise ValueError(f"Unsupported strandFilter: {strandFilter!r}.")
+    if isCanceled is not None and isCanceled():
+        raise InterruptedError("Sequence search was canceled.")
     query, error = normalizeSearchQuery(rawQuery, moleculeType)
     if error or not query:
         return SequenceSearchResult(query, (), False, 0, error)
@@ -394,7 +398,7 @@ def searchSequence(
 
     for chunkStart in range(0, limitStart, _SEARCH_CHUNK_SIZE):
         if isCanceled is not None and isCanceled():
-            break
+            raise InterruptedError("Sequence search was canceled.")
         chunkEnd = min(limitStart, chunkStart + _SEARCH_CHUNK_SIZE)
         remaining = maxHits + 1 - len(hits)
         if remaining <= 0:

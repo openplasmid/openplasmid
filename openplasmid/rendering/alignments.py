@@ -29,6 +29,8 @@ def pairwiseFigure(
             f"Alignment figure supports up to {MAX_PAIRWISE_FIGURE_COLUMNS:,} columns at once; "
             "select a shorter range to export."
         )
+    if len(featureTracks) > 2:
+        raise ValueError("Pairwise alignment figure supports at most two feature tracks.")
     columnsPerRow = max(10, (width - 164) // 9)
     viewWidth = max(width, 130 + columnsPerRow * 9 + 20)
     rowCount = max(1, (end - first + columnsPerRow - 1) // columnsPerRow) if end > first else 0
@@ -63,7 +65,7 @@ def pairwiseFigure(
             parts.append(
                 f'<text x="{cx:.1f}" y="{y + 32}" text-anchor="middle">{xmlText(qryCh, replacement=" ")}</text>'
             )
-        for trackY, track in zip((y + 4, y + 36), featureTracks):
+        for trackY, track in zip((y + 4, y + 36)[:len(featureTracks)], featureTracks, strict=True):
             left = 130
             for feature, group in groupby(track[start:stop]):
                 right = left + 9 * sum(1 for _ in group)

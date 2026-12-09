@@ -188,14 +188,14 @@ class RestrictionCatalogue:
         invalidCleavage = connection.execute("""
             SELECT e.name FROM enzymes e
             WHERE e.cleavage_known != EXISTS (
-                SELECT 1 FROM cleavage_pairs c WHERE c.enzyme_name = e.name
+                SELECT 1 FROM cleavage_pairs c WHERE c.enzyme_name = e.name COLLATE NOCASE
             )
             OR (e.cleavage_known = 1 AND NOT EXISTS (
                 SELECT 1 FROM cleavage_pairs c
-                WHERE c.enzyme_name = e.name AND c.pair_number = 1
+                WHERE c.enzyme_name = e.name COLLATE NOCASE AND c.pair_number = 1
             ))
             UNION
-            SELECT e.name FROM enzymes e JOIN cleavage_pairs c ON c.enzyme_name = e.name
+            SELECT e.name FROM enzymes e JOIN cleavage_pairs c ON c.enzyme_name = e.name COLLATE NOCASE
             WHERE c.bottom_offset != e.recognition_length + c.biopython_bottom_from_end
         """).fetchone()
         if invalidCleavage is not None:
@@ -301,7 +301,7 @@ class RestrictionCatalogue:
             clauses = [(
                 "(name LIKE ? ESCAPE '\\' OR recognition_site LIKE ? ESCAPE '\\' "
                 "OR EXISTS (SELECT 1 FROM enzyme_aliases a "
-                "WHERE a.canonical_name = enzymes.name AND a.alias_name LIKE ? ESCAPE '\\'))"
+                "WHERE a.canonical_name = enzymes.name COLLATE NOCASE AND a.alias_name LIKE ? ESCAPE '\\'))"
             )]
             parameters = [f"%{literal}%", f"%{literal}%", f"%{literal}%"]
         else:
@@ -313,7 +313,7 @@ class RestrictionCatalogue:
             clauses.append("cleavage_known = ?")
             parameters.append(int(cleavageKnown))
         if not includeFlagged:
-            clauses.append("NOT EXISTS (SELECT 1 FROM data_issues WHERE enzyme_name = enzymes.name)")
+            clauses.append("NOT EXISTS (SELECT 1 FROM data_issues WHERE enzyme_name = enzymes.name COLLATE NOCASE)")
         columns = ", ".join(_REQUIRED_COLUMNS["enzymes"])
         query = (f"SELECT {columns} FROM enzymes WHERE {' AND '.join(clauses)} "
                  "ORDER BY name COLLATE NOCASE LIMIT ? OFFSET ?")
@@ -322,39 +322,42 @@ class RestrictionCatalogue:
             return ()
         connection = self._requireConnection()
         names = [row["name"] for row in rows]
-        placeholders = ", ".join("?" for _ in names)
         pairsByName: dict[str, list[CleavagePair]] = {name.casefold(): [] for name in names}
-        for enzymeName, pairNumber, topOffset, bottomOffset, biopythonBottom in connection.execute(
-            f"SELECT enzyme_name, pair_number, top_offset, bottom_offset, biopython_bottom_from_end "
-            f"FROM cleavage_pairs WHERE enzyme_name COLLATE NOCASE IN ({placeholders}) ORDER BY pair_number",
-            names,
-        ):
-            pairsByName[enzymeName.casefold()].append(
-                CleavagePair(pairNumber, topOffset, bottomOffset, biopythonBottom)
-            )
         suppliersByName: dict[str, list[EnzymeSupplier]] = {name.casefold(): [] for name in names}
-        for enzymeName, code, supplierName in connection.execute(
-            f"SELECT es.enzyme_name, s.code, s.name FROM suppliers s "
-            f"JOIN enzyme_suppliers es ON es.supplier_code = s.code "
-            f"WHERE es.enzyme_name COLLATE NOCASE IN ({placeholders}) ORDER BY s.code",
-            names,
-        ):
-            suppliersByName[enzymeName.casefold()].append(EnzymeSupplier(code, supplierName))
         issuesByName: dict[str, list[CatalogueIssue]] = {name.casefold(): [] for name in names}
-        for enzymeName, code, detail in connection.execute(
-            f"SELECT enzyme_name, code, detail FROM data_issues "
-            f"WHERE enzyme_name COLLATE NOCASE IN ({placeholders}) ORDER BY code",
-            names,
-        ):
-            issuesByName[enzymeName.casefold()].append(CatalogueIssue(code, detail))
         aliasesByName: dict[str, list[EnzymeAlias]] = {name.casefold(): [] for name in names}
-        if self._hasAliasesTable:
-            for canonicalName, aliasName, aliasKind in connection.execute(
-                f"SELECT canonical_name, alias_name, alias_kind FROM enzyme_aliases "
-                f"WHERE canonical_name COLLATE NOCASE IN ({placeholders}) ORDER BY alias_name COLLATE NOCASE",
-                names,
+        for start in range(0, len(names), 500):
+            chunk = names[start:start + 500]
+            placeholders = ", ".join("?" for _ in chunk)
+            for enzymeName, pairNumber, topOffset, bottomOffset, biopythonBottom in connection.execute(
+                f"SELECT enzyme_name, pair_number, top_offset, bottom_offset, biopython_bottom_from_end "
+                f"FROM cleavage_pairs WHERE enzyme_name COLLATE NOCASE IN ({placeholders}) ORDER BY pair_number",
+                chunk,
             ):
-                aliasesByName[canonicalName.casefold()].append(EnzymeAlias(aliasName, aliasKind))
+                pairsByName[enzymeName.casefold()].append(
+                    CleavagePair(pairNumber, topOffset, bottomOffset, biopythonBottom)
+                )
+            for enzymeName, code, supplierName in connection.execute(
+                f"SELECT es.enzyme_name, s.code, s.name FROM suppliers s "
+                f"JOIN enzyme_suppliers es ON es.supplier_code = s.code "
+                f"WHERE es.enzyme_name COLLATE NOCASE IN ({placeholders}) ORDER BY s.code",
+                chunk,
+            ):
+                suppliersByName[enzymeName.casefold()].append(EnzymeSupplier(code, supplierName))
+            for enzymeName, code, detail in connection.execute(
+                f"SELECT enzyme_name, code, detail FROM data_issues "
+                f"WHERE enzyme_name COLLATE NOCASE IN ({placeholders}) ORDER BY code",
+                chunk,
+            ):
+                issuesByName[enzymeName.casefold()].append(CatalogueIssue(code, detail))
+            if self._hasAliasesTable:
+                for canonicalName, aliasName, aliasKind in connection.execute(
+                    f"SELECT canonical_name, alias_name, alias_kind FROM enzyme_aliases "
+                    f"WHERE canonical_name COLLATE NOCASE IN ({placeholders}) "
+                    f"ORDER BY alias_name COLLATE NOCASE",
+                    chunk,
+                ):
+                    aliasesByName[canonicalName.casefold()].append(EnzymeAlias(aliasName, aliasKind))
         return tuple(
             self._buildEnzymeRecord(
                 row,
@@ -405,19 +408,19 @@ class RestrictionCatalogue:
         name = row["name"]
         pairs = tuple(CleavagePair(*values) for values in connection.execute(
             "SELECT pair_number, top_offset, bottom_offset, biopython_bottom_from_end "
-            "FROM cleavage_pairs WHERE enzyme_name = ? ORDER BY pair_number", (name,),
+            "FROM cleavage_pairs WHERE enzyme_name = ? COLLATE NOCASE ORDER BY pair_number", (name,),
         ))
         suppliers = tuple(EnzymeSupplier(*values) for values in connection.execute(
             "SELECT s.code, s.name FROM suppliers s JOIN enzyme_suppliers es "
-            "ON es.supplier_code = s.code WHERE es.enzyme_name = ? ORDER BY s.code", (name,),
+            "ON es.supplier_code = s.code WHERE es.enzyme_name = ? COLLATE NOCASE ORDER BY s.code", (name,),
         ))
         issues = tuple(CatalogueIssue(*values) for values in connection.execute(
-            "SELECT code, detail FROM data_issues WHERE enzyme_name = ? ORDER BY code", (name,),
+            "SELECT code, detail FROM data_issues WHERE enzyme_name = ? COLLATE NOCASE ORDER BY code", (name,),
         ))
         aliases = (
             tuple(EnzymeAlias(*values) for values in connection.execute(
                 "SELECT alias_name, alias_kind FROM enzyme_aliases "
-                "WHERE canonical_name = ? ORDER BY alias_name COLLATE NOCASE", (name,),
+                "WHERE canonical_name = ? COLLATE NOCASE ORDER BY alias_name COLLATE NOCASE", (name,),
             ))
             if self._hasAliasesTable else ()
         )
@@ -493,10 +496,10 @@ def _readDnaProfiles(
     """)
     groups: dict[str, tuple[str, list[LadderComponent], dict[str, None]]] = {}
     for ladderId, name, prep, ordinal, exact, nominal, sourceId, attribution, termsUrl in rows:
-        _, components, attributions = groups.setdefault(ladderId, (name, [], {}))
-        components.append(LadderComponent(prep, ordinal, exact, nominal, sourceId))
         if any(type(text) is not str or not text.strip() for text in (attribution, termsUrl)):
             raise ValueError(f"Missing source attribution for ladder {ladderId}.")
+        _, components, attributions = groups.setdefault(ladderId, (name, [], {}))
+        components.append(LadderComponent(prep, ordinal, exact, nominal, sourceId))
         attributions[f"{attribution} {termsUrl}"] = None
     return tuple(
         LadderProfile(ladderId, name, "bp", release, tuple(components), tuple(attributions))

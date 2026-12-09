@@ -28,6 +28,7 @@ def isSupportedPrimerModification(mod: str) -> bool:
 _IDT_MOD_TOKEN = re.compile(r"/[^/\s]+/")
 _PRIME_PREFIX = re.compile(r"^\s*5\s*['′]?\s*-?\s*", re.IGNORECASE)
 _PRIME_SUFFIX = re.compile(r"\s*-?\s*3\s*['′]?\s*$", re.IGNORECASE)
+_INVISIBLE_PRIMER_CHARS = re.compile(r"[\ufeff\u00a0\u200b\u200c\u200d\u2060]")
 
 
 def normalizePrimerPaste(rawText: str) -> tuple[str, str | None, tuple[str, ...], tuple[str, ...]]:
@@ -37,11 +38,14 @@ def normalizePrimerPaste(rawText: str) -> tuple[str, str | None, tuple[str, ...]
     """
     if not isinstance(rawText, str):
         return "", None, (), ()
-    text = rawText.strip()
-    if not text:
-        return "", None, (), ()
-    parsedName: str | None = None
     notices: list[str] = []
+    invisibleRemoved = _INVISIBLE_PRIMER_CHARS.sub("", rawText)
+    if invisibleRemoved != rawText:
+        notices.append("Removed invisible/non-breaking space character(s).")
+    text = invisibleRemoved.strip()
+    if not text:
+        return "", None, (), tuple(notices)
+    parsedName: str | None = None
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if lines and lines[0].startswith(">"):
         header = lines[0][1:].strip()

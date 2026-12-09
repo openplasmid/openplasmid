@@ -3,6 +3,7 @@
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 import json
 from math import ceil, isfinite
 from textwrap import wrap
@@ -210,7 +211,7 @@ def gelLabelPositions(
     """Separate ordered label centers without moving bands; positions remain normalized."""
     if (not isfinite(height) or height <= 0 or not isfinite(minimumGap) or minimumGap < 0
             or any(not 0 <= position <= 1 for position in positions)
-            or any(left > right for left, right in zip(positions, positions[1:]))):
+            or any(left > right for left, right in pairwise(positions))):
         raise ValueError("Gel label placement requires a positive height and ordered positions.")
     if len(positions) < 2:
         return positions
@@ -446,8 +447,7 @@ def gelLaneEvidence(lane: GelLane) -> tuple[str, ...]:
     for warning in lane.warnings:
         # Exclude per-feature annotation projection notices from gel lane/figure summaries.
         if (
-            warning.startswith("Removed the stale translation")
-            or warning.startswith("Record annotations and cross-references remain")
+            warning.startswith(("Removed the stale translation", "Record annotations and cross-references remain"))
             or "has an unsupported location" in warning
             or "has an unsupported PCR location" in warning
         ):
@@ -462,7 +462,7 @@ def _bandShapes(
 ) -> list[str]:
     shapes = []
     positions = gelLabelPositions(tuple(band.position for band in bands), height)
-    for band, position in zip(bands, positions):
+    for band, position in zip(bands, positions, strict=True):
         y, labelY = top + band.position * height, top + position * height
         isSelected = lane is not None and gelBandIsSelected(selection, lane, band)
         color = colors.GEL_BAND_SELECTED if isSelected else colors.GEL_BAND_INK

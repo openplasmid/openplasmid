@@ -1,0 +1,221 @@
+"""Shared CDS reading-frame and codon translation analysis across ligation/Gibson junctions."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+from Bio.Data import CodonTable
+from Bio.Data.CodonTable import TranslationError
+from Bio.Seq import Seq
+
+from openplasmid.domain.sequence import SequenceRevision
+from openplasmid.operations.conversion import reverseComplementBases
+
+
+JunctionFrameStatus = Literal["none", "in_frame", "frameshift", "internal_stop", "inverted"]
+
+
+@dataclass(frozen=True, slots=True)
+class JunctionCodonSpan:
+    """Aligned reading-frame context around an assembled junction seam."""
+
+    strand: int
+    leftCdsLabel: str
+    rightCdsLabel: str
+    codingSequence: str
+    aminoAcids: str
+    status: JunctionFrameStatus
+    summary: str
+
+
+def extractCircularSlice(sequence: str, start: int, length: int) -> str:
+    """Return ``length`` bases starting at ``start`` (wrapping modulo ``len(sequence)``)."""
+    total = len(sequence)
+    if total == 0 or length <= 0:
+        return ""
+    start %= total
+    if start + length <= total:
+        return sequence[start : start + length]
+    first = sequence[start:]
+    return first + sequence[: length - len(first)]
+
+
+def extractCodingBases(sequence: str, feat) -> str:
+    """Extract concatenated 5'->3' coding bases for a multi-part or origin-wrapping CDS."""
+    chunks: list[str] = []
+    for part in feat.parts:
+        assert part.start is not None and part.end is not None
+        sub = sequence[part.start : part.end]
+        chunks.append(reverseComplementBases(sub, "DNA") if part.strand == -1 else sub)
+    return "".join(chunks)
+
+
+def parseIntQualifier(feat, key: str, default: int, *, validValues: tuple[int, ...] | None = None) -> int:
+    raw = next(iter(feat.qualifierValues(key)), "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    if validValues is not None and value not in validValues:
+        return default
+    return value if value >= 1 else default
+
+
+def checkJunctionReadingFrame(
+    product: SequenceRevision,
+    junctionStart: int,
+    junctionEnd: int,
+    *,
+    maxGapBp: int = 150,
+    maxJunctionDistBp: int = 45,
+) -> tuple[JunctionFrameStatus, str, tuple[str, ...]]:
+    """Inspect whether two CDS annotations fuse across a junction in-frame, inverted, or with frameshift/stop."""
+    cdsList = [
+        feat for feat in product.features
+        if feat.type == "CDS" and feat.parts and all(part.isSelectable for part in feat.parts)
+    ]
+    if len(cdsList) < 2:
+        return "none", "", ()
+    seqLen = len(product)
+    if seqLen == 0:
+        return "none", "", ()
+    seqUpper = product.sequence.upper()
+    isCircular = product.topology == "circular"
+
+    def _circDist(a: int, b: int) -> int:
+        dist = abs(a - b)
+        return min(dist, seqLen - dist) if isCircular else dist
+
+    invertedCandidate: tuple[JunctionFrameStatus, str, tuple[str, ...]] | None = None
+
+    for left in cdsList:
+        lStrand = left.parts[0].strand
+        if lStrand not in (1, -1) or any(p.strand != lStrand for p in left.parts):
+            continue
+        lFirst, lLast = left.parts[0], left.parts[-1]
+        if lFirst.start is None or lFirst.end is None or lLast.start is None or lLast.end is None:
+            continue
+        leftThreePrime = lLast.end if lStrand == 1 else lLast.start
+        for right in cdsList:
+            if right.featureId == left.featureId:
+                continue
+            rStrands = {p.strand for p in right.parts}
+            if len(rStrands) != 1:
+                continue
+            rStrand = next(iter(rStrands))
+            if rStrand not in (1, -1):
+                continue
+            rFirst, rLast = right.parts[0], right.parts[-1]
+            if rFirst.start is None or rFirst.end is None or rLast.start is None or rLast.end is None:
+                continue
+
+            if rStrand != lStrand:
+                # Detect convergent or divergent opposite-strand CDS annotations near the seam.
+                rEndpoints = (rFirst.start, rFirst.end, rLast.start, rLast.end)
+                rightNear = any(
+                    _circDist(pt, junctionStart) <= maxJunctionDistBp
+                    or _circDist(pt, junctionEnd) <= maxJunctionDistBp
+                    for pt in rEndpoints
+                )
+                leftNear = (
+                    _circDist(leftThreePrime, junctionStart) <= maxJunctionDistBp
+                    or _circDist(leftThreePrime, junctionEnd) <= maxJunctionDistBp
+                )
+                if leftNear and rightNear and invertedCandidate is None:
+                    lDir = "+" if lStrand == 1 else "-"
+                    rDir = "+" if rStrand == 1 else "-"
+                    invertedCandidate = (
+                        "inverted",
+                        f"{left.displayLabel} ({lDir}) ↔ {right.displayLabel} ({rDir}): opposite strands",
+                        (
+                            f"Adjacent CDSs {left.displayLabel} ({lDir}) and {right.displayLabel} ({rDir}) are on "
+                            "opposite strands across this junction — verify whether an insert needs flipping.",
+                        ),
+                    )
+                continue
+
+            rightFivePrime = rFirst.start if lStrand == 1 else rFirst.end
+            if lStrand == 1:
+                if leftThreePrime <= rightFivePrime:
+                    gap = rightFivePrime - leftThreePrime
+                else:
+                    gap = (rightFivePrime + seqLen - leftThreePrime) if isCircular else -1
+            else:
+                if rightFivePrime <= leftThreePrime:
+                    gap = leftThreePrime - rightFivePrime
+                else:
+                    gap = (leftThreePrime + seqLen - rightFivePrime) if isCircular else -1
+            nearJunction = (
+                _circDist(leftThreePrime, junctionStart) <= maxJunctionDistBp
+                or _circDist(leftThreePrime, junctionEnd) <= maxJunctionDistBp
+                or _circDist(rightFivePrime, junctionStart) <= maxJunctionDistBp
+                or _circDist(rightFivePrime, junctionEnd) <= maxJunctionDistBp
+            )
+            if not (nearJunction and 0 <= gap <= maxGapBp):
+                continue
+            leftCodonStart = parseIntQualifier(left, "codon_start", 1, validValues=(1, 2, 3))
+            rightCodonStart = parseIntQualifier(right, "codon_start", 1, validValues=(1, 2, 3))
+            leftCoding = extractCodingBases(seqUpper, left)[leftCodonStart - 1 :]
+            rightFull = extractCodingBases(seqUpper, right)
+            rightPrefix = rightFull[: rightCodonStart - 1]
+            rightCoding = rightFull[rightCodonStart - 1 :]
+            totalOffset = len(leftCoding) + gap + (rightCodonStart - 1)
+            if gap > 0:
+                if lStrand == 1:
+                    intergenic = (
+                        extractCircularSlice(seqUpper, leftThreePrime, gap)
+                        if isCircular
+                        else seqUpper[leftThreePrime : leftThreePrime + gap]
+                    )
+                else:
+                    gapStart = (leftThreePrime - gap) % seqLen if isCircular else max(0, leftThreePrime - gap)
+                    rawGap = (
+                        extractCircularSlice(seqUpper, gapStart, gap)
+                        if isCircular
+                        else seqUpper[gapStart:leftThreePrime]
+                    )
+                    intergenic = reverseComplementBases(rawGap, "DNA")
+            else:
+                intergenic = ""
+            tailStart = max(0, len(leftCoding) - 12)
+            tailStart -= tailStart % 3
+            aligned = leftCoding[tailStart:] + intergenic + rightPrefix + rightCoding[:12]
+            aligned = aligned[: (len(aligned) // 3) * 3]
+            translTable = parseIntQualifier(left, "transl_table", 1)
+            if translTable == 1:
+                translTable = parseIntQualifier(right, "transl_table", 1)
+            if translTable not in CodonTable.unambiguous_dna_by_id:
+                translTable = 1
+            if len(aligned) >= 3:
+                try:
+                    aa = str(Seq(aligned).translate(table=translTable))
+                except (TranslationError, KeyError, ValueError):
+                    aa = str(Seq(aligned).translate(table=1))
+            else:
+                aa = ""
+            if totalOffset % 3 != 0:
+                return (
+                    "frameshift",
+                    f"{left.displayLabel} → {right.displayLabel}: {aa} (offset +{totalOffset % 3} nt)",
+                    (
+                        f"CDS fusion frameshift between {left.displayLabel} and {right.displayLabel} "
+                        f"({gap} bp between annotations; net offset {totalOffset % 3} nt mod 3).",
+                    ),
+                )
+            if "*" in aa[:-1]:
+                return (
+                    "internal_stop",
+                    f"{left.displayLabel} → {right.displayLabel}: {aa}",
+                    (
+                        f"Premature stop codon (*) across fusion seam between {left.displayLabel} "
+                        f"and {right.displayLabel}.",
+                    ),
+                )
+            return "in_frame", f"{left.displayLabel} → {right.displayLabel}: {aa}", ()
+
+    if invertedCandidate is not None:
+        return invertedCandidate
+    return "none", "", ()

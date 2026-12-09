@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 from typing import Literal
 
 from openplasmid.domain.primers import (
     PrimerChemistry, PrimerEntry, PrimerRevision, recommendedAnnealingC,
 )
 from openplasmid.domain.sequence import SequenceRevision
+from openplasmid.domain.validation import DEFINITE_DNA_BASES
 from openplasmid.operations.conversion import reverseComplementBases
 from openplasmid.operations.pcr import PcrSettings, previewPrimerBindings
 from openplasmid.operations.primer_structures import estimatePrimerMelting
@@ -41,10 +43,16 @@ def _growFlankToTm(
     minLen: int = 15, maxLen: int = 35,
 ) -> tuple[str, float]:
     bestSeq = bases5to3[:minLen]
+    if set(bestSeq) - DEFINITE_DNA_BASES:
+        raise ValueError("Flanking template sequence must contain only definite A, C, G, and T bases.")
     bestEst = estimatePrimerMelting(PrimerEntry("Flank", bestSeq, ""), chemistry)
-    bestTm = bestEst.tmC if bestEst.tmC is not None else 0.0
+    if bestEst.tmC is None:
+        raise ValueError(bestEst.reason or "Could not estimate flanking primer Tm.")
+    bestTm = bestEst.tmC
     for size in range(minLen, min(maxLen, len(bases5to3)) + 1):
         cand = bases5to3[:size]
+        if set(cand) - DEFINITE_DNA_BASES:
+            break
         est = estimatePrimerMelting(PrimerEntry("Flank", cand, ""), chemistry)
         if est.tmC is None:
             continue
@@ -69,6 +77,9 @@ def designSiteDirectedMutagenesis(
     """
     if template.moleculeType != "DNA" or template.topology != "circular":
         raise ValueError("Whole-plasmid site-directed mutagenesis requires a circular DNA template.")
+    if type(targetTmC) not in (int, float) or not isfinite(targetTmC) or not 20.0 <= float(targetTmC) <= 95.0:
+        raise ValueError("targetTmC must be a finite temperature between 20 and 95 °C.")
+    targetTmC = float(targetTmC)
     seq = template.sequence.upper()
     n = len(seq)
     if not 0 <= start <= end <= n:

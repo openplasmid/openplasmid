@@ -261,7 +261,8 @@ def encodeAssemblyRun(run: AssemblyRun) -> str:
 
 def _validateCompletedRun(run: AssemblyRun) -> None:
     product = run.product
-    assert product is not None
+    if product is None:
+        raise ValueError("A completed assembly run requires a product revision.")
     expectedReference = OutputReference(run.operationId, run.outputKey)
     if (
         product.outputReference != expectedReference
@@ -293,20 +294,24 @@ def _validateCompletedRun(run: AssemblyRun) -> None:
             raise ValueError("Assembly segment mappings do not contiguously partition the product.")
         covered = mapping.productSpan[1]
     if covered != productLength:
-        raise ValueError("Assembly segment mappings do not cover the full circular product.")
+        raise ValueError(
+            f"Assembly segment mappings do not cover the full {run.plan.targetTopology} product."
+        )
 
     featuresByOccurrence = {
         spec.occurrenceId: {feature.featureId for feature in spec.inputRevision.features}
         for spec in run.plan.occurrences
     }
+    productFeatures = {feature.featureId for feature in product.features}
     for featureMapping in run.featureMappings:
         spec = byOccurrence.get(featureMapping.occurrenceId)
         if (
             spec is None
             or featureMapping.inputRevisionId != spec.inputRevision.revisionId
             or featureMapping.sourceFeatureId not in featuresByOccurrence[featureMapping.occurrenceId]
+            or featureMapping.featureId not in productFeatures
         ):
-            raise ValueError("Assembly feature mapping refers to an unknown input feature.")
+            raise ValueError("Assembly feature mapping refers to an unknown input or product feature.")
 
 
 def decodeAssemblyRun(

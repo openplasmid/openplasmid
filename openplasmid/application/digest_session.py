@@ -3,7 +3,7 @@
 from collections.abc import Iterable
 from dataclasses import replace
 from hashlib import sha256
-from itertools import chain
+from itertools import chain, pairwise
 import json
 
 from openplasmid.domain.sequence import SequenceRevision
@@ -84,13 +84,25 @@ class DigestionSession:
             parent = self._runs.get(reference.operationId)
             if parent is None:
                 break
+            ancestorRuns = tuple(
+                {run.operationId: run for run in (*parent.ancestorRuns, parent.result, *digestion.ancestorRuns)}.values()
+            )
+            sourceArtifacts = tuple(
+                {src.artifact.artifactId: src for src in (*parent.sourceArtifacts, *digestion.sourceArtifacts)}.values()
+            )
+            intakeRevisions = tuple(
+                {rev.revisionId: rev for rev in (*parent.intakeRevisions, *digestion.intakeRevisions)}.values()
+            )
+            annotationSteps = tuple(
+                {step.revision.revisionId: step for step in (*parent.annotationSteps, *digestion.annotationSteps)}.values()
+            )
             digestion = replace(
                 digestion,
-                ancestorRuns=(*parent.ancestorRuns, parent.result, *digestion.ancestorRuns),
-                sourceArtifacts=(*parent.sourceArtifacts, *digestion.sourceArtifacts),
+                ancestorRuns=ancestorRuns,
+                sourceArtifacts=sourceArtifacts,
                 ancestryGaps=parent.ancestryGaps,
-                intakeRevisions=(*parent.intakeRevisions, *digestion.intakeRevisions),
-                annotationSteps=(*parent.annotationSteps, *digestion.annotationSteps),
+                intakeRevisions=intakeRevisions,
+                annotationSteps=annotationSteps,
             )
         return digestion
 
@@ -129,7 +141,7 @@ class DigestionSession:
         if annotationEvidence is not None:
             history = annotationEvidence.history
             indexedSteps.update((child.revisionId, AnnotationStep(parent, child))
-                                for parent, child in zip(history, history[1:]))
+                                for parent, child in pairwise(history))
             capture = annotationEvidence.capture or capture
         trail = annotationTrail(template, indexedSteps)
         base = trail[0].parent if trail else template
@@ -230,18 +242,19 @@ class DigestionSession:
     def _checkParents(runs: dict[str, RestrictionDigest], steps: dict[str, AnnotationStep]) -> None:
         complete = set()
         for operationId in runs:
+            currentOp = operationId
             path = set()
-            while operationId in runs and operationId not in complete:
-                if operationId in path:
-                    raise ValueError(f"Circular restriction ancestry at {operationId!r}.")
-                path.add(operationId)
-                template = annotationBase(runs[operationId].template, steps)
+            while currentOp in runs and currentOp not in complete:
+                if currentOp in path:
+                    raise ValueError(f"Circular restriction ancestry at {currentOp!r}.")
+                path.add(currentOp)
+                template = annotationBase(runs[currentOp].template, steps)
                 reference = template.outputReference
                 if reference is None or reference.operationId not in runs:
                     break
-                operationId = reference.operationId
+                currentOp = reference.operationId
                 candidate = next((
-                    fragment.revision for fragment in runs[operationId].fragments
+                    fragment.revision for fragment in runs[currentOp].fragments
                     if fragment.outputKey == reference.outputKey
                 ), None)
                 if candidate is None:

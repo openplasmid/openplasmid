@@ -165,7 +165,7 @@ def _validateAncestry(
         raise DigestionError("Duplicate operation ID in the saved digestion.")
 
     newRecordIds = {annotationBase(runs[0].template, steps).recordId}
-    for ancestor, child in zip(digestion.ancestorRuns, runs[1:]):
+    for ancestor, child in zip(digestion.ancestorRuns, runs[1:], strict=True):
         template = annotationBase(child.template, steps)
         reference = template.outputReference
         if reference is None or reference.operationId != ancestor.operationId:
@@ -394,9 +394,14 @@ def writeDigestion(
                 return None
             checkExportDestination(target, protected)
             publishStagedExport(stagedPath, target, approvedVersion)
-            syncDirectory(target.parent)
-        return target
     except DigestionError:
         raise
     except (AttributeError, OSError, TypeError, ValueError, OverflowError, RecursionError) as error:
         raise DigestionError(f"Unable to save digestion: {error}") from error
+    try:
+        syncDirectory(target.parent)
+    except OSError as error:
+        raise OSError(
+            f"Saved digestion to {target}, but could not sync parent directory: {error}"
+        ) from error
+    return target

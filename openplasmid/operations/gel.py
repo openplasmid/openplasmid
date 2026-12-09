@@ -325,10 +325,13 @@ def linearizedPreviewLane(source: SequenceRevision) -> GelLane:
     return GelLane(str(uuid4()), source.name, source, None, (product,), linearizedPreview=True)
 
 
+_DEFAULT_DIGEST_VERIFICATION = DigestVerification()
+
+
 def digestLane(
     source: SequenceRevision, run: RestrictionDigest, *, laneId: str | None = None,
     label: str | None = None, amountsNg: Mapping[str, float] | None = None,
-    verification: DigestVerification = DigestVerification(),
+    verification: DigestVerification = _DEFAULT_DIGEST_VERIFICATION,
 ) -> GelLane:
     """Pin a complete digest and optional per-output ng without changing the run."""
     amounts = {} if amountsNg is None else amountsNg

@@ -166,7 +166,8 @@ def _parseFastaRows(fastaText: str) -> list[list[str]]:
         if line.startswith(">"):
             if currentId is not None:
                 rows.append([currentId, "".join(chunks)])
-            currentId = line[1:].split()[0]
+            headerParts = line[1:].split()
+            currentId = headerParts[0] if headerParts else ""
             chunks = []
         elif currentId is not None:
             chunks.append(line.upper())
@@ -195,7 +196,7 @@ def _runKalignCli(executable: Path, filename: str, sequenceType: str) -> list[li
     }
     if sys.platform == "win32" and hasattr(subprocess, "CREATE_NO_WINDOW"):
         runKwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-    completed = subprocess.run(command, **runKwargs)
+    completed = subprocess.run(command, check=False, **runKwargs)
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout or "").strip().splitlines()
         message = detail[-1] if detail else f"exit status {completed.returncode}"
@@ -211,13 +212,13 @@ def runMultipleWorkerStdio() -> None:
     filename, sequenceType = json.load(sys.stdin)
     try:
         import kalign
-    except ImportError:
+    except ImportError as exc:
         executable = findKalignExecutable()
         if executable is None:
             raise RuntimeError(
                 "Install kalign-python>=4.0.0,<5 or bundle the native Kalign 4 executable "
                 "to enable shared-column alignment."
-            )
+            ) from exc
         rows = _runKalignCli(executable, filename, sequenceType)
         json.dump(rows, sys.stdout)
         return
@@ -270,7 +271,7 @@ def alignMultiple(
     if len(output) != len(inputs) or set(byId) != set(ids):
         raise RuntimeError("Kalign returned missing, duplicate or unknown row identifiers.")
     rows = tuple(byId[key] for key in ids)
-    if any(row.replace("-", "") != sequence for row, sequence in zip(rows, engineSequences)):
+    if any(row.replace("-", "") != sequence for row, sequence in zip(rows, engineSequences, strict=True)):
         raise RuntimeError("Kalign changed the original ungapped row symbols.")
     hasStops = any("*" in source.sequence for source in inputs)
     if hasStops:

@@ -232,10 +232,15 @@ def setGeneticCodePreference(
     """Save the preview settings, comparing the previous selection in the same transaction."""
     checkGeneticCodePreference(preference)
     with openWrite() as connection:
-        if expected is not None and readGeneticCodePreference(connection, recordId) != expected:
-            raise RecordPreferenceConflict(
-                "The genetic code changed in another window. Review the updated selection before editing it."
-            )
+        if expected is not None:
+            if connection.execute(
+                "SELECT 1 FROM records WHERE record_id = ?", (recordId,),
+            ).fetchone() is None:
+                raise KeyError(recordId)
+            if readGeneticCodePreference(connection, recordId) != expected:
+                raise RecordPreferenceConflict(
+                    "The genetic code changed in another window. Review the updated selection before editing it."
+                )
         storeGeneticCodePreference(connection, recordId, preference)
 
 

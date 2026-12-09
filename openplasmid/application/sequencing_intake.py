@@ -31,7 +31,9 @@ def placeCapturedTrace(
         if source.formatName != "abif" or trace.sequence != revision.sequence:
             raise ValueError("Chromatogram calls differ from the open read.")
         length = len(trace.sequence)
-        return AlignedTracePlacement(trace, 1, length, tuple(range(length)), 0, length)
+        start, end = traceQualityBounds(trace)
+        positions = (None,) * start + tuple(range(start, end)) + (None,) * (length - end)
+        return AlignedTracePlacement(trace, 1, length, positions, start, end)
     try:
         return alignTrace(trace, revision.sequence, circular=revision.topology == "circular",
                           allowReverse=not isReferenceOnlyStrand(revision, -1), isCanceled=isCanceled)
@@ -100,7 +102,7 @@ def prepareTraceIntake(
     suggestions: tuple[Path, ...] = ()
     if discover and capture.sourceOrigin is not None and len(capture.records) == 1:
         suggestions = findSiblingCompanions(capture.sourceOrigin)
-    if group is None or not group.traces:
+    if group is None or (not group.traces and not group.alternatives):
         return PreparedTraceIntake(tuple(attachments), suggestions, notices=tuple(notices))
     if len(capture.records) != 1 or capture.records[0].moleculeType != "DNA":
         return PreparedTraceIntake(tuple(attachments), (), (*group.traces, *group.alternatives),
@@ -120,11 +122,15 @@ def prepareTraceIntake(
             independent.append(path)
         else:
             notices.append(f"{path.name} contains the same base calls. Opened {group.primary.name}.")
-    results, failures = placeTraceFiles(
-        group.traces, revision, tuple(attachments), isCanceled=isCanceled, notice=notices.append,
+    results, failures = (
+        placeTraceFiles(
+            group.traces, revision, tuple(attachments), isCanceled=isCanceled, notice=notices.append,
+        )
+        if group.traces else ((), ())
     )
     return PreparedTraceIntake(
-        (*attachments, *results), independentFiles=tuple(independent), notices=tuple(notices), failures=failures,
+        (*attachments, *results), suggestions, independentFiles=tuple(independent),
+        notices=tuple(notices), failures=failures,
     )
 
 

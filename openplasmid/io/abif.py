@@ -3,7 +3,7 @@
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from io import BytesIO
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from struct import Struct, error as StructError
 import sys
 from tempfile import TemporaryDirectory
@@ -13,7 +13,6 @@ import numpy as np
 
 from openplasmid.domain.chromatogram import ChromatogramTrace, PileupBaseStats, TraceChannelBuffers
 from openplasmid.io.atomic_io import (
-    ABIF_EXTENSIONS as ABIF_EXTENSIONS,
     CAPTURE_EXPORT_VERSION,
     MAX_FILE_BYTES,
     ExpectedExportVersion,
@@ -30,7 +29,7 @@ from openplasmid.io.file_sync import syncDirectory, syncFile
 
 ABIF_MAGIC = b"ABIF"
 ABIF_EXPORT_LIMITATIONS = (
-    "ABIF export preserves the displayed calls, measured signals, peak locations, sample name and available "
+    "ABIF export preserves the read's base calls, measured signals, peak locations, sample name and available "
     "qualities. Other original instrument metadata and alternate base-call sets are omitted."
 )
 _DIRECTORY = Struct(">4sI2H4I")
@@ -357,6 +356,25 @@ def plocDensityForLength(lengthBp: int) -> tuple[int, float, tuple[str, ...]]:
     )
 
 
+_IUPAC_BASES: dict[str, tuple[str, ...]] = {
+    "A": ("A",),
+    "C": ("C",),
+    "G": ("G",),
+    "T": ("T",),
+    "R": ("A", "G"),
+    "Y": ("C", "T"),
+    "S": ("G", "C"),
+    "W": ("A", "T"),
+    "K": ("G", "T"),
+    "M": ("A", "C"),
+    "B": ("C", "G", "T"),
+    "D": ("A", "G", "T"),
+    "H": ("A", "C", "T"),
+    "V": ("A", "C", "G"),
+    "N": ("A", "C", "G", "T"),
+}
+
+
 def synthesizePileupChromatogram(
     sampleName: str,
     pileup: Sequence[PileupBaseStats],
@@ -405,16 +423,13 @@ def synthesizePileupChromatogram(
     zeroMask = totals <= 0.0
     if np.any(zeroMask):
         lowAmp = float(maxAmplitude) * 0.20
+        channelArrays = {"A": aAmp, "C": cAmp, "G": gAmp, "T": tAmp}
         for idx in np.flatnonzero(zeroMask):
-            base = stats[int(idx)].consensusBase
-            if base == "A":
-                aAmp[idx] = lowAmp
-            elif base == "C":
-                cAmp[idx] = lowAmp
-            elif base == "G":
-                gAmp[idx] = lowAmp
-            elif base == "T":
-                tAmp[idx] = lowAmp
+            bases = _IUPAC_BASES.get(stats[int(idx)].consensusBase, ())
+            if bases:
+                share = lowAmp / len(bases)
+                for member in bases:
+                    channelArrays[member][idx] = share
 
     for offset, weight in zip(offsets.astype(np.int32), kernel, strict=True):
         indices = peakCenters + int(offset)
@@ -463,11 +478,19 @@ def writeTiledAbifChunks(
     if type(overlapBp) is not int or not 0 <= overlapBp < windowBp:
         raise ValueError("overlapBp must satisfy 0 <= overlapBp < windowBp.")
     outDir = Path(outputDirectory)
-    outDir.mkdir(parents=True, exist_ok=True)
-    stem = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in sampleName).strip("_") or "consensus"
+    if outDir.is_symlink() or (outDir.exists() and not outDir.is_dir()):
+        raise ValueError(f"Output directory is not a regular directory: {outDir}")
+    rawStem = "".join(
+        ch if (ch.isascii() and ch.isalnum()) or ch in ("_", "-") else "_"
+        for ch in sampleName
+    ).strip("._- ")
+    if not rawStem or not any(ch.isalnum() for ch in rawStem):
+        rawStem = "consensus"
+    stem = f"_{rawStem}" if PureWindowsPath(rawStem).is_reserved() else rawStem
     step = windowBp - overlapBp
     total = len(stats)
-    written: list[Path] = []
+    protected = tuple(Path(item) for item in protectedPaths)
+    chunks: list[tuple[int, Path, tuple[PileupBaseStats, ...]]] = []
     chunkNum = 1
     start = 0
     while start < total:
@@ -478,11 +501,16 @@ def writeTiledAbifChunks(
             windowStats = stats[start:] + stats[: end - total]
         else:
             windowStats = stats[start:]
-        trace = synthesizePileupChromatogram(f"{stem}_chunk{chunkNum}", windowStats)
-        dest = outDir / f"{stem}_chunk{chunkNum}.ab1"
-        written.append(writeAbif(trace, dest, protectedPaths=protectedPaths))
+        dest = resolveExportDestination(outDir / f"{stem}_chunk{chunkNum}.ab1")
+        checkExportDestination(dest, protected)
+        chunks.append((chunkNum, dest, windowStats))
         if start + windowBp >= total:
             break
         start += step
         chunkNum += 1
+    outDir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    for chunkNum, dest, windowStats in chunks:
+        trace = synthesizePileupChromatogram(f"{stem}_chunk{chunkNum}", windowStats)
+        written.append(writeAbif(trace, dest, protectedPaths=protected))
     return tuple(written)

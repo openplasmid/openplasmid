@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from itertools import pairwise
 import json
 import sqlite3
 
@@ -217,7 +218,7 @@ class ProjectEditMixin:
             validateCapture(capture)
             if not matchRevisionCapture(capture, history[0]):
                 raise ProjectError("Annotation evidence differs from its exact source capture.")
-        for parent, child in zip(history, history[1:]):
+        for parent, child in pairwise(history):
             validateAnnotationStep(parent, child, isNameOnly=False)
 
     def _storeAnnotationEvidence(

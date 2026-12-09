@@ -21,6 +21,7 @@ from openplasmid.domain.cds_annotations import setExchangeCdsLocation
 from openplasmid.domain.features import PublicationReference, canonicalFeature, positionBounds
 from openplasmid.domain.provenance import SourceArtifact
 from openplasmid.domain.sequence import UNVERIFIED_TRAVERSAL_WARNING, SequenceRevision
+from openplasmid.domain.validation import sanitizeAsciiRecordIdentifier
 from openplasmid.io.atomic_io import (
     GENBANK_IMPORT_EXTENSIONS,
     MAX_FILE_BYTES,
@@ -352,7 +353,7 @@ def _genbankRecord(lines: list[str], warnings: list[str]) -> SeqRecord:
     if len(record.features) != len(features):
         raise ValueError("The parser changed the feature count.")
     for index, (feature, (key, location, qualifiers)) in enumerate(
-        zip(record.features, features), start=1,
+        zip(record.features, features, strict=True), start=1,
     ):
         if feature.type != key or feature.location != location:
             raise ValueError(f"Feature {index}: the parser changed its key or location semantics.")
@@ -563,6 +564,58 @@ def _genbankLocusName(name: str) -> str:
     return name.replace(" ", "_")
 
 
+def sanitizeGenbankIdentifier(raw: str, fallback: str = "Construct", *, maxLength: int = 64) -> str:
+    """Normalize arbitrary user text into a single-token ASCII GenBank LOCUS/VERSION identifier."""
+    return sanitizeAsciiRecordIdentifier(raw, fallback, maxLength=maxLength)
+
+
+def coerceGenbankCompatibleRevision(
+    revision: SequenceRevision,
+    fallback: str = "Construct",
+    *,
+    maxLength: int = 64,
+) -> SequenceRevision:
+    """Return ``revision`` unchanged if GenBank-compatible, or a normalized copy for automated exports."""
+    locusValid = (
+        revision.name != "<unknown name>"
+        and revision.name.isascii()
+        and all(ch.isprintable() for ch in revision.name)
+        and any(ch.isalnum() for ch in revision.name)
+    )
+    candidateId = revision.name.replace(" ", "_") if revision.sourceId == "<unknown id>" else revision.sourceId
+    idValid = _isGenbankIdentifier(candidateId)
+    descLines = revision.description.splitlines()
+    descValid = descLines in ([], [revision.description]) and "\x00" not in revision.description
+    if locusValid and idValid and descValid:
+        return revision
+    record = revision.toSeqRecord()
+    safeLocus = sanitizeGenbankIdentifier(revision.name, fallback, maxLength=maxLength)
+    if not locusValid:
+        record.name = safeLocus
+    else:
+        record.name = revision.name
+    if not idValid:
+        record.id = sanitizeGenbankIdentifier(record.name, fallback, maxLength=maxLength)
+    if not descValid:
+        record.description = " ".join(
+            line.strip() for line in revision.description.replace("\x00", "").splitlines() if line.strip()
+        )
+    return SequenceRevision.fromStoredRecord(
+        record,
+        moleculeType=revision.moleculeType,
+        recordId=revision.recordId,
+        revisionId=revision.revisionId,
+        featureIds=tuple(feature.featureId for feature in revision.features),
+        sourceArtifactId=revision.sourceArtifactId,
+        sourceOrdinal=revision.sourceOrdinal,
+        sourcePath=revision.sourcePath,
+        sourceFormat=revision.sourceFormat,
+        duplexGeometry=revision.duplexGeometry,
+        outputReference=revision.outputReference,
+        methylation=revision.methylation,
+    )
+
+
 def _validateGenbankIdentifier(identifier: str, field: str) -> None:
     if not _isGenbankIdentifier(identifier):
         raise ValueError(f"GenBank export cannot represent {field} {identifier!r}.")
@@ -591,6 +644,8 @@ class GenbankExportWriter(GenBankWriter):
     def _write_feature_qualifier(
         self, key: str, value: str | int | None = None, quote: bool | None = None,
     ) -> None:
+        if isinstance(value, str) and ("\n" in value or "\r" in value):
+            value = re.sub(r"\s*[\r\n]+\s*", " ", value).strip()
         if value == "":
             super()._write_feature_qualifier(key, value, quote=True)
             return
@@ -622,6 +677,30 @@ class GenbankExportWriter(GenBankWriter):
         return super()._wrap_location(location)
 
 
+def _collapseQualifierNewlines(value: object) -> tuple[object, bool]:
+    if isinstance(value, str):
+        if "\n" in value or "\r" in value:
+            return re.sub(r"\s*[\r\n]+\s*", " ", value).strip(), True
+        return value, False
+    if isinstance(value, list):
+        changed = False
+        cleaned = []
+        for item in value:
+            nextItem, itemChanged = _collapseQualifierNewlines(item)
+            changed = changed or itemChanged
+            cleaned.append(nextItem)
+        return cleaned, changed
+    if isinstance(value, tuple):
+        changed = False
+        cleaned = []
+        for item in value:
+            nextItem, itemChanged = _collapseQualifierNewlines(item)
+            changed = changed or itemChanged
+            cleaned.append(nextItem)
+        return cleaned, changed
+    return value, False
+
+
 def buildGenbankExchangeRecord(
     revision: SequenceRevision,
     recoverCds: Callable[[SequenceRevision, SeqRecord], None] | None,
@@ -634,11 +713,20 @@ def buildGenbankExchangeRecord(
         recoverCds(revision, record)
     retained = []
     omitted = []
+    warnings: list[str] = []
     for ordinal, (feature, view) in enumerate(zip(record.features, revision.features, strict=True), 1):
         if any(part.strand not in (-1, 1) for part in view.parts):
             omitted.append(f"{view.label} (feature {ordinal})")
             continue
         setExchangeCdsLocation(feature, view.label, isProduct=revision.outputReference is not None)
+        retainedIdx = len(retained) + 1
+        for key, rawVal in list(feature.qualifiers.items()):
+            cleanedVal, changed = _collapseQualifierNewlines(rawVal)
+            if changed:
+                feature.qualifiers[key] = cleanedVal
+                warnings.append(
+                    f"GenBank collapsed line breaks in feature {retainedIdx} qualifier /{key}."
+                )
         retained.append(feature)
     if omitted and not omitUnstrandedFeatures:
         raise ValueError(
@@ -647,7 +735,8 @@ def buildGenbankExchangeRecord(
             "or export FASTA or text for sequence alone."
         )
     record.features = retained
-    return record, tuple(f"GenBank omits {label} because its strand is unspecified." for label in omitted)
+    warnings.extend(f"GenBank omits {label} because its strand is unspecified." for label in omitted)
+    return record, tuple(warnings)
 
 
 def writeGenbankRecord(
@@ -710,7 +799,7 @@ def _validateGenbankFeatures(
 ) -> None:
     if len(original.features) != len(reopened.features):
         raise ValueError("Staged GenBank export changed the number of features.")
-    for ordinal, (before, after) in enumerate(zip(original.features, reopened.features), start=1):
+    for ordinal, (before, after) in enumerate(zip(original.features, reopened.features, strict=True), start=1):
         prior = canonicalFeature(before, len(original))
         emitted = canonicalFeature(after, len(reopened))
         if prior["type"] != emitted["type"] or prior["location"] != emitted["location"]:
@@ -738,7 +827,8 @@ def _validateGenbankReferences(
 ) -> None:
     if len(references) != len(emittedReferences):
         raise ValueError("Staged GenBank export changed the number of publication references.")
-    for ordinal, (before, after) in enumerate(zip(references, emittedReferences), start=1):
+    for ordinal, (rawBefore, after) in enumerate(zip(references, emittedReferences, strict=True), start=1):
+        before = rawBefore
         if len(before.ranges) > 1 and not after.ranges:
             for interval in before.ranges:
                 warnings.append(

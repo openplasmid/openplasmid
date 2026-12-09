@@ -12,8 +12,8 @@ readme = {content-type = "text/markdown", text = """
 Open-source (BSD 3-Clause) Python bioinformatics engine for molecular cloning and
 plasmid analysis: immutable sequence models, restriction digestion across 260 canonical
 enzymes, PCR simulation and SantaLucia nearest-neighbor primer design, virtual gel sizing,
-pairwise and Kalign 4 multiple alignment, circular and linear assembly planning, SVG figure rendering,
-GenBank/FASTA/read-only `.dna` I/O, and local SQLite project storage.
+pairwise and Kalign 4 multiple alignment, restriction-ligation and Gibson/HiFi assembly planning, chromatogram alignment and FASTQ QC, SVG figure rendering,
+GenBank/SnapGene `.dna`/FASTA/ABIF I/O, and local SQLite project storage.
 
 Free compiled desktop installers for Apple Silicon macOS (14.4+), Intel macOS (14.4+),
 and Windows 10/11 x64 are published at https://openplasmid.org/download/ and

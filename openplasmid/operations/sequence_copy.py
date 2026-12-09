@@ -2,7 +2,7 @@
 
 from copy import copy, deepcopy
 from dataclasses import replace
-from itertools import accumulate
+from itertools import accumulate, pairwise
 from uuid import uuid4
 
 from Bio.Seq import Seq
@@ -65,7 +65,7 @@ def _partPlacements(
         placements.append(AnnotationPlacement(index, start, end, location))
     placements.sort(key=lambda item: (item.sourceStart, item.sourceEnd))
     if any(a.sourceEnd > b.sourceStart or a.sourceStart == b.sourceStart
-           for a, b in zip(placements, placements[1:])):
+           for a, b in pairwise(placements)):
         return None  # The selection contains more than one destination for these source bases.
     if part.strand == -1:
         placements.reverse()

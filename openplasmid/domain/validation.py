@@ -17,6 +17,7 @@ SEQUENCE_ALPHABETS: dict[str, frozenset[str]] = {
 }
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
+_NON_RECORD_ID_CHARS = re.compile(r"[^A-Za-z0-9_.\-]+")
 
 
 def isValidIdentity(value: object) -> bool:
@@ -57,3 +58,20 @@ def parseStoredPath(raw: str | PurePath) -> PurePath:
     if "\\" in raw or (len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha()):
         return Path(raw) if os.name == "nt" else PureWindowsPath(raw)
     return Path(raw)
+
+
+def sanitizeAsciiRecordIdentifier(
+    raw: str,
+    fallback: str = "Construct",
+    *,
+    maxLength: int = 64,
+) -> str:
+    """Normalize arbitrary user text into a single-token ASCII record/LOCUS identifier."""
+    collapsed = " ".join(str(raw or "").replace("\x00", "").split())
+    asciiOnly = collapsed.encode("ascii", errors="ignore").decode("ascii")
+    cleaned = _NON_RECORD_ID_CHARS.sub("_", asciiOnly).strip("._-")
+    if not cleaned or not any(ch.isalnum() for ch in cleaned):
+        cleaned = fallback
+    if len(cleaned) > maxLength:
+        cleaned = cleaned[:maxLength].rstrip("._-") or fallback
+    return cleaned

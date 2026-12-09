@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 import re
 from uuid import uuid4
 
@@ -65,7 +66,7 @@ def buildFeatureLocation(
         ):
             raise ValueError("Each annotation part needs a nonempty range within the sequence.")
     ascending = tuple(sorted(parts))
-    if any(previous[1] > current[0] for previous, current in zip(ascending, ascending[1:])):
+    if any(previous[1] > current[0] for previous, current in pairwise(ascending)):
         raise ValueError("Parts of one annotation cannot overlap.")
     ordered = ascending[::-1] if strand == -1 else ascending
     firstIndex = ordered.index(parts[0])

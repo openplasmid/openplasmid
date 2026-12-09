@@ -132,11 +132,19 @@ class FeatureCatalogue:
         ).fetchone()
         if badSource is not None:
             raise ValueError("Feature catalogue contains invalid source metadata.")
-        for featureId, sourceRecord in connection.execute("SELECT id, source_record FROM features"):
-            if not isValidIdentity(sourceRecord):
+        for row in connection.execute("SELECT id, title, url, license, license_url, attribution FROM sources"):
+            if any(not isValidIdentity(value) for value in row):
+                raise ValueError("Feature catalogue contains invalid source identifier or attribution text.")
+        for featureId, label, kind, sourceId, sourceRecord in connection.execute(
+            "SELECT id, label, kind, source_id, source_record FROM features"
+        ):
+            if any(not isValidIdentity(value) for value in (featureId, label, kind, sourceId, sourceRecord)):
                 raise ValueError(
-                    f"Feature {featureId!r} requires a nonblank, NUL-free source_record identifier."
+                    f"Feature {featureId!r} requires nonblank, NUL-free source_record and identity fields."
                 )
+        for featureId, alias in connection.execute("SELECT feature_id, alias FROM aliases"):
+            if not isValidIdentity(featureId) or not isValidIdentity(alias):
+                raise ValueError("Feature catalogue contains an invalid alias identifier.")
         for (digest,) in connection.execute("SELECT DISTINCT sequence_sha256 FROM features"):
             if not isSha256Hex(digest):
                 raise ValueError("Feature catalogue contains an invalid SHA-256 sequence digest.")

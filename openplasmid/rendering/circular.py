@@ -3,7 +3,7 @@
 from bisect import bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass
-from itertools import accumulate
+from itertools import accumulate, pairwise
 from math import atan2, ceil, cos, hypot, isfinite, pi, radians, sin, tau
 
 from openplasmid.domain.map_features import isWholeRecordSource, mapFeatureType
@@ -150,7 +150,7 @@ class CircularMapLayout:
         if feature.strand not in (1, -1) or len(feature.parts) != feature.partCount:
             return ()
         gaps: list[tuple[float, float]] = []
-        for previous, current in zip(feature.parts, feature.parts[1:]):
+        for previous, current in pairwise(feature.parts):
             # Overlapping parts (e.g. ribosomal slippage) or unverified order need no wrap-around connector.
             if max(previous.start, current.start) < min(previous.end, current.end):
                 continue
@@ -663,7 +663,7 @@ def _buildFeatureArcsAndCandidates(
         (outerEntries, outerLanes, outerEdges, 1),
         (innerEntries, innerLanes, innerEdges, -1),
     ):
-        for (index, feature, _), lane in zip(entries, lanes):
+        for (index, feature, _), lane in zip(entries, lanes, strict=True):
             pitch = edges[lane + 1] - edges[lane]
             near = backboneRadius + direction * (trackGap + edges[lane])
             far = near + direction * (pitch - min(2.0, pitch * 0.15))
@@ -779,13 +779,16 @@ def _resolveCircularTrackBudgets(
     return outerLanes, innerLanes, outerEdges, innerEdges, trackGap, tickRingRadius
 
 
+_DEFAULT_LAYER_OPTIONS = LayerOptions()
+
+
 def buildCircularMapLayout(
     sequenceLength: int,
     features: tuple[SequenceFeature, ...],
     *,
     width: float,
     height: float,
-    options: LayerOptions = LayerOptions(),
+    options: LayerOptions = _DEFAULT_LAYER_OPTIONS,
     selection: SequenceSelection | None = None,
     visibleInterval: tuple[int, int] | None = None,
     hoveredFeatureId: str | None = None,

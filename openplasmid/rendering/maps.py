@@ -520,14 +520,15 @@ def _fitPrintedTicks(layout: CircularMapLayout) -> CircularMapLayout:
     accepted: list[tuple[float, float, float]] = []
     ticks = []
     for tick in layout.ticks:
+        updatedTick = tick
         if tick.showLabel:
             halfWidth = textWidth(tick.label, 10, False) / 2 + 3
             if any(abs(tick.labelY - y) < 12 and abs(tick.labelX - x) < halfWidth + width
                    for x, y, width in accepted):
-                tick = replace(tick, showLabel=False)
+                updatedTick = replace(tick, showLabel=False)
             else:
                 accepted.append((tick.labelX, tick.labelY, halfWidth))
-        ticks.append(tick)
+        ticks.append(updatedTick)
     return replace(layout, ticks=tuple(ticks))
 
 
@@ -841,7 +842,7 @@ def _linearSelectionLabel(
         return
     summary = _selectionSummaryLabel(source.selection, source.revision, source.unit)
     shapes.append(_text(summary, geometry.left, height - 12, cssClass="selection-summary", fill=colors.ACCENT_INK))
-    if source.selection is None or source.selection.featureId is None:
+    if source.selection.featureId is None:
         return
     selectedFeature = source.revision.findFeature(source.selectedFeatureId)
     if selectedFeature is not None:
@@ -930,9 +931,12 @@ def _linearFeatures(
     return tuple(hits)
 
 
+_DEFAULT_LAYER_OPTIONS = LayerOptions()
+
+
 def plasmidMapSvg(
     session: MapSession, *, width: int = 760, height: int = 580,
-    options: LayerOptions = LayerOptions(), denseLabels: bool = False, rotationDeg: float = 0.0,
+    options: LayerOptions = _DEFAULT_LAYER_OPTIONS, denseLabels: bool = False, rotationDeg: float = 0.0,
     zoom: float = 1.0, panX: float = 0.0, panY: float = 0.0, displayName: str | None = None,
     mapFeatureTypes: frozenset[str] | None = LANDMARK_TYPES,
 ) -> str:
@@ -949,7 +953,7 @@ def plasmidMapSvg(
 
 
 def linearMapSvg(
-    session: MapSession, *, width: int = 900, options: LayerOptions = LayerOptions(),
+    session: MapSession, *, width: int = 900, options: LayerOptions = _DEFAULT_LAYER_OPTIONS,
     displayName: str | None = None, mapFeatureTypes: frozenset[str] | None = LANDMARK_TYPES,
 ) -> str:
     """Return the annotated map of the full stored coordinate axis."""

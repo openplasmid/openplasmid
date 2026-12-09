@@ -38,7 +38,11 @@ from openplasmid.io.genbank import (
     buildGenbankExchangeRecord, readGenbank as readGenbank, readGenbankBytes,
     validateStagedGenbank, writeGenbankRecord,
 )
-from openplasmid.io.snapgene import readSnapgene as readSnapgene, readSnapgeneRecord1
+from openplasmid.io.snapgene import (
+    readSnapgene as readSnapgene,
+    readSnapgeneRecord1,
+    writeSnapgeneRecord,
+)
 from openplasmid.io.text_intake import (
     PlainTextSource, TextNormalization, capturePastedText as capturePastedText, detectSequenceFormat,
     readPastedText as readPastedText, readText as readText, readTextBytes, requireTextSource,
@@ -118,19 +122,48 @@ def readFastaBytes(
     suffix = sourcePath.suffix.lower()
     hintedType = _FASTA_MOLECULE_HINTS.get(suffix)
     records = []
+    suspectProteinWarnings: list[str] = []
     for index, record in enumerate(SeqIO.parse(StringIO(text, newline=None), "fasta")):
         if index >= len(headers):
             raise ValueError("The FASTA parser changed the validated record count.")
         # SeqIO trims trailing header whitespace; the captured header is authoritative here.
         record.description = headers[index]
+        seqUpper = str(record.seq).upper()
         try:
-            recordType = moleculeType or hintedType or _inferFastaMoleculeType(str(record.seq))
+            recordType = moleculeType or hintedType or _inferFastaMoleculeType(seqUpper)
+            if moleculeType is None and suffix == ".fna" and recordType == "protein":
+                bad = sorted(
+                    set(seqUpper) - set(ambiguous_dna_letters) - set(ambiguous_rna_letters)
+                )
+                raise ValueError(
+                    f"'.fna' files require DNA or RNA sequences; found non-nucleotide symbols: {bad!r}."
+                )
             records.append(SequenceRevision.fromSeqRecord(
                 record, moleculeType=recordType, sourceArtifactId=source.artifactId,
                 sourceOrdinal=index + 1, sourcePath=resolvedPath, sourceFormat="fasta",
             ))
         except ValueError as error:
             raise ValueError(f"FASTA record {index + 1}: {error}") from error
+        if (
+            moleculeType is None
+            and hintedType is None
+            and recordType == "protein"
+            and len(seqUpper) >= 20
+        ):
+            isRnaLike = "U" in seqUpper and "T" not in seqUpper
+            definiteSet = "ACGU" if isRnaLike else "ACGT"
+            definiteCount = sum(1 for ch in seqUpper if ch in definiteSet)
+            if definiteCount / len(seqUpper) >= 0.85:
+                bad = sorted(
+                    set(seqUpper) - set(ambiguous_dna_letters) - set(ambiguous_rna_letters)
+                )
+                pct = round(100 * definiteCount / len(seqUpper))
+                nucLabel = "U" if isRnaLike else "T"
+                suspectProteinWarnings.append(
+                    f"FASTA record {index + 1} was inferred as protein due to non-nucleotide symbol(s) "
+                    f"{bad!r} even though {pct}% of letters are A/C/G/{nucLabel}; "
+                    "check for typos if this is a nucleotide sequence."
+                )
     if len(records) != len(headers):
         raise ValueError("The FASTA parser did not preserve the validated record count.")
     hasNucleicRecords = any(record.moleculeType != "protein" for record in records)
@@ -146,6 +179,7 @@ def readFastaBytes(
                 "FASTA has no declared molecule type; types were inferred per record "
                 "from sequence letters."
             )
+            warnings.extend(suspectProteinWarnings)
         if hasNucleicRecords:
             warnings.append(
                 "Nucleotide-compatible FASTA letters are ambiguous and may also represent proteins."
@@ -300,6 +334,12 @@ def _writeStagedSequence(
     stagedPath: Path, revision: SequenceRevision, formatName: ExportFormat, header: str | None,
     exchangeRecord: SeqRecord | None,
 ) -> tuple[str | None, tuple[str, ...]]:
+    if formatName == "snapgene":
+        with stagedPath.open("wb") as binHandle:
+            emittedName, warnings = writeSnapgeneRecord(binHandle, revision)
+            binHandle.flush()
+            syncDescriptor(binHandle.fileno())
+        return emittedName, warnings
     with stagedPath.open("w", encoding="utf-8", newline="\n") as handle:
         if formatName == "genbank":
             if exchangeRecord is None:
@@ -370,6 +410,13 @@ def _validateStagedExport(
             revision, stagedPath, raw, emittedName, warnings, details, exchangeRecord,
             readGenbankBytesFn=_readGenbankBytes,
         )
+    elif formatName == "snapgene":
+        result = readSnapgeneRecord1(destinationPath, stagedPath, raw)
+        reopened = singleStagedRecord(result, "SnapGene")
+        if reopened.sequence != revision.sequence:
+            raise ValueError("Staged SnapGene export changed the stored sequence.")
+        if reopened.topology != revision.topology:
+            raise ValueError("Staged SnapGene export changed the record topology.")
     else:
         if formatName == "fasta":
             result = readFastaBytes(stagedPath, stagedPath, raw, revision.moleculeType)
@@ -391,7 +438,10 @@ def _validateStagedExport(
 
 def validateFastaSuffix(destinationPath: Path, moleculeType: MoleculeType) -> None:
     """Reject an alphabet-specific filename that conflicts with the exported rows."""
-    hintedType = _FASTA_MOLECULE_HINTS.get(destinationPath.suffix.lower())
+    suffix = destinationPath.suffix.lower()
+    if suffix == ".fna" and moleculeType == "protein":
+        raise ValueError(f"FASTA suffix {destinationPath.suffix!r} requires DNA or RNA.")
+    hintedType = _FASTA_MOLECULE_HINTS.get(suffix)
     if hintedType is not None and hintedType != moleculeType:
         raise ValueError(f"FASTA suffix {destinationPath.suffix!r} requires {hintedType}.")
 
@@ -413,8 +463,9 @@ def stageFormattedSequenceExport(
     selectedFormat = resolveExportFormat(destinationPath, formatName)
     if header is not None and selectedFormat != "fasta":
         raise ValueError("An explicit export header applies only to FASTA.")
-    if selectedFormat == "genbank" and revision.moleculeType != "DNA":
-        raise ValueError("GenBank export requires a defined DNA revision.")
+    if selectedFormat in ("genbank", "snapgene") and revision.moleculeType != "DNA":
+        label = "GenBank" if selectedFormat == "genbank" else "SnapGene"
+        raise ValueError(f"{label} export requires a defined DNA revision.")
     validateFastaSuffix(destinationPath, revision.moleculeType)
     protected = tuple(Path(item) for item in protectedPaths)
     if revision.sourcePath is not None:

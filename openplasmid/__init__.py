@@ -1,7 +1,7 @@
 """OpenPlasmid: sequence domain models, analysis, rendering, and project storage.
 
 Use ``openplasmid.io.formats`` to read and export immutable sequence revisions,
-``openplasmid.operations`` for restriction, PCR, gel, alignment, and assembly analysis,
+``openplasmid.operations`` for restriction, PCR, gel, alignment, ligation/Gibson assembly, and sequencing analysis,
 ``openplasmid.rendering`` for plasmid map, gel, and alignment figures, and
 ``openplasmid.storage`` / ``openplasmid.application`` for local SQLite projects.
 

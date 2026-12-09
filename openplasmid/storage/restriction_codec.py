@@ -1,6 +1,7 @@
 """Versioned restriction results referencing separately encoded revision snapshots."""
 
 from datetime import datetime, timedelta
+from itertools import pairwise
 import json
 from string import hexdigits
 
@@ -293,7 +294,7 @@ def _validatePartition(result: RestrictionDigest) -> None:
     if len(result.fragments) != len(boundaries) - 1:
         raise ValueError("Restriction output count differs from the paired cut partition.")
 
-    intervals = zip(boundaries, boundaries[1:])
+    intervals = pairwise(boundaries)
     for index, (fragment, (left, right)) in enumerate(zip(result.fragments, intervals, strict=True)):
         origin = min(left)
         expected = (left[0], right[0], left[1], right[1])

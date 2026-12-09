@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from collections.abc import Iterable
+from itertools import pairwise
 import re
 
 from Bio.SeqUtils import gc_fraction
@@ -69,7 +70,15 @@ def _topology(revision: SequenceRevision) -> str:
 
 
 def _orientation(strand: int | None) -> str:
-    return {1: "Forward (+)", -1: "Reverse (−)", None: "Unspecified"}[strand]
+    if strand == 1:
+        return "Forward (+)"
+    if strand == -1:
+        return "Reverse (−)"
+    if strand == 0:
+        return "Unstranded"
+    if strand is None:
+        return "Unspecified"
+    return f"Strand {strand}"
 
 
 def _intervals(spans: Iterable[SelectionSegment], *, circleLength: int = 0) -> str:
@@ -81,7 +90,7 @@ def _intervals(spans: Iterable[SelectionSegment], *, circleLength: int = 0) -> s
     wraps = circleLength and any(
         (left[1] == circleLength and right[0] == 0)
         or (left[0] == 0 and right[1] == circleLength)
-        for left, right in zip(segments, segments[1:])
+        for left, right in pairwise(segments)
     )
     return f"{text} (wraps origin)" if wraps else text
 
@@ -214,6 +223,7 @@ def _digestTables(run: RestrictionDigest) -> tuple[ReportTable, ...]:
         if damPossible and isDamBlockedSite(site.enzymeName, sequence, *span, circular):
             damSites[site.enzymeName].add(span)
 
+    warningsText = "\n".join(run.warnings)
     recipeRows = []
     for enzyme in run.enzymes:
         name = enzyme.name
@@ -226,8 +236,7 @@ def _digestTables(run: RestrictionDigest) -> tuple[ReportTable, ...]:
             notes.append(f"{ambiguous:,} possible site(s) only")
         if damCount := len(damSites[name]):
             notes.append(f"{damCount:,} site(s) sensitive to Dam inhibition. Ideal-model cuts retained.")
-        enzymeWarning = re.compile(rf"(?<!\w){re.escape(name)}(?!\w)")
-        if any(enzymeWarning.search(warning) for warning in run.warnings):
+        if warningsText and re.search(rf"(?<!\w){re.escape(name)}(?!\w)", warningsText):
             notes.append("See recorded warnings")
         count = counts[name]
         recipeRows.append((name, motif, f"{count:,} {'cut' if count == 1 else 'cuts'}", "\n".join(notes) or _MISSING))
@@ -243,8 +252,11 @@ def _digestTables(run: RestrictionDigest) -> tuple[ReportTable, ...]:
     return tuple(tables)
 
 
+_DEFAULT_GEL_SETTINGS = GelSettings()
+
+
 def buildDigestionReport(
-    run: RestrictionDigest, *, marker: GelMarker | None = None, settings: GelSettings = GelSettings(),
+    run: RestrictionDigest, *, marker: GelMarker | None = None, settings: GelSettings = _DEFAULT_GEL_SETTINGS,
 ) -> ExperimentReport:
     """Snapshot one recorded restriction digest and its predicted fragments."""
     template = run.template
@@ -386,7 +398,7 @@ def _structureTable(structures: tuple[PrimerStructureResult, ...]) -> ReportTabl
 
 
 def buildPcrReport(
-    run: PcrRun, *, marker: GelMarker | None = None, settings: GelSettings = GelSettings(),
+    run: PcrRun, *, marker: GelMarker | None = None, settings: GelSettings = _DEFAULT_GEL_SETTINGS,
     structures: tuple[PrimerStructureResult, ...] | None = None, selectedOutputKey: str | None = None,
 ) -> ExperimentReport:
     """Snapshot a PCR search, captured inputs and in-silico assay checks."""
@@ -405,7 +417,11 @@ def buildPcrReport(
         ("Degenerate IUPAC search", "Enabled" if search.allowDegenerate else "Disabled"),
     )
     if chemistry is not None:
-        fields += (("Polymerase preset", _POLYMERASES[chemistry.polymerasePreset]),)
+        presetLabel = _POLYMERASES.get(
+            chemistry.polymerasePreset,
+            chemistry.polymerasePreset.replace("_", " ").capitalize() or "Custom",
+        )
+        fields += (("Polymerase preset", presetLabel),)
     details = (
         ("Run recorded", run.createdAt), ("Status", run.status.capitalize()), ("Engine", run.engineVersion),
         ("3′ seed", f"{search.minSeedBp:,} bp"),
@@ -524,11 +540,13 @@ def buildPcrReport(
 
 
 def _junctionNotes(junction: JunctionEvaluation) -> str:
-    if any(
+    if junction.hasNick:
+        reason = "Single-strand unphosphorylated 5′-OH nick at a joining terminus; repaired in vivo after transformation."
+    elif any(
         end is not None and end.fivePrimeChemistry == "hydroxyl"
         for end in (junction.leftEnd, junction.rightEnd)
     ):
-        reason = "Unphosphorylated 5′-OH at a joining terminus. Covalent closure is unsupported."
+        reason = "Unphosphorylated 5′-OH at both joining termini. Covalent closure is unsupported."
     else:
         reason = junction.reason
     if junction.alternateOrientationCompatible:
@@ -632,7 +650,7 @@ def _historyPrimerRows(node: HistoryNode) -> tuple[tuple[str, ...], ...]:
 
 def buildAssemblyReport(
     run: AssemblyRun, *, saved: bool = False, notes: Iterable[str] = (),
-    marker: GelMarker | None = None, settings: GelSettings = GelSettings(), history: RecordedHistory | None = None,
+    marker: GelMarker | None = None, settings: GelSettings = _DEFAULT_GEL_SETTINGS, history: RecordedHistory | None = None,
     orientation: tuple[int, int] | None = None,
 ) -> ExperimentReport:
     """Snapshot the selected assembly outcome and available pinned source evidence."""
@@ -917,6 +935,14 @@ def buildGibsonDesignReport(
             "2X stock",
             f"{stoichiometry.masterMixVolumeUl:.2f} µL",
         ))
+        isOverflow = stoichiometry.hasVolumeOverflow or stoichiometry.waterVolumeUl < 0
+        waterVolText = "0.00 µL (overflow)" if isOverflow else f"{stoichiometry.waterVolumeUl:.2f} µL"
+        actualTotalUl = stoichiometry.masterMixVolumeUl + stoichiometry.totalDnaVolumeUl + max(0.0, stoichiometry.waterVolumeUl)
+        totalVolText = (
+            f"{actualTotalUl:.2f} µL (exceeds {stoichiometry.reactionVolumeUl:.1f} µL)"
+            if isOverflow
+            else f"{stoichiometry.reactionVolumeUl:.2f} µL"
+        )
         mixRows.append((
             "Nuclease-free H₂O",
             "Top-up",
@@ -924,16 +950,16 @@ def buildGibsonDesignReport(
             "—",
             "—",
             "—",
-            f"{max(0.0, stoichiometry.waterVolumeUl):.2f} µL",
+            waterVolText,
         ))
         mixRows.append((
             "Total reaction",
-            f"{stoichiometry.totalDnaPmol:.3f} pmol DNA",
             "—",
+            "—",
+            f"{stoichiometry.totalDnaPmol:.3f} pmol",
             f"50 °C · {stoichiometry.incubationMinutes} min",
             "Transform 2 µL",
-            "into 50 µL cells",
-            f"{stoichiometry.reactionVolumeUl:.1f} µL",
+            totalVolText,
         ))
         blocks.append(ReportTable(
             f"Wet-lab reaction mix ({stoichiometry.reactionVolumeUl:.0f} µL assembly setup)",
@@ -950,8 +976,10 @@ def buildGibsonDesignReport(
         maxHeight=260,
     ))
 
+    oligoWarnings = [f"{item.name}: {w}" for item in (*result.oligos, *result.sangerPrimers) for w in item.warnings]
     combinedWarnings = tuple(dict.fromkeys((
         *result.warnings,
+        *oligoWarnings,
         *(stoichiometry.warnings if stoichiometry is not None else ()),
     )))
     if combinedWarnings:

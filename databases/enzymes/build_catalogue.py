@@ -59,7 +59,7 @@ def _validationReport(connection: sqlite3.Connection) -> dict:
         "flagged_enzymes": "SELECT COUNT(DISTINCT enzyme_name) FROM data_issues",
         "aliases": "SELECT COUNT(*) FROM enzyme_aliases",
     }
-    issues = [dict(zip(("enzyme", "code", "detail"), row)) for row in connection.execute(
+    issues = [dict(zip(("enzyme", "code", "detail"), row, strict=True)) for row in connection.execute(
         "SELECT enzyme_name, code, detail FROM data_issues ORDER BY enzyme_name, code",
     )]
     return {

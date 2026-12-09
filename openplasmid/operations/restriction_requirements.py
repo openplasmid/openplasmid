@@ -75,7 +75,11 @@ def _overlapsMotif(
     *, padLeft: int | None = None, rightShift: int = 1,
 ) -> bool:
     length = len(sequence)
-    if length < motifLen or end <= start:
+    if length < motifLen:
+        return False
+    if not isCircular and end <= start:
+        return False
+    if isCircular and start == end:
         return False
     leftOffset = (motifLen - 2) if padLeft is None else padLeft
     if not isCircular:
@@ -85,7 +89,8 @@ def _overlapsMotif(
             if sequence[pos:pos + motifLen].upper() in motifs:
                 return True
         return False
-    for pos in range(start - leftOffset, end - rightShift):
+    effectiveEnd = (end + length) if end < start else end
+    for pos in range(start - leftOffset, effectiveEnd - rightShift):
         offset = pos % length
         if offset + motifLen <= length:
             window = sequence[offset:offset + motifLen]

@@ -23,6 +23,7 @@ from openplasmid.domain.fragments import (
     DNAFragment,
     UnsupportedFragmentGeometry,
     buildDigestFragments,
+    digestFragmentLengths,
     validateDigestFragmentGeometry,
 )
 from openplasmid.domain.sequence import SequenceRevision
@@ -532,6 +533,8 @@ def _scanDefinitions(
             )
         if siteLimitReached:
             break
+    if siteLimitReached:
+        sites.clear()
     if any(site.certainty == "possible" for site in sites):
         warnings.append(
             "Possible recognition matches remain inspectable. Cleavage uses definite hits only."
@@ -671,7 +674,7 @@ def _assessDefinition(enzyme: EnzymeRecord, digestModel: str) -> tuple[str | Non
     reverseGeometry = {(len(motif) - bottom, len(motif) - top) for top, bottom in geometry}
     if geometry != reverseGeometry:
         reverseMotif = reverseComplementBases(motif, "DNA")
-        if all(_IUPAC_BASES[a] & _IUPAC_BASES[b] for a, b in zip(motif, reverseMotif)):
+        if all(_IUPAC_BASES[a] & _IUPAC_BASES[b] for a, b in zip(motif, reverseMotif, strict=True)):
             return f"{enzyme.name} has asymmetric cleavage without a unique motif orientation.", True
     return None, False
 
@@ -803,6 +806,66 @@ def predictRestrictionOverlay(
         isCanceled=isCanceled,
     )
     return cuts, geometryIssues
+
+
+def predictDigestFragmentLengths(
+    scan: RestrictionScan,
+    enzymeNames: Iterable[str] | None = None,
+    *,
+    digestModel: str = DEFAULT_RESTRICTION_DIGEST_MODEL,
+    isCanceled: Callable[[], bool] | None = None,
+) -> tuple[int, ...] | None:
+    """Compute engine-9 cut fragment lengths in bp directly from a completed ``RestrictionScan``.
+
+    Returns ``None`` when the scan is incomplete, a requested enzyme is absent,
+    no cuts are produced, or cleavage-conflict / paired-geometry invariants reject
+    the digest. Skips ``SeqRecord`` conversion and annotation projection.
+    """
+    if scan.status != "completed":
+        return None
+    targetScan = scan
+    if enzymeNames is not None:
+        byName = {enzyme.name.casefold(): enzyme for enzyme in scan.enzymes}
+        selected: dict[str, EnzymeRecord] = {}
+        for name in enzymeNames:
+            record = byName.get(name.casefold())
+            if record is None:
+                return None
+            selected[record.name] = record
+        if not selected:
+            return None
+        selectedTuple = tuple(selected.values())
+        selectedNames = frozenset(selected)
+        slicedSites = tuple(site for site in scan.sites if site.enzymeName in selectedNames)
+        targetScan = RestrictionScan(
+            scan.template,
+            scan.catalogueRelease,
+            scan.catalogueMetadata,
+            selectedTuple,
+            slicedSites,
+            (),
+            status="completed",
+        )
+    cuts, problems, _geometryIssues = _predictBreaks(
+        targetScan,
+        engineVersion=RESTRICTION_ENGINE_VERSION,
+        digestModel=digestModel,
+        isCanceled=isCanceled,
+    )
+    if problems or not cuts:
+        return None
+    conflicts = _siteCleavageConflicts(
+        cuts,
+        isCircular=targetScan.template.topology == "circular",
+        length=len(targetScan.template),
+    )
+    if conflicts:
+        return None
+    breakPairs = tuple((cut.topBoundary, cut.topBoundary + cut.bottomOffset) for cut in cuts)
+    try:
+        return digestFragmentLengths(targetScan.template, breakPairs)
+    except UnsupportedFragmentGeometry:
+        return None
 
 
 def digestRestriction(

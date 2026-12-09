@@ -1,22 +1,30 @@
 """Validate native SnapGene annotation packets before Biopython normalizes their coordinates."""
 
 from collections import Counter
+from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
 import re
 from struct import error as StructError, pack
 from xml.etree.ElementTree import Element, ParseError, SubElement, fromstring, tostring
 from xml.parsers.expat import ExpatError, ParserCreate
+from xml.sax.saxutils import escape as xmlEscape, quoteattr
 
 import Bio
 from Bio import SeqIO
 from Bio.SeqRecord import SeqRecord
 
 from openplasmid.domain.chromatogram import ChromatogramTrace
-from openplasmid.domain.features import SNAPGENE_DIRECTION, SNAPGENE_STRAND_EDIT, SnapgeneFeatureEvidence
+from openplasmid.domain.features import (
+    SNAPGENE_DIRECTION,
+    SNAPGENE_STRAND_EDIT,
+    SnapgeneFeatureEvidence,
+    isFeatureColor,
+)
 from openplasmid.domain.provenance import SourceArtifact
 from openplasmid.domain.sequence import SequenceRevision
 from openplasmid.io.abif import ABIF_MAGIC, readAbifView
+from openplasmid.operations.conversion import reverseComplementBases
 from openplasmid.io.atomic_io import (
     MAX_FILE_BYTES,
     SNAPGENE_EXTENSIONS,
@@ -278,6 +286,7 @@ def _inspectSnapgeneTraces(
                 if size > _MAX_EMBEDDED_TRACE_BYTES:
                     warnings.append("SnapGene embedded traces exceed the combined decoded size limit.")
                     return tuple(traces), warnings
+                firstError = None
                 traces.append(trace)
                 warnings.extend(f"SnapGene trace {len(traces)}: {notice}" for notice in trace.warnings)
                 break
@@ -501,3 +510,203 @@ def readSnapgene(path: str | Path, *, maxBytes: int = MAX_FILE_BYTES) -> Sequenc
         ValueError: The source is malformed or contains unsupported record values.
     """
     return _readSnapgeneBytes(*captureSourcePaths(path, maxBytes))
+
+
+def _tlvPacket(kind: int, payload: bytes) -> bytes:
+    return pack(">BI", kind, len(payload)) + payload
+
+
+def _isXml10Char(ch: str) -> bool:
+    code = ord(ch)
+    return (
+        code in (0x09, 0x0A, 0x0D)
+        or (0x20 <= code <= 0xD7FF)
+        or (0xE000 <= code <= 0xFFFD)
+        or (0x10000 <= code <= 0x10FFFF)
+    )
+
+
+def _xmlSafe(text: str) -> str:
+    return "".join(ch for ch in text if _isXml10Char(ch))
+
+
+def _encodeSnapgeneFeaturesXml(revision: SequenceRevision) -> bytes:
+    seqLen = len(revision.sequence)
+    featureNodes: list[str] = []
+    for feat in revision.features:
+        if feat.type == "primer_bind":
+            continue
+        validParts = [p for p in feat.parts if p.start is not None and p.end is not None and p.isSelectable]
+        if not validParts:
+            continue
+        strand = feat.strand if feat.strand in (1, -1) else (validParts[0].strand or 0)
+        directionality = "1" if strand == 1 else ("2" if strand == -1 else "0")
+        orderedParts = list(reversed(validParts)) if (strand == -1 and len(validParts) > 1) else validParts
+
+        qualMap = dict(feat.qualifiers)
+        color = feat.color if isFeatureColor(feat.color) else "#3b82f6"
+        if not isFeatureColor(feat.color):
+            for key in ("ApEinfo_fwdcolor", "ApEinfo_revcolor"):
+                vals = qualMap.get(key)
+                if vals and isinstance(vals[0], str) and isFeatureColor(vals[0].strip()):
+                    color = vals[0].strip()
+                    break
+
+        segXml: list[str] = []
+        for part in orderedParts:
+            assert part.start is not None and part.end is not None
+            rng = f"1-{seqLen}" if (part.start == 0 and part.end == seqLen) else f"{part.start + 1}-{part.end}"
+            nameAttr = f" name={quoteattr(_xmlSafe(part.partName))}" if getattr(part, "partName", None) else ""
+            segXml.append(
+                f'<Segment range={quoteattr(rng)} color={quoteattr(color)} type="standard"{nameAttr}/>'
+            )
+
+        qualXml: list[str] = []
+        displayName = _xmlSafe(feat.displayLabel or feat.type or "feature") or "feature"
+        for qKey, qVals in qualMap.items():
+            if qKey in ("parts", "snapgene_strand", SNAPGENE_DIRECTION, SNAPGENE_STRAND_EDIT):
+                continue
+            cleanKey = _xmlSafe(qKey).strip()
+            if not cleanKey:
+                continue
+            if cleanKey == "label" and qVals and qVals[0] == displayName:
+                continue
+            valsXml: list[str] = []
+            for v in qVals:
+                if type(v) is int:
+                    valsXml.append(f'<V int="{v}"/>')
+                elif isinstance(v, str):
+                    cleanVal = " ".join(_xmlSafe(v).splitlines()).strip()
+                    if cleanVal:
+                        valsXml.append(f'<V text={quoteattr(cleanVal)}/>')
+            if valsXml:
+                qualXml.append(f'<Q name={quoteattr(cleanKey)}>{"".join(valsXml)}</Q>')
+
+        featType = _xmlSafe(feat.type or "misc_feature").strip() or "misc_feature"
+        featXml = (
+            f'<Feature name={quoteattr(displayName)} type={quoteattr(featType)} '
+            f'directionality={quoteattr(directionality)}>{"".join(segXml)}{"".join(qualXml)}</Feature>'
+        )
+        featureNodes.append(featXml)
+    return f"<Features>{''.join(featureNodes)}</Features>".encode("utf-8")
+
+
+def _primerSiteFootprint(
+    seq: str,
+    validParts: list,
+    strand: int,
+    *,
+    circular: bool,
+) -> list[tuple[str, str]]:
+    """Convert feature parts into SnapGene 0-based inclusive primer BindingSite (location, 5'->3' oligo) pairs."""
+    seqLen = len(seq)
+    if circular and len(validParts) == 2:
+        first, second = validParts[0], validParts[1]
+        if first.end == seqLen and second.start == 0 and first.start > 0 and second.end > 0:
+            topBases = seq[first.start:] + seq[:second.end]
+            oligo = reverseComplementBases(topBases, "DNA") if strand == -1 else topBases
+            return [(f"{first.start}-{second.end - 1}", oligo)]
+        if second.end == seqLen and first.start == 0 and second.start > 0 and first.end > 0:
+            topBases = seq[second.start:] + seq[:first.end]
+            oligo = reverseComplementBases(topBases, "DNA") if strand == -1 else topBases
+            return [(f"{second.start}-{first.end - 1}", oligo)]
+    sites: list[tuple[str, str]] = []
+    for part in validParts:
+        assert part.start is not None and part.end is not None
+        if part.start < part.end:
+            loc = f"{part.start}-{part.end - 1}"
+            topBases = seq[part.start : part.end]
+        else:
+            loc = f"{part.start}-{max(0, part.end - 1)}"
+            topBases = seq[part.start:] + seq[: part.end]
+        if not topBases and seqLen:
+            topBases = seq[:1]
+        oligo = reverseComplementBases(topBases, "DNA") if strand == -1 else topBases
+        sites.append((loc, oligo))
+    return sites
+
+
+def _encodeSnapgenePrimersXml(revision: SequenceRevision) -> bytes | None:
+    primerNodes: list[str] = []
+    seq = revision.sequence
+    circular = revision.topology == "circular"
+    for feat in revision.features:
+        if feat.type != "primer_bind":
+            continue
+        validParts = [p for p in feat.parts if p.start is not None and p.end is not None and p.isSelectable]
+        if not validParts:
+            continue
+        name = _xmlSafe(feat.displayLabel or "primer").strip() or "primer"
+        strand = feat.strand if feat.strand in (1, -1) else (validParts[0].strand or 1)
+        boundStrand = "1" if strand == -1 else "0"
+        footprints = _primerSiteFootprint(seq, validParts, strand, circular=circular)
+        sitesXml = [
+            f'<BindingSite location={quoteattr(loc)} boundStrand={quoteattr(boundStrand)} '
+            f'annealedBases={quoteattr(oligo)} meltingTemperature="55" simplified="0"/>'
+            for loc, oligo in footprints
+        ]
+        primerSeq = footprints[0][1] if len(footprints) == 1 else "".join(oligo for _, oligo in footprints)
+        primerNodes.append(
+            f'<Primer name={quoteattr(name)} sequence={quoteattr(primerSeq)}>'
+            f'{"".join(sitesXml)}</Primer>'
+        )
+    if not primerNodes:
+        return None
+    xml = (
+        '<Primers><HybridizationParams minContinuousMatchLen="1" minMeltingTemperature="0"/>'
+        f'{"".join(primerNodes)}</Primers>'
+    )
+    return xml.encode("utf-8")
+
+
+def _encodeSnapgeneNotesXml(revision: SequenceRevision) -> bytes:
+    today = datetime.now(timezone.utc).strftime("%Y.%m.%d")
+    cleanName = " ".join(_xmlSafe(revision.name or "Construct").split()) or "Construct"
+    accToken = cleanName.split(" ", 1)[0][:32]
+    desc = " ".join(_xmlSafe(revision.description or "").split())
+    if desc and not desc.startswith(accToken):
+        comments = f"{accToken} {desc}"
+    else:
+        comments = desc or cleanName
+    xml = (
+        "<Notes>"
+        "<Type>Synthetic</Type>"
+        f"<AccessionNumber>{xmlEscape(accToken)}</AccessionNumber>"
+        f"<LastModified>{xmlEscape(today)}</LastModified>"
+        f"<Comments>{xmlEscape(comments)}</Comments>"
+        "</Notes>"
+    )
+    return xml.encode("utf-8")
+
+
+def writeSnapgeneBytes(revision: SequenceRevision) -> bytes:
+    """Serialize a DNA SequenceRevision into native binary SnapGene (.dna) bytes."""
+    if revision.moleculeType != "DNA":
+        raise ValueError("SnapGene export requires a defined DNA revision.")
+    if not revision.sequence:
+        raise ValueError("SnapGene export requires a non-empty DNA sequence.")
+    seqBytes = revision.sequence.encode("ascii")
+    cookie = pack(">8sHHH", b"SnapGene", 1, 14, 15)
+    dnaFlags = 0x03 if revision.topology == "circular" else 0x02
+    dnaPayload = bytes((dnaFlags,)) + seqBytes
+    chunks = [
+        _tlvPacket(0x09, cookie),
+        _tlvPacket(0x00, dnaPayload),
+        _tlvPacket(0x0A, _encodeSnapgeneFeaturesXml(revision)),
+    ]
+    primersXml = _encodeSnapgenePrimersXml(revision)
+    if primersXml is not None:
+        chunks.append(_tlvPacket(0x05, primersXml))
+    chunks.append(_tlvPacket(0x06, _encodeSnapgeneNotesXml(revision)))
+    return b"".join(chunks)
+
+
+def writeSnapgeneRecord(handle, revision: SequenceRevision) -> tuple[str | None, tuple[str, ...]]:
+    """Write native SnapGene binary bytes to an open binary file handle."""
+    payload = writeSnapgeneBytes(revision)
+    handle.write(payload)
+    warnings = (
+        "SnapGene export preserves DNA sequence, topology, annotated features, and primer binding sites; "
+        "OpenPlasmid project history and view settings are omitted.",
+    )
+    return revision.name or None, warnings

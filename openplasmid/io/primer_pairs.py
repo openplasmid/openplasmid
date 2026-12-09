@@ -14,7 +14,7 @@ from openplasmid.domain.primers import (
     PrimerEntry, PrimerRevision, isSupportedPrimerModification, normalizePrimerPaste,
 )
 from openplasmid.domain.sequence import SequenceRevision
-from openplasmid.io.atomic_io import captureBoundedFile, publishStagedExport
+from openplasmid.io.atomic_io import captureBoundedFile, publishStagedExport, resolveExportDestination
 from openplasmid.io.file_sync import syncDirectory, syncFile
 from openplasmid.io.formats import readFasta, readFastaBytes
 
@@ -218,7 +218,10 @@ def readPrimerCollection(
     """
     filePath = Path(path)
     rawBytes = captureBoundedFile(filePath, _MAX_PRIMER_FILE_BYTES)
-    text = rawBytes.decode("utf-8-sig")
+    try:
+        text = rawBytes.decode("utf-8-sig")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"Primer file {filePath.name} is not valid UTF-8 text.") from error
     suffix = filePath.suffix.lower()
     if suffix == ".csv":
         return _parseTabularPrimers(text, delimiter=",", allowDegenerate=allowDegenerate)
@@ -281,7 +284,7 @@ def writePrimerPair(
 ) -> None:
     """Stage both oligos, verify the chosen destination and publish the FASTA atomically."""
 
-    path = Path(path)
+    path = resolveExportDestination(path)
     if len(set(names)) != 2:
         raise ValueError("The two oligos need different FASTA identifiers.")
     lines = []

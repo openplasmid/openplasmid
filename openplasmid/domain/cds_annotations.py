@@ -3,7 +3,7 @@
 from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
-from itertools import accumulate
+from itertools import accumulate, pairwise
 import re
 from typing import TYPE_CHECKING
 
@@ -247,7 +247,7 @@ class CdsProjection:
                           else int(part.end) - piece.sourceEnd)
             first = self.offsets[piece.sourcePart] + withinPart
             intervals.append((first, first + len(piece.location)))
-        if any(a[1] != b[0] for a, b in zip(intervals, intervals[1:])):
+        if any(a[1] != b[0] for a, b in pairwise(intervals)):
             return "the retained CDS has an internal break in its coding traversal"
         first, last = intervals[0][0], intervals[-1][1]
         ends = set(parentEnds)

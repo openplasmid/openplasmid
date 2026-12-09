@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
+from itertools import pairwise
 from typing import TYPE_CHECKING
 from uuid import uuid4
 from weakref import WeakKeyDictionary
@@ -305,6 +306,7 @@ class Workspace:
         if changed:
             if draftRecordId is not None:
                 self._preferences.discardPendingCode(draftRecordId)
+                self._preferences.discardPendingName(draftRecordId)
             self.synchronizeAlignment()
         return changed
 
@@ -330,7 +332,7 @@ class Workspace:
         if evidence is None:
             return ()
         return tuple(AnnotationStep(parent, child)
-                     for parent, child in zip(evidence.history, evidence.history[1:]))
+                     for parent, child in pairwise(evidence.history))
 
     def taskContext(self, bindActive: bool) -> TaskContext:
         """Return the project version and, if requested, the active tab ID and versions."""
@@ -827,7 +829,7 @@ class Workspace:
         self, project: ProjectRepository, capture: SequenceImportResult, saved: SequenceRevision,
     ) -> WorkspaceDocument:
         """Open a saved copy in a clean tab, or activate its tab if already open."""
-        if self._project is not None and project is not self._project:
+        if self._project is not None and project.path != self._project.path:
             raise StaleWorkspaceError("The destination project is no longer open.")
         if (len(capture.records) != 1 or saved.sourceArtifactId != capture.source.artifactId
                 or saved.recordId != capture.records[0].recordId):
@@ -955,6 +957,7 @@ class Workspace:
             draftRecordId = document.session.annotationDraftRecordId
             if draftRecordId is not None and base is not None and draftRecordId != base.recordId:
                 self._preferences.discardPendingCode(draftRecordId)
+                self._preferences.discardPendingName(draftRecordId)
             document.session.openRevision(None)
             document.viewState = DocumentViewState()
             document.capture = None

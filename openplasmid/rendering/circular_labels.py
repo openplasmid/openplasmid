@@ -11,6 +11,7 @@ from openplasmid.domain.map_features import LANDMARK_TYPES
 
 
 TYPE_PRIORITY = {
+    "misc_recomb": 8,
     "gene": 6,
     "CDS": 6,
     "promoter": 5,
@@ -24,7 +25,7 @@ TYPE_PRIORITY = {
     "primer_bind": 0,
 }
 
-_SHORT_LABEL_TYPES = LANDMARK_TYPES | {"enhancer", "regulatory", "polyA_signal"}
+_SHORT_LABEL_TYPES = LANDMARK_TYPES | {"enhancer", "regulatory", "polyA_signal", "misc_recomb"}
 _COORDINATE_LABEL = re.compile(r"(?:translation|CDS|feature)\s+[\d,]+\s*[-–:]\s*[\d,]+", re.I)
 
 
@@ -215,7 +216,7 @@ def _relaxSideCallouts(
         targets = [center + (index - (count - 1) / 2) * spacing for index in range(count)]
     ys = relaxVerticalPositions(targets, minY, maxY, pitch)
     result: list[CircularLabelCallout] = []
-    for item, y in zip(ordered, ys):
+    for item, y in zip(ordered, ys, strict=True):
         if zoomed:
             elbowX = (item.anchorX + labelX) * 0.5
             elbowY = (item.anchorY + y) * 0.5
@@ -329,7 +330,7 @@ def placeCircularCallouts(
     for item in sorted(candidates, key=labelPriority, reverse=True):
         isLeft = (item.anchorX < width / 2.0) if zoomed else (cos(item.theta) < 0.0)
         sideList = leftBucket if isLeft else rightBucket
-        mustKeep = item.isSelected or item.isHovered
+        mustKeep = item.isSelected or item.isHovered or item.featureType == "misc_recomb"
         hasCapacity = len(sideList) < sideCap and len(leftBucket) + len(rightBucket) < totalCap
         canFitDense = denseLabels and len(sideList) < capacityPerSide
         if canFitDense or mustKeep or hasCapacity:

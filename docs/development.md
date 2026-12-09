@@ -24,11 +24,11 @@ This repository contains version `0.0.1` of the **OpenPlasmid** Python bioinform
 | Package / Directory | Responsibility |
 | :--- | :--- |
 | `openplasmid/domain/` | Immutable sequence revisions, features, primers, fragment geometry, and provenance models |
-| `openplasmid/operations/` | Restriction digestion, PCR simulation, SantaLucia-NN primer design & structures, virtual gel sizing, ORF scanning, pairwise & Kalign 4 alignment, circular and linear assembly, and history lineage |
+| `openplasmid/operations/` | Restriction digestion, PCR simulation, SantaLucia-NN primer design & structures, virtual gel sizing, ORF scanning, pairwise & Kalign 4 alignment, circular/linear ligation & Gibson/HiFi assembly, diagnostic digests, enzymatic end modifications, Sanger chromatogram alignment, FASTQ read quality, and history lineage |
 | `openplasmid/rendering/` | Publication-ready SVG rendering for circular/linear plasmid maps, virtual gels, and alignments |
-| `openplasmid/io/` | GenBank, FASTA, plain text, and read-only binary `.dna` importers/exporters and portable digestion reports |
+| `openplasmid/io/` | GenBank, SnapGene `.dna`, FASTA, plain text, and ABIF importers/exporters, Gibson/WPS deliverables, and portable digestion/provenance reports |
 | `openplasmid/storage/` | Portable local SQLite project repositories, backups, schema migrations, and catalogue readers |
-| `openplasmid/application/` | Headless document, digest, PCR, alignment, assembly, and workspace session managers |
+| `openplasmid/application/` | Headless document, digest, PCR, alignment, assembly, Gibson, sequencing, and workspace session managers |
 | `databases/` | Open restriction enzyme definitions (`2026-12-05.2`), 12 DNA size ladders, feature fingerprints, and annotated example plasmids |
 
 ## Building a wheel locally

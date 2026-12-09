@@ -201,11 +201,18 @@ class SequenceFeature:
             if not positions and key in self.presenceOnlyQualifiers:
                 displayed.append((key, "present"))
                 continue
-            text = "; ".join(
-                "present" if index in positions else next(texts) or '""'
-                for index in range(len(values) + len(positions))
-            )
-            displayed.append((key, text))
+            tokens: list[str] = []
+            for index in range(len(values) + len(positions)):
+                if index in positions:
+                    tokens.append("present")
+                else:
+                    value = next(texts, None)
+                    if value is None:
+                        break
+                    tokens.append(value or '""')
+            for value in texts:
+                tokens.append(value or '""')
+            displayed.append((key, "; ".join(tokens)))
         return tuple(displayed)
 
 

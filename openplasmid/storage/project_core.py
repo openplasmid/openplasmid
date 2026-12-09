@@ -56,6 +56,7 @@ if TYPE_CHECKING:
 
 
 _REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+STORAGE_DATABASE_ERROR = sqlite3.Error
 
 
 class ProjectError(ValueError):
@@ -118,6 +119,13 @@ class ProjectStoreProtocol(Protocol):
     def _storeRevision(
         self, connection: sqlite3.Connection, revision: SequenceRevision, *,
         isNamed: bool = False, isOperationOutput: bool = False, isPortableEvidence: bool = False,
+    ) -> None: ...
+    def _storeOutputAdoptionCandidate(
+        self, connection: sqlite3.Connection, revision: SequenceRevision,
+    ) -> None: ...
+    def _storeArtifact(
+        self, connection: ProjectConnection, artifact: SourceArtifact, raw: bytes,
+        formatName: str, kind: str, requestId: str,
     ) -> None: ...
     def _registerCapture(
         self, connection: sqlite3.Connection, capture: SequenceImportResult, *,
@@ -502,9 +510,12 @@ def reviewSnapgene(
         if step is not None:
             currentStrands = initialStrands = storedFeatureStrands(revision, legacyIds)
             seen = {revision.revisionId}
-            while step is not None and step[0] not in seen:
-                seen.add(step[0])
-                parent = loadStoredRevision(connection, step[0])
+            while step is not None:
+                parentId = step[0]
+                if parentId in seen:
+                    raise ProjectError(f"Annotation history contains a cycle at {parentId!r}.")
+                seen.add(parentId)
+                parent = loadStoredRevision(connection, parentId)
                 parentStrands = storedFeatureStrands(parent, legacyIds)
                 for key in parentStrands.keys() & currentStrands.keys() & initialStrands.keys():
                     if parentStrands[key] != currentStrands[key]:

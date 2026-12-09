@@ -86,10 +86,10 @@ class RecordPreferenceStore:
         self, document: WorkspaceDocument, recordId: str, values: RecordPreferences,
     ) -> tuple[bool, bool]:
         """Store refreshed preferences and report whether name or genetic code changed."""
-        beforeName = self.preferredNames.get(recordId)
+        beforeName = self.preferredName(document)
         beforeCode = self.geneticCodePreference(document)
         self.store(recordId, values)
-        return beforeName != values.preferredName, beforeCode != self.geneticCodePreference(document)
+        return beforeName != self.preferredName(document), beforeCode != self.geneticCodePreference(document)
 
     def refreshForDocument(
         self, project: ProjectRepository | None, document: WorkspaceDocument,
@@ -138,9 +138,11 @@ class RecordPreferenceStore:
         activeDocs = tuple(doc for doc in documents if doc.session.current is not None)
         names = tuple(self.displayName(doc) for doc in activeDocs)
         nameCounts = Counter(names)
-        sourceCounts = Counter((name, doc.disambiguator) for doc, name in zip(activeDocs, names))
+        sourceCounts = Counter(
+            (name, doc.disambiguator) for doc, name in zip(activeDocs, names, strict=True)
+        )
         labels: dict[str, tuple[str, str]] = {}
-        for document, name in zip(activeDocs, names):
+        for document, name in zip(activeDocs, names, strict=True):
             source = ""
             if nameCounts[name] > 1:
                 source = document.disambiguator
@@ -283,28 +285,36 @@ class RecordPreferenceStore:
         """Make newer preferences durable after a save and retain them locally on failure."""
         names: dict[str, str | None] = {}
         codes: dict[str, GeneticCodePreference] = {}
+        capturedNameVersions: dict[str, int] = {}
+        capturedCodeVersions: dict[str, int] = {}
         for recordId in recordIds:
             nameEdit = self._nameEdits.get(recordId)
             if nameEdit is not None and nameEdit.version > version:
                 names[recordId] = nameEdit.value
+                capturedNameVersions[recordId] = nameEdit.version
                 self._nameEdits[recordId] = replace(nameEdit, pending=True)
             codeEdit = self._codeEdits.get(recordId)
             if codeEdit is not None and codeEdit.version > version:
                 codes[recordId] = codeEdit.value
+                capturedCodeVersions[recordId] = codeEdit.version
                 self._codeEdits[recordId] = replace(codeEdit, pending=True)
         if not names and not codes:
             return
         project.setRecordPreferenceChanges(names, codes)
         for recordId, name in names.items():
             self.setName(self.preferredNames, recordId, name)
-            self._settleEdit(self._nameEdits, recordId, self._nameEdits[recordId].version)
+            self._settleEdit(self._nameEdits, recordId, capturedNameVersions[recordId])
         for recordId, code in codes.items():
             self.geneticCodePreferences[recordId] = code
-            self._settleEdit(self._codeEdits, recordId, self._codeEdits[recordId].version)
+            self._settleEdit(self._codeEdits, recordId, capturedCodeVersions[recordId])
 
     def discardPendingCode(self, recordId: str) -> None:
         if self.pendingCode(recordId) is not None:
             self._codeEdits.pop(recordId)
+
+    def discardPendingName(self, recordId: str) -> None:
+        if self.pendingName(recordId) is not None:
+            self._nameEdits.pop(recordId)
 
     def cleanupClosedRecord(
         self, recordId: str, remainingDocuments: Iterable[WorkspaceDocument],

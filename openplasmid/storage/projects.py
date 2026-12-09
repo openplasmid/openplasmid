@@ -73,7 +73,14 @@ from openplasmid.storage.project_core import (
 from openplasmid.storage.project_digestions import ProjectDigestionMixin
 from openplasmid.storage.project_edits import AnnotationEvidence, ProjectEditMixin
 from openplasmid.storage.project_exports import ProjectExportMixin
-from openplasmid.storage.project_gibson import getGibsonRecord, getGibsonRecordGraph, saveGibsonRecord
+from openplasmid.storage.project_gibson import (
+    getGibsonDesign,
+    getGibsonRecord,
+    getGibsonRecordGraph,
+    listGibsonDesigns,
+    saveGibsonDesign,
+    saveGibsonRecord,
+)
 from openplasmid.storage.project_parents import (
     getDeclaredParentGraph,
     getDeclaredParents,
@@ -101,6 +108,7 @@ from openplasmid.storage.project_primer_pairs import (
     deleteProjectPrimerPair,
     listProjectPrimerPairs,
     saveProjectPrimerPair,
+    saveProjectPrimerPairs,
 )
 from openplasmid.storage.project_runs import ProjectRunMixin
 from openplasmid.storage.project_schema import createProjectSchemaScript, upgradeProjectSchema
@@ -113,7 +121,7 @@ from openplasmid.storage.revision_codec import (
 )
 
 if TYPE_CHECKING:
-    from openplasmid.domain.gibson_record import GibsonRecord
+    from openplasmid.domain.gibson_record import GibsonDesignSnapshot, GibsonRecord
     from openplasmid.domain.primers import SavedPrimerPair
     from openplasmid.domain.provenance import DeclaredParent
     from openplasmid.io.digestion import SavedDigestion
@@ -362,13 +370,15 @@ class ProjectRepository(
         syncDirectory(artifactPath.parent)
 
     def _storeArtifact(
-        self, connection: sqlite3.Connection, artifact: SourceArtifact, raw: bytes,
+        self, connection: ProjectConnection, artifact: SourceArtifact, raw: bytes,
         formatName: str, kind: str, requestId: str,
     ) -> None:
         validateArtifact(artifact)
         verifyArtifactBytes(artifact, raw)
         self._recordArtifact(connection, artifact, formatName, kind)
-        self._preserveArtifact(artifact, raw, requestId)
+        self._preserveArtifact(
+            artifact, raw, requestId, promotedPaths=connection.newManagedArtifacts,
+        )
 
     def _recordArtifact(
         self, connection: sqlite3.Connection, artifact: SourceArtifact, formatName: str, kind: str,
@@ -725,7 +735,7 @@ class ProjectRepository(
             if isNew:
                 self._preserveArtifact(
                     accepted.source, accepted.captureBytes, requestId,
-                    promotedPaths=connection.newManagedArtifacts if accepted.formatName == "abif" else None,
+                    promotedPaths=connection.newManagedArtifacts,
                 )
             return accepted
 
@@ -998,8 +1008,7 @@ class ProjectRepository(
             if pendingCapture is not None:
                 self._preserveArtifact(
                     pendingCapture.source, pendingCapture.captureBytes, requestId,
-                    promotedPaths=connection.newManagedArtifacts
-                    if traceAttachments or pendingCapture.formatName == "abif" else None,
+                    promotedPaths=connection.newManagedArtifacts,
                 )
         if newAnnotationCapture is not None:
             self._preserveAnnotationCapture(connection, newAnnotationCapture, requestId)
@@ -1155,6 +1164,24 @@ class ProjectRepository(
             return dict(connection.execute(
                 "SELECT revision_id, name FROM named_records ORDER BY name_key",
             ))
+
+    def listNamedRevisionSummaries(
+        self, *, moleculeType: MoleculeType | None = None,
+    ) -> tuple[tuple[str, str, int, str], ...]:
+        """List ``(revision_id, name, length_bp, topology)`` for named records in one query without hydrating."""
+        with self._read() as connection:
+            where = "WHERE json_extract(r.payload, '$.molecule_type') = ? " if moleculeType is not None else ""
+            params = (moleculeType,) if moleculeType is not None else ()
+            rows = connection.execute(
+                "SELECT n.revision_id, n.name, "
+                "COALESCE(length(json_extract(r.payload, '$.sequence')), 0), "
+                "COALESCE(json_extract(r.payload, '$.topology'), 'linear') "
+                "FROM named_records n JOIN revisions r USING (record_id, revision_id) "
+                + where
+                + "ORDER BY n.name_key",
+                params,
+            )
+            return tuple((str(r[0]), str(r[1]), int(r[2] or 0), str(r[3] or "linear")) for r in rows)
 
     def listNamedRecords(self) -> tuple[ReopenableRevision, ...]:
         """List committed named snapshots in case-insensitive name order."""
@@ -1344,6 +1371,20 @@ class ProjectRepository(
         """Store reported Gibson provenance if the reviewed value is still current."""
         saveGibsonRecord(self._write, record, expected=expected)
 
+    def gibsonDesign(self, productRevisionId: str) -> "GibsonDesignSnapshot | None":
+        """Return the saved reconstructable Gibson design snapshot for a product revision, if present."""
+        with self._read() as connection:
+            return getGibsonDesign(connection, productRevisionId)
+
+    def listGibsonDesigns(self) -> "tuple[GibsonDesignSnapshot, ...]":
+        """Return all saved reconstructable Gibson design snapshots ordered newest first."""
+        with self._read() as connection:
+            return listGibsonDesigns(connection)
+
+    def saveGibsonDesign(self, snapshot: "GibsonDesignSnapshot") -> None:
+        """Store a reconstructable Gibson design snapshot linked to its saved construct."""
+        saveGibsonDesign(self._write, snapshot)
+
     def listPrimerPairs(self) -> "tuple[SavedPrimerPair, ...]":
         """List active project pairs by label and identity, including duplicate labels."""
         return listProjectPrimerPairs(self._read)
@@ -1354,6 +1395,12 @@ class ProjectRepository(
     ) -> "SavedPrimerPair":
         """Create or replace one pair if its reviewed contents are still current."""
         return saveProjectPrimerPair(self._write, pair, expected=expected, timeout=timeout)
+
+    def savePrimerPairs(
+        self, pairs: "tuple[SavedPrimerPair, ...] | list[SavedPrimerPair]", *, timeout: float = 30.0,
+    ) -> "tuple[SavedPrimerPair, ...]":
+        """Store multiple primer pairs in one atomic transaction, skipping duplicates."""
+        return saveProjectPrimerPairs(self._write, pairs, timeout=timeout)
 
     def deletePrimerPair(self, pair: "SavedPrimerPair", *, timeout: float = 30.0) -> None:
         """Remove the reviewed pair, retaining any revisions used by other pairs or recorded runs."""

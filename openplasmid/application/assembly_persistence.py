@@ -95,9 +95,7 @@ def collectAssemblySaveEvidence(
         evidence = workspace.analysisEvidence(source.revision, digestion=digestion, pcr=pcr)
         for item in evidence.runs:
             recordAncestor(item)
-        if isinstance(source.value, AssemblyDigestInput):
-            recordAncestor(source.value.run)
-        elif isinstance(source.value, AssemblyPcrInput):
+        if isinstance(source.value, (AssemblyDigestInput, AssemblyPcrInput)):
             recordAncestor(source.value.run)
         recordCapture(evidence.capture, evidence.independent)
         recordCaptureForRevision(source.sourceRevision)
@@ -196,8 +194,14 @@ def _selectMissingAncestors(
         for item in neededAncestors
         if isinstance(item, (PcrRun, RestrictionDigest))
     }
+    neededRunIds = stagedRunIds | {
+        digest.operationId
+        for item in neededAncestors
+        if isinstance(item, SavedDigestion)
+        for digest in (*item.ancestorRuns, item.result)
+    }
     neededCerts = tuple(
-        cert for cert in evidence.certifications if cert.result.operationId in stagedRunIds
+        cert for cert in evidence.certifications if cert.result.operationId in neededRunIds
     )
     neededViews = tuple((opId, view) for opId, view in evidence.views if opId in stagedRunIds)
     relevantRevisions = {

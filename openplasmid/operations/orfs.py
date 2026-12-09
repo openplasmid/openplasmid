@@ -212,20 +212,23 @@ def scanOrfs(
     if isCanceled():
         raise InterruptedError("ORF search was canceled.")
     filtered = []
-    for candidate in (*forward, *reverse):
-        if (candidate.parts, candidate.strand) in annotated:
+    for rawCandidate in (*forward, *reverse):
+        if (rawCandidate.parts, rawCandidate.strand) in annotated:
             continue
         overlaps = any(
             max(s0, c0) < min(s1, c1)
-            for s0, s1 in candidate.parts
-            for c0, c1 in cdsIntervalsByStrand.get(candidate.strand, ())
+            for s0, s1 in rawCandidate.parts
+            for c0, c1 in cdsIntervalsByStrand.get(rawCandidate.strand, ())
         )
-        if overlaps:
-            candidate = OrfCandidate(
-                candidate.parts, candidate.frame, candidate.lengthAa, candidate.hasStop,
-                startCodon=candidate.startCodon, startContext=candidate.startContext,
+        candidate = (
+            OrfCandidate(
+                rawCandidate.parts, rawCandidate.frame, rawCandidate.lengthAa, rawCandidate.hasStop,
+                startCodon=rawCandidate.startCodon, startContext=rawCandidate.startContext,
                 overlapsExistingCds=True,
             )
+            if overlaps
+            else rawCandidate
+        )
         filtered.append(candidate)
     candidates = sorted(
         filtered,

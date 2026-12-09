@@ -239,7 +239,9 @@ class DocumentSession:
         featureId = selection.featureId
         unverifiedTraversal = selection.unverifiedTraversal
         if featureId is not None:
-            for old, new in zip(previous.features, revision.features):
+            if len(previous.features) != len(revision.features):
+                return
+            for old, new in zip(previous.features, revision.features, strict=True):
                 if old.featureId == featureId:
                     if replace(old, featureId=new.featureId) != new:
                         return

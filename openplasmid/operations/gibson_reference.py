@@ -1,5 +1,6 @@
 """Inspect junction annotations recorded on an existing Gibson or HiFi construct."""
 
+from itertools import pairwise
 import re
 
 from openplasmid.domain.features import SequenceFeature
@@ -64,7 +65,7 @@ def _joinsAcrossOrigin(feature: SequenceFeature, revision: SequenceRevision) -> 
             (left.strand == 1 and left.end == length and right.start == 0)
             or (left.strand == -1 and left.start == 0 and right.end == length)
         )
-        for left, right in zip(feature.parts, feature.parts[1:])
+        for left, right in pairwise(feature.parts)
     )
 
 

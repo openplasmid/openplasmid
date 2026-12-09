@@ -12,7 +12,7 @@ from openplasmid.domain.trace_placement import AlignedTracePlacement
 from openplasmid.operations.conversion import reverseComplementBases
 
 
-TRACE_BASE_COLORS = {"A": "#16a34a", "C": "#2563eb", "G": "#1e293b", "T": "#dc2626"}
+TRACE_BASE_COLORS = {"A": "#166534", "C": "#1d4ed8", "G": "#0f172a", "T": "#b91c1c"}
 TRACE_CHANNEL_COLORS = tuple(TRACE_BASE_COLORS.values())
 TRACE_HEIGHT = 49
 TRACE_QUALITY_HEIGHT = 11
@@ -22,7 +22,7 @@ def qualityScoreColor(quality: int) -> str:
     """Color a reported Phred score using the Q20 and Q30 thresholds."""
     if quality < 20:
         return "#b91c1c"
-    return "#b45309" if quality < 30 else "#15803d"
+    return "#92400e" if quality < 30 else "#15803d"
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +147,8 @@ class ProjectedChromatogram:
 
     def rows(self, columnsPerRow: int, *, includeDeletions: bool = True) -> tuple[int, ...]:
         """Return just the rows with measured calls or an intervening deletion."""
+        if type(columnsPerRow) is not int or columnsPerRow <= 0:
+            raise ValueError("Columns per row must be a positive integer.")
         rows = {column // columnsPerRow for column in self._columns}
         if includeDeletions:
             for start, end in self._deletions:
@@ -182,7 +184,7 @@ class ProjectedChromatogram:
         scan = self._peaks[call]
         signals = tuple(max(0, int(channel[scan])) for channel in self._sampleChannels())
         total = sum(signals)
-        shares = " · ".join(f"{base} {signal / total:.0%}" for base, signal in zip("ACGT", signals)) if total else ""
+        shares = " · ".join(f"{base} {signal / total:.0%}" for base, signal in zip("ACGT", signals, strict=True)) if total else ""
         return (f"{self.sampleName} · Position {anchor.sourcePosition + 1:,} · Base {self._sequence[call]} · {quality}\n"
                 + (f"Positive peak signal · {shares}" if shares else "No positive peak signal"))
 
@@ -223,7 +225,7 @@ class ProjectedChromatogram:
                           self._sequence[anchor.callIndex], self._qualities[anchor.callIndex])
                 for anchor in self._anchors[first:stop]
             ) if showQuality and self.hasQuality else ()
-            return ChromatogramGeometry(((), (), (), ()), calls, (), ())
+            return ChromatogramGeometry(((), (), (), ()), calls, (), self._deletionsIn(start, end))
         peaks = self._peaks
         if first < stop:
             channels = self._sampleChannels()
@@ -242,7 +244,7 @@ class ProjectedChromatogram:
             center = columnX(anchor.column) + cellWidth / 2
             xLeft = (center + columnX(before.column) + cellWidth / 2) / 2 if connectedLeft and index > first else center - cellWidth / 2
             xRight = (center + columnX(after.column) + cellWidth / 2) / 2 if connectedRight and index + 1 < stop else center + cellWidth / 2
-            for channel, runs in zip(channels, curves):
+            for channel, runs in zip(channels, curves, strict=True):
                 left = _samplePoints(channel, low, peak, xLeft, center)
                 right = _samplePoints(channel, peak, high, center, xRight)
                 points = [*left, *right[1:]]

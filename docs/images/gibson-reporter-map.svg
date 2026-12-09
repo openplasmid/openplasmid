@@ -2,91 +2,91 @@
 <title>Reporter demo</title>
 <rect width="532" height="320" fill="#ffffff"/>
 <text x="18.00" y="21.00" text-anchor="start" fill="#0f172a" font-size="15" font-weight="700">Reporter demo</text>
-<text x="18.00" y="37.00" text-anchor="start" fill="#475569" font-size="10" font-weight="400">DNA · 4,500 bp · Circular</text>
+<text x="18.00" y="37.00" text-anchor="start" fill="#334155" font-size="10" font-weight="400">DNA · 4,500 bp · Circular</text>
 <g transform="translate(0 38)">
 <desc>Circular map · 0° clockwise · 1× · all feature types, primer features
 Full record · 4,500 nt · No selection
 532 × 249 px
-Record dd9ea3f2-2556-45a5-bc27-e8a0e5222e59
-Revision 7a12eb5a-21e7-46a7-8fbf-0488641b798f</desc>
+Record b4678835-fa64-4602-91b7-e10caebb2945
+Revision ff9dfd6a-e2cd-4194-bf86-7e1d153c65f1</desc>
 <rect width="532" height="249" fill="#ffffff"/>
 <circle class="map-backbone" cx="266.000" cy="124.500" r="77.385" fill="none" stroke="#475569" stroke-width="2"/>
 <g class="experiment-part-track"><title>Backbone · Demo vector</title>
-<path d="M 266.000 47.115 A 77.385 77.385 0 1 1 192.237 101.101" fill="none" stroke="#0353e9" stroke-width="3.6"/>
+<path d="M 266.000 47.115 A 77.385 77.385 0 1 1 193.099 98.541" fill="none" stroke="#0353e9" stroke-width="3.6"/>
 </g>
 <g class="experiment-part-track"><title>Insert · Reporter insert</title>
-<path d="M 192.237 101.101 A 77.385 77.385 0 0 1 266.000 47.115" fill="none" stroke="#065f46" stroke-width="3.6"/>
+<path d="M 193.099 98.541 A 77.385 77.385 0 0 1 266.000 47.115" fill="none" stroke="#0e7490" stroke-width="3.6"/>
 </g>
-<line x1="266.00" y1="67.27" x2="266.00" y2="62.27" stroke="#64748b" stroke-width="0.9"/>
-<text class="map-tick" x="266.00" y="78.27" text-anchor="middle" fill="#475569" font-size="10" font-weight="400">1</text>
-<line x1="302.79" y1="80.66" x2="306.00" y2="76.83" stroke="#64748b" stroke-width="0.9"/>
-<text class="map-tick" x="293.79" y="94.38" text-anchor="middle" fill="#475569" font-size="10" font-weight="400">500</text>
-<line x1="322.36" y1="114.56" x2="327.28" y2="113.69" stroke="#64748b" stroke-width="0.9"/>
-<text class="map-tick" x="302.66" y="121.04" text-anchor="middle" fill="#475569" font-size="10" font-weight="400">1,000</text>
-<line x1="315.56" y1="153.11" x2="319.89" y2="155.61" stroke="#64748b" stroke-width="0.9"/>
-<text class="map-tick" x="298.24" y="146.11" text-anchor="middle" fill="#475569" font-size="10" font-weight="400">1,500</text>
-<line x1="285.57" y1="178.28" x2="287.28" y2="182.98" stroke="#64748b" stroke-width="0.9"/>
-<text class="map-tick" x="278.73" y="162.48" text-anchor="middle" fill="#475569" font-size="10" font-weight="400">2,000</text>
-<line x1="246.43" y1="178.28" x2="244.72" y2="182.98" stroke="#64748b" stroke-width="0.9"/>
-<line x1="216.44" y1="153.11" x2="212.11" y2="155.61" stroke="#64748b" stroke-width="0.9"/>
-<text class="map-tick" x="233.76" y="146.11" text-anchor="middle" fill="#475569" font-size="10" font-weight="400">3,000</text>
-<line x1="209.64" y1="114.56" x2="204.72" y2="113.69" stroke="#64748b" stroke-width="0.9"/>
-<text class="map-tick" x="229.34" y="121.04" text-anchor="middle" fill="#475569" font-size="10" font-weight="400">3,500</text>
-<line x1="229.21" y1="80.66" x2="226.00" y2="76.83" stroke="#64748b" stroke-width="0.9"/>
-<text class="map-tick" x="242.07" y="98.98" text-anchor="middle" fill="#475569" font-size="10" font-weight="400">4,000</text>
-<polyline points="265.10,25.50 265.01,15.50 142.99,20.00 135.99,20.00" fill="none" stroke="#64748b" stroke-width="0.85" stroke-linejoin="round"/>
-<polyline points="262.40,35.54 261.59,15.58 142.99,36.00 135.99,36.00" fill="none" stroke="#64748b" stroke-width="0.85" stroke-linejoin="round"/>
-<polyline points="212.57,53.28 200.58,37.31 142.99,52.00 135.99,52.00" fill="none" stroke="#64748b" stroke-width="0.85" stroke-linejoin="round"/>
-<polyline points="182.68,93.12 163.99,86.08 142.99,80.81 135.99,80.81" fill="none" stroke="#64748b" stroke-width="0.85" stroke-linejoin="round"/>
-<polyline points="181.14,97.58 162.10,91.54 142.99,96.81 135.99,96.81" fill="none" stroke="#64748b" stroke-width="0.85" stroke-linejoin="round"/>
-<polyline points="189.24,169.61 172.02,179.73 142.99,179.73 135.99,179.73" fill="none" stroke="#64748b" stroke-width="0.85" stroke-linejoin="round"/>
-<polyline points="345.44,84.30 363.26,75.28 368.71,75.28 375.71,75.28" fill="none" stroke="#64748b" stroke-width="0.85" stroke-linejoin="round"/>
-<polyline points="314.19,181.04 336.71,207.46 346.66,207.46 353.66,207.46" fill="none" stroke="#64748b" stroke-width="0.85" stroke-linejoin="round"/>
-<g class="map-feature" stroke-linejoin="round" stroke-opacity="0.75"><title>Origin region</title><desc>515–1,065</desc>
-<polygon points="324.55,57.43 329.98,62.59 334.96,68.19 339.45,74.19 343.42,80.54 346.85,87.21 349.69,94.14 351.95,101.28 353.60,108.59 355.07,108.33 350.46,117.41 343.71,110.39 345.19,110.12 343.70,103.51 341.66,97.06 339.08,90.79 335.99,84.76 332.40,79.02 328.34,73.60 323.84,68.54 318.93,63.87" fill="#0284c7" stroke="#01669b" stroke-width="0.85"/>
-</g>
+<line x1="266.00" y1="67.27" x2="266.00" y2="62.27" stroke="#475569" stroke-width="0.9"/>
+<text class="map-tick" x="266.00" y="78.27" text-anchor="middle" fill="#334155" font-size="10" font-weight="400">1</text>
+<line x1="302.79" y1="80.66" x2="306.00" y2="76.83" stroke="#475569" stroke-width="0.9"/>
+<text class="map-tick" x="293.79" y="94.38" text-anchor="middle" fill="#334155" font-size="10" font-weight="400">500</text>
+<line x1="322.36" y1="114.56" x2="327.28" y2="113.69" stroke="#475569" stroke-width="0.9"/>
+<text class="map-tick" x="302.66" y="121.04" text-anchor="middle" fill="#334155" font-size="10" font-weight="400">1,000</text>
+<line x1="315.56" y1="153.11" x2="319.89" y2="155.61" stroke="#475569" stroke-width="0.9"/>
+<text class="map-tick" x="298.24" y="146.11" text-anchor="middle" fill="#334155" font-size="10" font-weight="400">1,500</text>
+<line x1="285.57" y1="178.28" x2="287.28" y2="182.98" stroke="#475569" stroke-width="0.9"/>
+<text class="map-tick" x="278.73" y="162.48" text-anchor="middle" fill="#334155" font-size="10" font-weight="400">2,000</text>
+<line x1="246.43" y1="178.28" x2="244.72" y2="182.98" stroke="#475569" stroke-width="0.9"/>
+<line x1="216.44" y1="153.11" x2="212.11" y2="155.61" stroke="#475569" stroke-width="0.9"/>
+<text class="map-tick" x="233.76" y="146.11" text-anchor="middle" fill="#334155" font-size="10" font-weight="400">3,000</text>
+<line x1="209.64" y1="114.56" x2="204.72" y2="113.69" stroke="#475569" stroke-width="0.9"/>
+<text class="map-tick" x="229.34" y="121.04" text-anchor="middle" fill="#334155" font-size="10" font-weight="400">3,500</text>
+<line x1="229.21" y1="80.66" x2="226.00" y2="76.83" stroke="#475569" stroke-width="0.9"/>
+<text class="map-tick" x="242.07" y="98.98" text-anchor="middle" fill="#334155" font-size="10" font-weight="400">4,000</text>
+<polyline points="265.10,25.50 265.01,15.50 142.99,20.00 135.99,20.00" fill="none" stroke="#475569" stroke-width="0.85" stroke-linejoin="round"/>
+<polyline points="262.40,35.54 261.59,15.58 142.99,36.00 135.99,36.00" fill="none" stroke="#475569" stroke-width="0.85" stroke-linejoin="round"/>
+<polyline points="212.57,53.28 200.58,37.31 142.99,52.00 135.99,52.00" fill="none" stroke="#475569" stroke-width="0.85" stroke-linejoin="round"/>
+<polyline points="173.35,89.60 163.99,86.08 142.99,79.00 135.99,79.00" fill="none" stroke="#475569" stroke-width="0.85" stroke-linejoin="round"/>
+<polyline points="182.13,94.63 163.31,87.93 142.99,95.00 135.99,95.00" fill="none" stroke="#475569" stroke-width="0.85" stroke-linejoin="round"/>
+<polyline points="189.24,169.61 172.02,179.73 142.99,179.73 135.99,179.73" fill="none" stroke="#475569" stroke-width="0.85" stroke-linejoin="round"/>
+<polyline points="345.44,84.30 363.26,75.28 368.71,75.28 375.71,75.28" fill="none" stroke="#475569" stroke-width="0.85" stroke-linejoin="round"/>
+<polyline points="314.19,181.04 336.71,207.46 346.66,207.46 353.66,207.46" fill="none" stroke="#475569" stroke-width="0.85" stroke-linejoin="round"/>
 <g class="map-feature" stroke-linejoin="round" stroke-opacity="0.75"><title>Promoter region</title><desc>2,895–3,095</desc>
 <polygon points="196.30,179.90 193.82,176.62 191.49,173.23 189.32,169.74 187.31,166.15 185.99,166.85 187.64,156.80 196.19,161.45 194.87,162.15 196.68,165.39 198.65,168.55 200.75,171.62 203.00,174.58" fill="#7c3aed" stroke="#602db8" stroke-width="0.85"/>
 </g>
+<g class="map-feature" stroke-linejoin="round" stroke-opacity="0.75"><title>Origin region</title><desc>515–1,065</desc>
+<polygon points="324.55,57.43 329.98,62.59 334.96,68.19 339.45,74.19 343.42,80.54 346.85,87.21 349.69,94.14 351.95,101.28 353.60,108.59 355.07,108.33 350.46,117.41 343.71,110.39 345.19,110.12 343.70,103.51 341.66,97.06 339.08,90.79 335.99,84.76 332.40,79.02 328.34,73.60 323.84,68.54 318.93,63.87" fill="#0270ad" stroke="#015786" stroke-width="0.85"/>
+</g>
 <g class="map-feature" stroke-linejoin="round" stroke-opacity="0.75"><title>Promoter region</title><desc>3,624–3,643</desc>
-<polygon points="182.25,94.28 182.36,93.98 182.47,93.68 182.59,93.37 182.70,93.07 182.70,93.07 187.11,93.52 190.70,96.09 190.70,96.09 190.60,96.36 190.50,96.64 190.40,96.91 190.30,97.19" fill="#7c3aed" stroke="#602db8" stroke-width="0.85"/>
+<polygon points="172.87,90.90 172.99,90.56 173.12,90.22 173.24,89.89 173.37,89.55 173.37,89.55 177.78,89.86 181.29,92.54 181.29,92.54 181.17,92.85 181.06,93.15 180.95,93.46 180.83,93.77" fill="#7c3aed" stroke="#602db8" stroke-width="0.85"/>
 </g>
 <g class="map-feature" stroke-linejoin="round" stroke-opacity="0.75"><title>Synthetic reporter</title><desc>3,644–4,435</desc>
 <polygon points="183.13,91.96 186.16,85.11 189.75,78.53 193.89,72.29 198.53,66.41 203.65,60.94 209.22,55.93 215.18,51.39 221.51,47.38 228.15,43.91 235.06,41.02 242.19,38.71 249.48,37.01 249.20,35.54 258.32,40.09 251.35,46.89 251.07,45.42 244.47,46.95 238.03,49.04 231.79,51.65 225.78,54.79 220.06,58.42 214.67,62.51 209.64,67.05 205.01,71.99 200.81,77.30 197.08,82.95 193.83,88.89 191.09,95.08" fill="#4f46e5" stroke="#3d36b2" stroke-width="0.85"/>
 </g>
 <g class="map-feature" stroke-linejoin="round" stroke-opacity="0.75"><title>Terminator region</title><desc>4,449–4,494</desc>
-<polygon points="259.54,35.70 260.28,35.65 261.03,35.61 261.77,35.57 262.51,35.54 262.45,34.04 265.29,39.75 262.90,45.58 262.85,44.08 262.17,44.11 261.50,44.15 260.83,44.19 260.16,44.23" fill="#e11d48" stroke="#af1638" stroke-width="0.85"/>
+<polygon points="259.54,35.70 260.28,35.65 261.03,35.61 261.77,35.57 262.51,35.54 262.45,34.04 265.29,39.75 262.90,45.58 262.85,44.08 262.17,44.11 261.50,44.15 260.83,44.19 260.16,44.23" fill="#d11942" stroke="#a31333" stroke-width="0.85"/>
 </g>
-<g class="map-feature" stroke-linejoin="round" stroke-opacity="0.75"><title>J1</title><desc>3,586–3,605</desc>
-<polygon points="180.77,98.77 180.86,98.46 180.96,98.15 181.05,97.84 181.15,97.53 181.15,97.53 185.58,97.75 189.30,100.12 189.30,100.12 189.21,100.40 189.13,100.68 189.04,100.96 188.95,101.24" fill="#be185d" stroke="#941248" stroke-width="0.85"/>
+<g class="map-feature" stroke-linejoin="round" stroke-opacity="0.75"><title>J1</title><desc>3,610–3,631</desc>
+<polygon points="181.68,95.93 181.79,95.59 181.91,95.25 182.03,94.92 182.15,94.58 180.73,94.08 186.60,94.85 191.61,97.96 190.20,97.46 190.09,97.76 189.99,98.06 189.88,98.37 189.78,98.67" fill="#be185d" stroke="#941248" stroke-width="0.85"/>
 </g>
 <g class="map-feature" stroke-linejoin="round" stroke-opacity="0.75"><title>J2</title><desc>4,488–4,500, 1–13</desc>
 <polygon points="263.89,25.52 264.50,25.51 265.10,25.50 265.71,25.49 266.31,25.49 266.28,33.96 265.73,33.96 265.18,33.96 264.63,33.97 264.07,33.98" fill="#be185d" stroke="#941248" stroke-width="0.85"/>
 <polygon points="265.69,25.49 266.00,25.49 266.32,25.49 266.63,25.50 266.95,25.50 266.95,25.50 268.02,29.75 266.87,33.96 266.87,33.96 266.58,33.96 266.29,33.96 266.00,33.96 265.72,33.96" fill="#be185d" stroke="#941248" stroke-width="0.85"/>
 </g>
 <g class="map-feature" stroke-linejoin="round" stroke-opacity="0.75"><title>Selectable-marker region</title><desc>1,315–2,175</desc>
-<polygon points="333.59,142.76 336.39,152.61 334.99,152.05 332.45,157.71 329.45,163.14 326.00,168.30 322.14,173.16 317.88,177.67 313.26,181.82 308.32,185.56 303.07,188.88 297.57,191.75 291.85,194.15 285.95,196.06 279.90,197.48 273.77,198.38 272.87,189.88 278.30,189.08 283.65,187.82 288.87,186.13 293.94,184.01 298.81,181.47 303.44,178.53 307.82,175.22 311.91,171.55 315.68,167.56 319.10,163.26 322.15,158.69 324.80,153.89 327.05,148.88 325.66,148.32" fill="#f43f5e" stroke="#be3149" stroke-width="0.85"/>
+<polygon points="333.59,142.76 336.39,152.61 334.99,152.05 332.45,157.71 329.45,163.14 326.00,168.30 322.14,173.16 317.88,177.67 313.26,181.82 308.32,185.56 303.07,188.88 297.57,191.75 291.85,194.15 285.95,196.06 279.90,197.48 273.77,198.38 272.87,189.88 278.30,189.08 283.65,187.82 288.87,186.13 293.94,184.01 298.81,181.47 303.44,178.53 307.82,175.22 311.91,171.55 315.68,167.56 319.10,163.26 322.15,158.69 324.80,153.89 327.05,148.88 325.66,148.32" fill="#dc2646" stroke="#ab1d36" stroke-width="0.85"/>
 </g>
 <text class="map-callout" x="130.99" y="24.00" text-anchor="end" fill="#0f172a" font-size="11" font-weight="400">J2</text>
 <text class="map-callout" x="130.99" y="40.00" text-anchor="end" fill="#0f172a" font-size="11" font-weight="400">Terminator region</text>
 <text class="map-callout" x="130.99" y="56.00" text-anchor="end" fill="#0f172a" font-size="11" font-weight="400">Synthetic reporter</text>
-<text class="map-callout" x="130.99" y="84.81" text-anchor="end" fill="#0f172a" font-size="11" font-weight="400">Promoter region</text>
-<text class="map-callout" x="130.99" y="100.81" text-anchor="end" fill="#0f172a" font-size="11" font-weight="400">J1</text>
+<text class="map-callout" x="130.99" y="83.00" text-anchor="end" fill="#0f172a" font-size="11" font-weight="400">Promoter region</text>
+<text class="map-callout" x="130.99" y="99.00" text-anchor="end" fill="#0f172a" font-size="11" font-weight="400">J1</text>
 <text class="map-callout" x="130.99" y="183.73" text-anchor="end" fill="#0f172a" font-size="11" font-weight="400">Promoter region</text>
 <text class="map-callout" x="380.71" y="79.28" text-anchor="start" fill="#0f172a" font-size="11" font-weight="400">Origin region</text>
 <text class="map-callout" x="358.66" y="211.46" text-anchor="start" fill="#0f172a" font-size="11" font-weight="400">Selectable-marker region</text>
-<line x1="311.70" y1="186.95" x2="302.25" y2="174.04" stroke="#0353e9" stroke-width="0.7"/>
-<rect x="292.75" y="168.04" width="19.00" height="12.00" rx="3" fill="#ffffff" stroke="#0353e9"/>
-<text x="302.25" y="177.04" text-anchor="middle" fill="#0353e9" font-size="8" font-weight="700">P1</text>
-<line x1="220.30" y1="62.05" x2="229.75" y2="74.96" stroke="#065f46" stroke-width="0.7"/>
-<rect x="220.25" y="68.96" width="19.00" height="12.00" rx="3" fill="#ffffff" stroke="#065f46"/>
-<text x="229.75" y="77.96" text-anchor="middle" fill="#065f46" font-size="8" font-weight="700">P2</text>
+<line x1="310.61" y1="187.73" x2="301.38" y2="174.66" stroke="#0353e9" stroke-width="0.7"/>
+<rect x="291.88" y="168.66" width="19.00" height="12.00" rx="3" fill="#ffffff" stroke="#0353e9"/>
+<text x="301.38" y="177.66" text-anchor="middle" fill="#0353e9" font-size="8" font-weight="700">P1</text>
+<line x1="221.39" y1="61.27" x2="230.62" y2="74.34" stroke="#0e7490" stroke-width="0.7"/>
+<rect x="221.12" y="68.34" width="19.00" height="12.00" rx="3" fill="#ffffff" stroke="#0e7490"/>
+<text x="230.62" y="77.34" text-anchor="middle" fill="#0e7490" font-size="8" font-weight="700">P2</text>
 <g class="experiment-part-key"><title>Backbone · Demo vector</title>
 <text x="18.00" y="262.00" text-anchor="start" fill="#0353e9" font-size="9" font-weight="700">P1</text>
 <text x="45.00" y="262.00" text-anchor="start" fill="#0f172a" font-size="9" font-weight="400">Backbone · Demo vector</text>
 </g>
 <g class="experiment-part-key"><title>Insert · Reporter insert</title>
-<text x="18.00" y="275.00" text-anchor="start" fill="#065f46" font-size="9" font-weight="700">P2</text>
+<text x="18.00" y="275.00" text-anchor="start" fill="#0e7490" font-size="9" font-weight="700">P2</text>
 <text x="45.00" y="275.00" text-anchor="start" fill="#0f172a" font-size="9" font-weight="400">Insert · Reporter insert</text>
 </g>
 </g>

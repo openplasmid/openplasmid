@@ -5,7 +5,7 @@ from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
 import errno
 import os
-from pathlib import Path, PurePath
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 import shutil
 import stat
 import sys
@@ -33,11 +33,12 @@ BIO_WARNING_LOCK = RLock()
 
 SequenceFormat = Literal["fasta", "genbank", "snapgene", "text", "abif"]
 SUPPORTED_SEQUENCE_FORMATS: tuple[SequenceFormat, ...] = ("fasta", "genbank", "snapgene", "text", "abif")
-ExportFormat = Literal["genbank", "fasta", "text"]
+ExportFormat = Literal["genbank", "fasta", "text", "snapgene"]
 EXPORT_EXTENSIONS: dict[ExportFormat, tuple[str, ...]] = {
     "genbank": GENBANK_EXTENSIONS,
     "fasta": FASTA_EXTENSIONS,
     "text": TEXT_EXTENSIONS,
+    "snapgene": SNAPGENE_EXTENSIONS,
 }
 
 
@@ -351,8 +352,13 @@ def checkExportDestination(destinationPath: Path, protectedPaths: tuple[PurePath
     """Reject direct, symlink and hardlink aliases of protected inputs."""
     resolvedDestination = destinationPath.resolve()
     normalizedDest = os.path.normcase(str(resolvedDestination))
-    for protectedPath in protectedPaths:
-        if not isinstance(protectedPath, Path):
+    nativePureType = PureWindowsPath if os.name == "nt" else PurePosixPath
+    for rawProtected in protectedPaths:
+        if isinstance(rawProtected, Path):
+            protectedPath = rawProtected
+        elif type(rawProtected) is nativePureType:
+            protectedPath = Path(rawProtected)
+        else:
             continue
         isProtected = False
         try:

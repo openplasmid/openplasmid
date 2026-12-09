@@ -62,8 +62,21 @@ class _BoundedGzipInput:
         self._remaining = maximum
         self._isCanceled = isCanceled
 
-    def read(self, size: int) -> bytes:
+    def read(self, size: int = -1) -> bytes:
         _checkCanceled(self._isCanceled)
+        if size == 0:
+            return b""
+        if size < 0:
+            chunks: list[bytes] = []
+            while True:
+                _checkCanceled(self._isCanceled)
+                chunk = self._source.read(self._remaining + 1)
+                if not chunk:
+                    return b"".join(chunks)
+                if len(chunk) > self._remaining:
+                    _checkByteLimit(self._maximum + 1, self._maximum, "compressed input")
+                self._remaining -= len(chunk)
+                chunks.append(chunk)
         data = self._source.read(min(size, self._remaining + 1))
         if len(data) > self._remaining:
             _checkByteLimit(self._maximum + 1, self._maximum, "compressed input")

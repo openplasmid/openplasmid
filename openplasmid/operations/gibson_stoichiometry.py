@@ -61,21 +61,34 @@ def ssDnaMolecularWeight(lengthNt: int, *, sequence: str = "") -> float:
 
 
 def defaultMolarRatio(
-    role: GibsonPartRole, mode: GibsonPartMode, *, totalPartCount: int,
+    role: GibsonPartRole,
+    mode: GibsonPartMode,
+    *,
+    totalPartCount: int,
+    lengthNt: int | None = None,
 ) -> float:
     """Return NEB-recommended insert:vector molar ratio for a Gibson / HiFi assembly part."""
     if role == "backbone":
         return 1.0
     if mode == "ssdna_bridge":
         return 5.0
+    if lengthNt is not None and lengthNt < 200:
+        return 5.0
     if totalPartCount >= 4:
         return 1.0
     return 2.0
 
 
-def recommendedIncubationMinutes(totalPartCount: int) -> int:
+def recommendedIncubationMinutes(
+    totalPartCount: int,
+    *,
+    hasSsDnaBridge: bool = False,
+    maxProductBp: int = 0,
+) -> int:
     """Return NEB-recommended 50 °C incubation duration in minutes."""
-    return 60 if totalPartCount >= 4 else 15
+    if totalPartCount >= 4 or hasSsDnaBridge or maxProductBp > 10_000:
+        return 60
+    return 15
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,20 +201,36 @@ def calculateGibsonStoichiometry(
     rows: list[GibsonStoichiometryPartRow] = []
     mixWarnings: list[str] = []
 
-    if vectorMassNg < 50.0 or vectorMassNg > 100.0:
-        mixWarnings.append(
-            f"Vector input ({vectorMassNg:.1f} ng) is outside NEB's typical 50–100 ng recommendation."
-        )
+    scale = float(reactionVolumeUl) / DEFAULT_REACTION_VOLUME_UL
+    scaledLowVecNg = 50.0 * scale
+    scaledHighVecNg = 100.0 * scale
+    if vectorMassNg < scaledLowVecNg - 1e-9 or vectorMassNg > scaledHighVecNg + 1e-9:
+        if abs(scale - 1.0) < 1e-6:
+            mixWarnings.append(
+                f"Vector input ({vectorMassNg:.1f} ng) is outside NEB's typical 50–100 ng recommendation."
+            )
+        else:
+            mixWarnings.append(
+                f"Vector input ({vectorMassNg:.1f} ng) is outside NEB's volume-scaled "
+                f"{scaledLowVecNg:.0f}–{scaledHighVecNg:.0f} ng (50–100 ng per 20 µL) recommendation."
+            )
 
     totalDnaUl = 0.0
     totalPmol = 0.0
+    dsDnaPmol = 0.0
+    dsDnaCount = 0
+    hasSsDnaBridge = False
     for item in partList:
         mw = (
             ssDnaMolecularWeight(item.lengthNt, sequence=item.sequence)
             if item.mode == "ssdna_bridge"
             else dsDnaMolecularWeight(item.lengthNt, sequence=item.sequence)
         )
-        if item.role == "backbone":
+        if item.mode == "ssdna_bridge":
+            hasSsDnaBridge = True
+        else:
+            dsDnaCount += 1
+        if item is backbone or item.role == "backbone":
             ratio = 1.0
         elif item.molarRatioOverride is not None:
             ratio = item.molarRatioOverride
@@ -210,16 +239,19 @@ def calculateGibsonStoichiometry(
         elif globalInsertRatio is not None:
             ratio = float(globalInsertRatio)
         else:
-            ratio = defaultMolarRatio(item.role, item.mode, totalPartCount=totalCount)
+            ratio = defaultMolarRatio(
+                item.role, item.mode, totalPartCount=totalCount, lengthNt=item.lengthNt,
+            )
 
         targetPmol = vectorPmol * ratio
         targetNg = (targetPmol * mw) / 1000.0
         volumeUl = targetNg / item.stockNgPerUl
         rowWarnings: list[str] = []
         if volumeUl < MIN_ACCURATE_PIPETTE_UL:
+            dilutedVol = min(max(volumeUl * 10.0, 0.5), masterMixUl)
             msg = (
                 f"{item.label}: required volume ({volumeUl:.2f} µL) is below 0.5 µL; "
-                "prepare a 1:5 or 1:10 working dilution in nuclease-free water."
+                f"prepare a 1:10 working dilution (1 µL stock + 9 µL H₂O) and pipette {dilutedVol:.2f} µL."
             )
             rowWarnings.append(msg)
             mixWarnings.append(msg)
@@ -239,6 +271,8 @@ def calculateGibsonStoichiometry(
         ))
         totalDnaUl += volumeUl
         totalPmol += targetPmol
+        if item.mode != "ssdna_bridge":
+            dsDnaPmol += targetPmol
 
     waterUl = float(reactionVolumeUl) - masterMixUl - totalDnaUl
     if waterUl < -1e-9:
@@ -249,20 +283,26 @@ def calculateGibsonStoichiometry(
     elif waterUl < 0.0:
         waterUl = 0.0
 
-    # Normalize pmol range check to a 20 µL reaction equivalent.
-    scale = float(reactionVolumeUl) / DEFAULT_REACTION_VOLUME_UL
+    # Normalize NEB dsDNA pmol bounds (0.03–0.20 for 2–3 fragments, 0.20–0.50 for 4+ fragments;
+    # 0.02 overall floor) to a 20 µL reaction equivalent, excluding ssDNA bridge oligos.
+    checkedPmol = dsDnaPmol if dsDnaCount > 0 else totalPmol
     lowPmol = 0.02 * scale
-    highPmol = 0.50 * scale
-    if totalPmol < lowPmol:
+    highPmol = (0.50 if dsDnaCount >= 4 else 0.25) * scale
+    if dsDnaCount >= 4 and checkedPmol < 0.20 * scale and checkedPmol >= lowPmol:
         mixWarnings.append(
-            f"Total DNA ({totalPmol:.3f} pmol) is below NEB's recommended minimum ({lowPmol:.2f} pmol)."
+            f"Total dsDNA ({checkedPmol:.3f} pmol) is below NEB's 4+ fragment optimum ({0.20 * scale:.2f}–{0.50 * scale:.2f} pmol)."
         )
-    elif totalPmol > highPmol:
+    if checkedPmol < lowPmol:
         mixWarnings.append(
-            f"Total DNA ({totalPmol:.3f} pmol) exceeds NEB's recommended maximum ({highPmol:.2f} pmol); "
+            f"Total DNA ({checkedPmol:.3f} pmol) is below NEB's recommended minimum ({lowPmol:.2f} pmol)."
+        )
+    elif checkedPmol > highPmol:
+        mixWarnings.append(
+            f"Total DNA ({checkedPmol:.3f} pmol) exceeds NEB's recommended maximum ({highPmol:.2f} pmol); "
             "excess DNA can reduce assembly efficiency."
         )
 
+    approxProductBp = sum(item.lengthNt for item in partList)
     return GibsonReactionMix(
         kit=kit,
         vectorMassNg=float(vectorMassNg),
@@ -272,7 +312,9 @@ def calculateGibsonStoichiometry(
         waterVolumeUl=waterUl,
         totalDnaPmol=totalPmol,
         incubationTempC=50.0,
-        incubationMinutes=recommendedIncubationMinutes(totalCount),
+        incubationMinutes=recommendedIncubationMinutes(
+            totalCount, hasSsDnaBridge=hasSsDnaBridge, maxProductBp=approxProductBp,
+        ),
         rows=tuple(rows),
         warnings=tuple(dict.fromkeys(mixWarnings)),
     )

@@ -232,6 +232,7 @@ class ProjectPcrMixin:
                 self._preserveArtifact(
                     newCapture.source, newCapture.captureBytes,
                     f"pcr-{canonicalKey(result.operationId)}",
+                    promotedPaths=connection.newManagedArtifacts,
                 )
             return retained
 

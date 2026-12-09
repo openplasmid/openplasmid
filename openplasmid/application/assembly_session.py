@@ -35,7 +35,7 @@ def _sameOutputEvidence(recorded: object, offered: object) -> bool:
         return sameRevisionSnapshot(recorded, offered)
     if isinstance(recorded, tuple):
         return len(recorded) == len(offered) and all(
-            _sameOutputEvidence(a, b) for a, b in zip(recorded, offered)
+            _sameOutputEvidence(a, b) for a, b in zip(recorded, offered, strict=True)
         )
     if is_dataclass(recorded):
         return all(_sameOutputEvidence(getattr(recorded, field.name), getattr(offered, field.name))
