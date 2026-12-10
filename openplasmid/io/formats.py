@@ -415,7 +415,8 @@ def _validateStagedExport(
         reopened = singleStagedRecord(result, "SnapGene")
         if reopened.sequence != revision.sequence:
             raise ValueError("Staged SnapGene export changed the stored sequence.")
-        if reopened.topology != revision.topology:
+        expectedTopology = "circular" if revision.topology == "circular" else "linear"
+        if reopened.topology != expectedTopology:
             raise ValueError("Staged SnapGene export changed the record topology.")
     else:
         if formatName == "fasta":

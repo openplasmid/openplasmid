@@ -1,4 +1,4 @@
-"""Mutable workspace session state for step-by-step Gibson / NEBuilder HiFi assembly."""
+"""Mutable workspace session state for step-by-step Gibson / HiFi assembly."""
 
 from __future__ import annotations
 

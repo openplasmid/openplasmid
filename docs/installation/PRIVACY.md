@@ -16,7 +16,7 @@ OpenPlasmid **never** automatically uploads, reads, or transmits:
 
 ## 2. Local Desktop Execution & Open-Source Scientific Core
 
-OpenPlasmid Desktop is permanently free ($0) software with an open-source **BSD 3-Clause** scientific core (`https://github.com/openplasmid/openplasmid`), governed by `LICENSE` and provided "AS IS" under `TERMS.md`. No account, registration, or license key is required to download, install, or run the application.
+OpenPlasmid Desktop is free-to-use ($0) software with an open-source **BSD 3-Clause** scientific core (`https://github.com/openplasmid/openplasmid`), governed by `LICENSE` and provided "AS IS" under `TERMS.md`. No account, registration, or license key is required to download, install, or run the application.
 
 Local application preferences (including your first-launch license/terms acceptance `license_acknowledgment.json` and update check preference `preferences.json`) are saved strictly locally inside your OpenPlasmid application data directory:
 - **macOS:** `~/Library/Application Support/openplasmid/`
@@ -30,6 +30,8 @@ You can inspect or delete those local files at any time.
 By default, compiled desktop releases perform a single lightweight HTTPS `GET` request on startup (and on demand via **Help → Check for updates…**) to read a static release manifest (`https://openplasmid.org/releases/latest.json`). This request sends only standard HTTP transport metadata (`User-Agent: OpenPlasmid-Desktop/<version>`). OpenPlasmid itself does not collect, log, or store visitor IP addresses or device identifiers; standard hosting infrastructure (Cloudflare Pages and GitHub Releases) transiently processes network transport metadata to deliver files and provides anonymous, aggregate download counts.
 
 **Opt-out:** You can disable automatic startup update checks at any time by unchecking **Help → Check for updates automatically on startup** or setting environment variable `OPENPLASMID_DISABLE_UPDATE_CHECK=1`. With automatic update checks disabled, OpenPlasmid makes zero network requests and runs offline indefinitely.
+
+**Website (`openplasmid.org`):** When you visit `openplasmid.org`, the page makes a single same-origin `GET` request to `/releases/downloads.json` to display the anonymous, aggregate release download count, and reads your browser's reported platform strictly client-side to pre-select the matching macOS, Windows, or Linux tab on download pages. No personal data is stored or transmitted.
 
 ## 4. Optional External Links
 

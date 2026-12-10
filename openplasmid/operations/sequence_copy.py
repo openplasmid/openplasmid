@@ -16,6 +16,7 @@ from openplasmid.domain.cds_annotations import (
 )
 from openplasmid.domain.coordinates import SelectionSegment, SequenceSelection
 from openplasmid.domain.features import LABEL_EVIDENCE_QUALIFIER, SequenceFeature, positionBounds
+from openplasmid.domain.fragment_annotations import groupCircularAnnotationPlacements
 from openplasmid.domain.sequence import SequenceRevision
 from openplasmid.operations.conversion import extractSegmentsSequence, storedSelectionSegments
 
@@ -72,45 +73,116 @@ def _partPlacements(
     return placements
 
 
-def _selectedFeature(
+def _coalesceOriginBridgeLocations(
+    parts: list[SimpleLocation],
+    byLocationId: dict[int, AnnotationPlacement],
+    circularLength: int,
+) -> list[SimpleLocation]:
+    """Merge adjacent same-strand placements that only split across the circular origin."""
+    if len(parts) < 2:
+        return parts
+    merged: list[SimpleLocation] = [parts[0]]
+    prevPlacement = byLocationId[id(parts[0])]
+    for loc in parts[1:]:
+        curPlacement = byLocationId[id(loc)]
+        prevLoc = merged[-1]
+        if (
+            prevLoc.strand in (1, -1)
+            and prevLoc.strand == loc.strand
+            and (
+                (
+                    loc.strand == 1
+                    and int(prevLoc.end) == int(loc.start)
+                    and prevPlacement.sourceEnd == circularLength
+                    and curPlacement.sourceStart == 0
+                )
+                or (
+                    loc.strand == -1
+                    and int(loc.end) == int(prevLoc.start)
+                    and prevPlacement.sourceStart == 0
+                    and curPlacement.sourceEnd == circularLength
+                )
+            )
+        ):
+            if loc.strand == 1:
+                merged[-1] = SimpleLocation(prevLoc.start, loc.end, strand=1)
+                prevPlacement = AnnotationPlacement(
+                    prevPlacement.sourcePart,
+                    prevPlacement.sourceStart,
+                    curPlacement.sourceEnd,
+                    merged[-1],
+                )
+            else:
+                merged[-1] = SimpleLocation(loc.start, prevLoc.end, strand=-1)
+                prevPlacement = AnnotationPlacement(
+                    curPlacement.sourcePart,
+                    curPlacement.sourceStart,
+                    prevPlacement.sourceEnd,
+                    merged[-1],
+                )
+            continue
+        merged.append(loc)
+        prevPlacement = curPlacement
+    return merged
+
+
+def _selectedFeatures(
     source: SeqFeature, view: SequenceFeature, spans: tuple[SelectionSegment, ...],
-    offsets: tuple[int, ...], unverified: bool,
-) -> SeqFeature | None:
+    offsets: tuple[int, ...], unverified: bool, *, circularLength: int | None,
+) -> list[SeqFeature]:
     if source.location is None:
-        return _unplacedFeature(source)
+        return [_unplacedFeature(source)]
     placements = []
     for i, part in enumerate(source.location.parts):
         pieces = _partPlacements(part, i, spans, offsets)
         if pieces is None:
-            return _unplacedFeature(source)
+            return [_unplacedFeature(source)]
         placements.extend(pieces)
     if not placements:
-        return None
-    parts = [piece.location for piece in placements]
-    feature = copy(source)
-    feature.qualifiers = deepcopy(source.qualifiers)
-    feature.location = parts[0] if len(parts) == 1 else CompoundLocation(
-        parts, operator=getattr(source.location, "operator", "join"),
-    )
-    clipped = sum(map(len, parts)) != len(source.location)
-    if clipped:
-        appendQualifierValues(feature, PARTIAL_QUALIFIER, ["selection"])
-    if view.labelEvidence is not None and not clipped:
-        positions = tuple((int(part.start), int(part.end)) for part in parts)
-        evidence = replace(view.labelEvidence, parts=positions)
-        feature.qualifiers[LABEL_EVIDENCE_QUALIFIER] = list(evidence.qualifierValues())
-    if source.type == "CDS":
-        partial = clipped or bool(set(partialOperations(source.qualifiers)).intersection(PARTIAL_OPERATIONS))
-        if partial and "translation" in feature.qualifiers:
-            previous = feature.qualifiers.pop("translation")
-            values = previous if isinstance(previous, (list, tuple)) else [previous]
-            appendQualifierValues(feature, "vibegene_source_translation", values)
-        exact = all(type(bound) is ExactPosition for part in source.location.parts
-                    for bound in (part.start, part.end))
-        CdsProjection(source, placements).apply(
-            feature, partial=partial, unverifiedTraversal=unverified or not exact, label=view.label,
+        return []
+    exact = all(type(bound) is ExactPosition for part in source.location.parts
+                for bound in (part.start, part.end))
+    if circularLength is not None and exact:
+        groups = groupCircularAnnotationPlacements(
+            list(source.location.parts), placements, circularLength, 1, unverifiedTraversal=unverified,
         )
-    return feature
+    else:
+        groups = [[piece.location for piece in placements]]
+    if not groups:
+        return []
+    operator = getattr(source.location, "operator", "join")
+    clipped = len(groups) > 1 or sum(len(piece.location) for piece in placements) != len(source.location)
+    byLocationId = {id(piece.location): piece for piece in placements}
+    coding = CdsProjection(source, placements) if source.type == "CDS" else None
+    projected: list[SeqFeature] = []
+    for group in groups:
+        feature = copy(source)
+        feature.qualifiers = deepcopy(source.qualifiers)
+        feature.location = group[0] if len(group) == 1 else CompoundLocation(group, operator=operator)
+        if clipped:
+            appendQualifierValues(feature, PARTIAL_QUALIFIER, ["selection"])
+        if source.type == "CDS":
+            partial = clipped or bool(set(partialOperations(source.qualifiers)).intersection(PARTIAL_OPERATIONS))
+            if partial and "translation" in feature.qualifiers:
+                previous = feature.qualifiers.pop("translation")
+                values = previous if isinstance(previous, (list, tuple)) else [previous]
+                appendQualifierValues(feature, "vibegene_source_translation", values)
+            assert coding is not None
+            coding.apply(
+                feature, partial=partial, unverifiedTraversal=unverified or not exact, label=view.label,
+            )
+        finalParts = list(group)
+        if circularLength is not None and exact and not unverified and operator == "join" and len(finalParts) >= 2:
+            mergedParts = _coalesceOriginBridgeLocations(finalParts, byLocationId, circularLength)
+            if len(mergedParts) < len(finalParts):
+                finalParts = mergedParts
+                feature.location = finalParts[0] if len(finalParts) == 1 else CompoundLocation(finalParts, operator=operator)
+        if view.labelEvidence is not None and not clipped:
+            positions = tuple((int(part.start), int(part.end)) for part in finalParts)
+            evidence = replace(view.labelEvidence, parts=positions)
+            feature.qualifiers[LABEL_EVIDENCE_QUALIFIER] = list(evidence.qualifierValues())
+        projected.append(feature)
+    return projected
 
 
 def copyAnnotatedSequence(
@@ -155,10 +227,12 @@ def copyAnnotatedSequence(
             description=f"Selected from {revision.name} in stored reference orientation.",
             annotations={"molecule_type": declaration, "topology": "linear"},
         )
+        circularLength = len(revision) if revision.topology == "circular" else None
         for feature, view in zip(record.features, revision.features, strict=True):
-            projected = _selectedFeature(feature, view, spans, offsets, revision.hasUnverifiedFeatureTraversal(view))
-            if projected is not None:
-                output.features.append(projected)
+            output.features.extend(_selectedFeatures(
+                feature, view, spans, offsets, revision.hasUnverifiedFeatureTraversal(view),
+                circularLength=circularLength,
+            ))
         record = output
     record.annotations["openplasmid_copy_source"] = {
         "name": revision.name, "revision_id": revision.revisionId, "source_intervals_0_based_half_open": spans,

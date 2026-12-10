@@ -1,6 +1,6 @@
 """Align two sequences and map the alignment columns to their source coordinates."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import astuple, dataclass, replace
 from functools import lru_cache
@@ -487,6 +487,7 @@ def _killWorkerProcessTree(worker: subprocess.Popen[bytes]) -> None:
         return
     try:
         taskkillKwargs: dict[str, object] = {
+            "stdin": subprocess.DEVNULL,
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.DEVNULL,
             "check": False,
@@ -520,8 +521,12 @@ def runAlignmentWorker(
         executablePath = rawExecutable.resolve() if rawExecutable.is_symlink() else rawExecutable
         sibling = executablePath.with_name(helperName)
         nested = executablePath.parent / "alignment-worker" / helperName
-        helper = nested if nested.is_file() and not sibling.is_file() else sibling
-        command = [str(helper), operation]
+        if nested.is_file() and not sibling.is_file():
+            command = [str(nested), operation]
+        elif sibling.is_file() or not executablePath.is_file():
+            command = [str(sibling), operation]
+        else:
+            command = [str(executablePath), "--alignment-worker", operation]
         directory = None
     else:
         command = [sys.executable, "-m", "openplasmid.operations.alignment_worker", operation]
@@ -568,6 +573,53 @@ def runAlignmentWorker(
         return json.loads(output)
     except (UnicodeError, ValueError) as error:
         raise RuntimeError(f"{engineName} returned unreadable alignment data.") from error
+
+
+def runCancellableCommand(
+    command: Sequence[str],
+    *,
+    timeoutSeconds: float | None,
+    isCanceled: Callable[[], bool] | None,
+    cancelMessage: str = "Operation canceled.",
+) -> subprocess.CompletedProcess[str]:
+    """Run an external CLI command in an isolated process tree and reap it on cancellation or timeout."""
+    if isCanceled is not None and isCanceled():
+        raise InterruptedError(cancelMessage)
+    cmd = list(command)
+    deadline = None if timeoutSeconds is None else monotonic() + timeoutSeconds
+    popenKwargs: dict[str, object] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+    if os.name != "nt":
+        popenKwargs["start_new_session"] = True
+    elif sys.platform == "win32":
+        creationFlags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0,
+        )
+        if creationFlags:
+            popenKwargs["creationflags"] = creationFlags
+    with subprocess.Popen(cmd, **popenKwargs) as worker, ThreadPoolExecutor(max_workers=1) as pipes:
+        message = pipes.submit(worker.communicate)
+        try:
+            while not message.done():
+                if isCanceled is not None and isCanceled():
+                    raise InterruptedError(cancelMessage)
+                if deadline is not None and monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(cmd, timeoutSeconds)
+                wait((message,), timeout=0.02)
+        finally:
+            _killWorkerProcessTree(worker)
+        outputBytes, errorBytes = message.result(timeout=5.0)
+    if isCanceled is not None and isCanceled():
+        raise InterruptedError(cancelMessage)
+    return subprocess.CompletedProcess(
+        cmd,
+        worker.returncode or 0,
+        outputBytes.decode("utf-8", errors="replace"),
+        errorBytes.decode("utf-8", errors="replace"),
+    )
 
 
 def alignmentSourcePositions(source: AlignmentInput) -> tuple[int, ...]:

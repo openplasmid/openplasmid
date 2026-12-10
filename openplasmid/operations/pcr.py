@@ -93,7 +93,7 @@ class PcrSettings:
     allowOverlappingProducts: bool = False
     annotatePrimers: bool = False
     endMode: PcrEndMode = "unknown"
-    allowStickyTemplate: bool = False
+    allowStickyTemplate: bool = True
     allowDegenerate: bool = False
 
     def __post_init__(self) -> None:
@@ -235,14 +235,17 @@ class _SearchStopped(Exception):
 
 
 def pcrTemplateUnavailableReason(
-    template: SequenceRevision, *, allowStickyTemplate: bool = False,
+    template: SequenceRevision, *, allowStickyTemplate: bool = True,
 ) -> str:
     """Return the template's molecule, topology or duplex limitation for PCR."""
     if template.moleculeType != "DNA" or template.topology not in ("linear", "circular"):
         return "Select DNA with an explicit linear or circular topology."
     geometry = template.duplexGeometry
     if not allowStickyTemplate and geometry is not None and len(geometry.pairedSpan) != len(template):
-        return "Template geometry has unpaired ends."
+        return (
+            "Template geometry has unpaired ends. "
+            "Enable 'Allow sticky-ended template' in PCR settings to amplify the paired duplex."
+        )
     return ""
 
 
@@ -306,7 +309,7 @@ def _findStarts(
 def _segmentsOverlapping(
     start: int, span: int, length: int, orientation: PrimerStrand,
 ) -> tuple[SelectionSegment, ...]:
-    """Build ordered template segments supporting >360° circular traversal (QuikChange L+k)."""
+    """Build ordered template segments supporting >360° circular traversal (overlapping SDM L+k)."""
     if span <= length:
         return _segments(start, span, length, orientation)
     extra = span - length
@@ -672,7 +675,7 @@ def _pairSegments(
         and span <= length
     ):
         return _segments(plus.referenceStart, span, length, first.strand)
-    # Circular QuikChange / overlapping 5'-end inverse PCR (L + k traversal).
+    # Circular overlapping SDM / overlapping 5'-end inverse PCR (L + k traversal).
     if template.topology == "circular":
         if (
             0 <= distance < len(plus.annealingSequence)
@@ -747,7 +750,7 @@ def diagnoseZeroProducts(run: PcrRun) -> tuple[str, ...]:
         reasons.append("Primers face outward on this linear template.")
     if overlapping:
         reasons.append(
-            "Primer footprints overlap (enable overlapping products in PCR settings for QuikChange or short amplicons)."
+            "Primer footprints overlap (enable overlapping products in PCR settings for overlapping SDM or short amplicons)."
         )
     return tuple(reasons)
 

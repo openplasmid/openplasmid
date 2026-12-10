@@ -4,6 +4,7 @@ from collections.abc import Iterable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from enum import Enum
+import errno
 import os
 from pathlib import Path
 import sqlite3
@@ -241,6 +242,7 @@ class ProjectRepository(
         containing = findContainingProject(root)
         if containing is not None:
             raise ProjectError(f"Choose a folder outside existing OpenPlasmid project {containing}.")
+        existedBefore = root.exists()
         root.mkdir(exist_ok=True)
         if any(root.iterdir()):
             raise FileExistsError(f"Project directory is not empty: {root}")
@@ -252,7 +254,12 @@ class ProjectRepository(
             syncFilePath(stagedPath)
             publishFileNoReplace(stagedPath, root / DATABASE_FILENAME, link=os.link)
             syncDirectory(root)
-            syncDirectory(root.parent)
+            if not existedBefore:
+                try:
+                    syncDirectory(root.parent)
+                except OSError as error:
+                    if error.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+                        raise
         finally:
             try:
                 stagedPath.unlink(missing_ok=True)

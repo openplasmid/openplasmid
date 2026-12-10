@@ -806,7 +806,7 @@ def buildGibsonDesignReport(
     if not result.isReady or result.product is None:
         raise ValueError("A Gibson bench report requires a completed assembly construct.")
     product = result.product
-    kitLabel = "NEBuilder HiFi DNA Assembly (2X)" if result.settings.kit == "nebuilder_hifi" else "Gibson Assembly Master Mix (2X)"
+    kitLabel = "HiFi DNA Assembly (2X)" if result.settings.kit == "nebuilder_hifi" else "Gibson Assembly Master Mix (2X)"
     polyLabel = _POLYMERASES.get(result.settings.chemistry.polymerasePreset, result.settings.chemistry.polymerasePreset)
     incMins = stoichiometry.incubationMinutes if stoichiometry is not None else (60 if len(result.preparedParts) >= 4 else 15)
     summaryFields: tuple[tuple[str, str], ...] = (
@@ -830,7 +830,7 @@ def buildGibsonDesignReport(
     modeLabels = {
         "digest": "Restriction digest",
         "pcr": "PCR amplification",
-        "dsdna_fragment": "Linear dsDNA / gBlock",
+        "dsdna_fragment": "Linear dsDNA / Block",
         "ssdna_bridge": "ssDNA bridge oligo",
     }
     prepRows = []

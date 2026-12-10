@@ -1,4 +1,4 @@
-"""Vendor-ready oligo/gBlock order tables and sequencing reference exports for Gibson assemblies."""
+"""Vendor-ready oligo/dsDNA Block order tables and sequencing reference exports for Gibson assemblies."""
 
 from __future__ import annotations
 
@@ -30,8 +30,8 @@ from openplasmid.operations.gibson import GibsonOligoOrderItem
 
 
 OligoExportFormat = Literal["csv", "tsv", "fasta"]
-OligoVendorPreset = Literal["idt", "idt_oligos", "idt_gblocks", "twist", "azenta", "generic"]
-_VALID_VENDORS = ("idt", "idt_oligos", "idt_gblocks", "twist", "azenta", "generic")
+OligoVendorPreset = Literal["idt", "idt_oligos", "idt_blocks", "idt_gblocks", "twist", "azenta", "generic"]
+_VALID_VENDORS = ("idt", "idt_oligos", "idt_blocks", "idt_gblocks", "twist", "azenta", "generic")
 _FORMULA_TRIGGERS = ("=", "+", "-", "@")
 _FASTA_ID_SEPARATORS = re.compile(r"[\s>]+")
 
@@ -54,7 +54,7 @@ def sanitizeSpreadsheetTextCell(value: str) -> str:
 
 def _idtScale(item: GibsonOligoOrderItem) -> str:
     if item.role == "dsdna_synthesis":
-        return "gBlock"
+        return "dsDNA Block"
     if item.lengthNt <= 60:
         return "25nm"
     if item.lengthNt <= 100:
@@ -66,7 +66,7 @@ def _idtPurification(item: GibsonOligoOrderItem) -> str:
     if item.role == "dsdna_synthesis":
         return "dsDNA"
     if _idtScale(item) == "4nmU":
-        # IDT Ultramers (>100 nt) ship standard desalt ("STD") by default; PAGE is optional/61-100 nt.
+        # Long synthetic oligos (>100 nt) ship standard desalt ("STD") by default; PAGE is optional/61-100 nt.
         return "STD"
     if item.lengthNt <= 60:
         return "STD"
@@ -82,7 +82,7 @@ def filterOligoOrderItems(
         raise ValueError(f"Unsupported oligo vendor preset: {vendor!r}.")
     if vendor == "idt_oligos":
         return tuple(item for item in items if item.role != "dsdna_synthesis")
-    if vendor == "idt_gblocks":
+    if vendor in ("idt_blocks", "idt_gblocks"):
         return tuple(item for item in items if item.role == "dsdna_synthesis")
     return tuple(items)
 
@@ -93,13 +93,13 @@ def _requireFilteredVendorItems(
 ) -> tuple[GibsonOligoOrderItem, ...]:
     filtered = filterOligoOrderItems(items, vendor)
     if items and not filtered:
-        if vendor == "idt_gblocks":
+        if vendor in ("idt_blocks", "idt_gblocks"):
             raise ValueError(
-                "No dsDNA synthesis gBlocks are in this assembly. Pick 'IDT (Full)', 'IDT Oligos CSV', or 'Twist' instead."
+                "No dsDNA synthesis Blocks are in this assembly. Pick 'IDT (Full)', 'IDT Oligos CSV', or 'Twist' instead."
             )
         raise ValueError(
             "No single-stranded primers or bridges are in this assembly for 'IDT Oligos CSV'. "
-            "Pick 'IDT (Full)', 'IDT gBlocks', or 'Detailed' instead."
+            "Pick 'IDT (Full)', 'dsDNA Blocks CSV', or 'Detailed' instead."
         )
     return filtered
 
@@ -110,7 +110,7 @@ def formatOligoOrderDelimited(
     delimiter: str = ",",
     vendor: OligoVendorPreset = "idt",
 ) -> str:
-    """Serialize Gibson primers, ssDNA bridges, gBlocks, and Sanger primers as CSV or TSV."""
+    """Serialize Gibson primers, ssDNA bridges, dsDNA Blocks, and Sanger primers as CSV or TSV."""
     filtered = _requireFilteredVendorItems(items, vendor)
     buffer = StringIO()
     writer = csv.writer(buffer, delimiter=delimiter, lineterminator="\n")
@@ -134,7 +134,7 @@ def formatOligoOrderDelimited(
                 _idtScale(item),
                 _idtPurification(item),
             ])
-    elif vendor == "idt_gblocks":
+    elif vendor in ("idt_blocks", "idt_gblocks"):
         writer.writerow(["Name", "Sequence"])
         for item in filtered:
             writer.writerow([sanitizeVendorIdentifierCell(item.name), singleLineText(item.sequence).strip()])

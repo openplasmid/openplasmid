@@ -101,6 +101,31 @@ def _monovalentEquivalentM(chemistry: PrimerChemistry) -> float:
     return (chemistry.monovalentMm / 1000.0) + 0.120 * sqrt(freeMgMm)
 
 
+def _saltEntropyCorrection(
+    gcReferenceSeq: str,
+    phosphateSteps: int,
+    totalDh: float,
+    chemistry: PrimerChemistry,
+    *,
+    lnNaEq: float | None = None,
+) -> float:
+    """Return salt entropy correction (cal/mol/K) consistent with the active saltModel."""
+    saltcorr = _SALT_CORR_CODE.get(chemistry.saltModel, 5)
+    if saltcorr in (6, 7) and gcReferenceSeq:
+        corr = MeltingTemp.salt_correction(
+            Na=chemistry.monovalentMm,
+            K=0,
+            Tris=0,
+            Mg=chemistry.magnesiumMm,
+            dNTPs=chemistry.dntpMm,
+            method=saltcorr,
+            seq=gcReferenceSeq,
+        )
+        return 1000.0 * totalDh * corr
+    lnVal = lnNaEq if lnNaEq is not None else log(_monovalentEquivalentM(chemistry))
+    return 0.368 * phosphateSteps * lnVal
+
+
 def _estimateLongOligoTm(bases: str, chemistry: PrimerChemistry) -> float:
     """Estimate 61–80 nt duplex Tm via Schildkraut-Lifson / Howley GC-length formula."""
     naEqM = _monovalentEquivalentM(chemistry)
@@ -272,8 +297,14 @@ class _SantaLuciaStructureEngine:
                     loopDh, loopDs = _hairpinLoopPenalty(loopLength)
                     # Closing A-T pair adjacent to the hairpin loop carries a slight penalty.
                     closeDh, closeDs = (0.5, 0.0) if loopClosingTop in ("A", "T") else (0.0, 0.0)
-                    saltDs = 0.368 * (stemLength - 1) * self._lnNaEq
                     totalDh = stemDh + endDh + loopDh + closeDh
+                    saltDs = _saltEntropyCorrection(
+                        sequence[leftIdx + 1 : loopStart] + sequence[loopEnd : rightIdx],
+                        stemLength - 1,
+                        totalDh,
+                        self._chemistry,
+                        lnNaEq=self._lnNaEq,
+                    )
                     totalDs = stemDs + endDs + loopDs + closeDs + saltDs
                     if totalDh >= 0.0 or totalDs >= 0.0:
                         continue
@@ -331,14 +362,12 @@ class _SantaLuciaStructureEngine:
             for segmentList, mismatchCount in candidates:
                 totalDh = 0.0
                 totalDs = 0.0
-                totalPairs = 0
                 for segStart, segEnd in segmentList:
                     topSeg = seqA[startA + segStart : startA + segEnd]
                     botSeg = revB[startB + segStart : startB + segEnd]
                     segDh, segDs = _stemThermodynamics(topSeg, botSeg)
                     totalDh += segDh
                     totalDs += segDs
-                    totalPairs += len(topSeg)
                 firstSegStart = segmentList[0][0]
                 lastSegEnd = segmentList[-1][1]
                 firstTop = seqA[startA + firstSegStart]
@@ -362,7 +391,14 @@ class _SantaLuciaStructureEngine:
                     topSeg = seqA[startA + segStart : startA + segEnd]
                     if reverse_complement(topSeg) == topSeg:
                         totalDs -= 1.4
-                saltDs = 0.368 * (totalPairs - 1) * self._lnNaEq
+                spanLength = lastSegEnd - firstSegStart
+                saltDs = _saltEntropyCorrection(
+                    seqA[startA + firstSegStart : startA + lastSegEnd],
+                    spanLength - 1,
+                    totalDh,
+                    self._chemistry,
+                    lnNaEq=self._lnNaEq,
+                )
                 effDs = totalDs + saltDs
                 denom = effDs + concEntropy
                 if totalDh >= 0.0 or denom >= 0.0:
@@ -449,12 +485,11 @@ def _computeDuplexTm(
     saltcorr = _SALT_CORR_CODE.get(conditions.saltModel, 5)
     if len(bases) <= _NN_TM_MAX_NT:
         model = _NN_MODEL
-        selfComplementary = templateComplement is None and reverse_complement(bases) == bases
         halfConcentration = conditions.primerNm / 2
         kwargs = dict(
-            nn_table=MeltingTemp.DNA_NN3, strict=True, selfcomp=selfComplementary,
-            dnac1=conditions.primerNm if selfComplementary else halfConcentration,
-            dnac2=0 if selfComplementary else halfConcentration,
+            nn_table=MeltingTemp.DNA_NN3, strict=True, selfcomp=False,
+            dnac1=halfConcentration,
+            dnac2=halfConcentration,
             Na=conditions.monovalentMm, K=0, Tris=0, Mg=conditions.magnesiumMm,
             dNTPs=conditions.dntpMm, saltcorr=saltcorr,
         )
@@ -771,9 +806,7 @@ def assessIsothermalOverlap(
         i2Dh, i2Ds = _terminalInit(bases[-1])
         totalDh = dh + i1Dh + i2Dh
         totalDs = ds + i1Ds + i2Ds
-        if reverse_complement(bases) == bases:
-            totalDs -= 1.4
-        saltDs = 0.368 * (len(bases) - 1) * log(_monovalentEquivalentM(tubeChemistry))
+        saltDs = _saltEntropyCorrection(bases, len(bases) - 1, totalDh, tubeChemistry)
         tempK = float(temperatureC) + 273.15
         dgAtTemp = totalDh - tempK * (totalDs + saltDs) / 1000.0
     except (ValueError, RuntimeError, OverflowError, KeyError) as error:

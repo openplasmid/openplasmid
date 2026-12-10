@@ -1,4 +1,4 @@
-"""Site-directed mutagenesis primer design (Q5 back-to-back & QuikChange overlapping)."""
+"""Site-directed mutagenesis primer design (Q5 back-to-back & Overlapping SDM)."""
 
 from __future__ import annotations
 
@@ -72,7 +72,7 @@ def designSiteDirectedMutagenesis(
     forwardName: str = "SDM_F",
     reverseName: str = "SDM_R",
 ) -> MutagenesisDesign:
-    """Design Q5 back-to-back or QuikChange overlapping primers for substitution, insertion, or deletion.
+    """Design Q5 back-to-back or Overlapping SDM primers for substitution, insertion, or deletion.
 
     Checks off-target binding strictly against the wild-type ``template`` (Cycle 1 substrate),
     never stitching separated flanks across a substitution.
@@ -82,21 +82,27 @@ def designSiteDirectedMutagenesis(
     if type(targetTmC) not in (int, float) or not isfinite(targetTmC) or not 20.0 <= float(targetTmC) <= 95.0:
         raise ValueError("targetTmC must be a finite temperature between 20 and 95 °C.")
     targetTmC = float(targetTmC)
-    seq = template.sequence.upper()
+    rawSeq = template.sequence
+    seq = rawSeq.upper()
     n = len(seq)
-    if not 0 <= start <= end <= n:
+    if not (0 <= start <= n and 0 <= end <= n):
         raise ValueError("Edit coordinates must lie within [0, len(template)].")
     rep = replacement.strip().upper()
     if set(rep) - frozenset("ACGT"):
         raise ValueError("Replacement sequence must contain only A, C, G, and T.")
-    if start == end and not rep:
+    if start <= end:
+        editedLen = end - start
+        mutantSequence = rawSeq[:start] + rep + rawSeq[end:]
+    else:
+        editedLen = (n - start) + end
+        mutantSequence = rep + rawSeq[end:start]
+    if editedLen == 0 and not rep:
         raise ValueError("Specify either a nonempty span to delete/substitute or a nonempty insertion.")
-    remaining = n - (end - start)
+    remaining = n - editedLen
     if remaining <= 0:
         raise ValueError("Cannot delete the entire circular plasmid.")
 
     conditions = chemistry if chemistry is not None else PrimerChemistry()
-    mutantSequence = seq[:start] + rep + seq[end:]
     warnings: list[str] = []
 
     if mode == "q5_back_to_back":
@@ -130,13 +136,13 @@ def designSiteDirectedMutagenesis(
             forward=forward, reverse=reverse, mode=mode,
             forwardBindingTmC=fwdTm, reverseBindingTmC=revTm,
             recommendedTaC=taC, mutantSequence=mutantSequence, warnings=tuple(warnings),
-            editLength=max(1, len(rep), end - start),
+            editLength=max(1, len(rep), editedLen),
             minFlankLength=min(len(fwdAnneal), len(revAnneal)),
         )
 
     if mode == "quikchange_overlapping":
         if remaining < 12:
-            raise ValueError("At least 12 bp of unaltered plasmid backbone is required to anchor QuikChange primers.")
+            raise ValueError("At least 12 bp of unaltered plasmid backbone is required to anchor overlapping SDM primers.")
         # Complementary overlapping primers centered on the edit with Tm-targeted wild-type arms.
         maxFlank = min(25, remaining)
         minFlank = min(12, maxFlank)
@@ -167,6 +173,11 @@ def designSiteDirectedMutagenesis(
                 warnings.append(
                     f"{role} 3′ flanking arm has {len(sites)} exact binding sites on the wild-type template."
                 )
+        if len(rep) != editedLen:
+            warnings.append(
+                "Overlapping SDM primers span an insertion/deletion bulge; gapless PCR mismatch simulation "
+                "cannot bind both arms simultaneously — consider Q5 back-to-back primers for indels."
+            )
         if len(rep) > 12:
             warnings.append(
                 "Large edits (> 12 bp) are usually higher-efficiency with Q5 back-to-back primers."
@@ -176,7 +187,7 @@ def designSiteDirectedMutagenesis(
             forward=forward, reverse=reverse, mode=mode,
             forwardBindingTmC=fwdTm, reverseBindingTmC=revTm,
             recommendedTaC=taC, mutantSequence=mutantSequence, warnings=tuple(warnings),
-            editLength=max(1, len(rep), end - start),
+            editLength=max(1, len(rep), editedLen),
             minFlankLength=min(len(rightArm), len(leftArmRc)),
         )
 

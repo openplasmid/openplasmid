@@ -196,6 +196,38 @@ def checkJunctionReadingFrame(
                     aa = str(Seq(aligned).translate(table=1))
             else:
                 aa = ""
+            if len(leftCoding) >= 3 and len(leftCoding) % 3 == 0:
+                lastCodon = leftCoding[-3:]
+                try:
+                    leftLastAa = str(Seq(lastCodon).translate(table=translTable))
+                except (TranslationError, KeyError, ValueError):
+                    leftLastAa = str(Seq(lastCodon).translate(table=1))
+                if leftLastAa == "*":
+                    return (
+                        "internal_stop",
+                        f"{left.displayLabel} → {right.displayLabel}: {aa}",
+                        (
+                            f"Upstream CDS {left.displayLabel} retains its terminal stop codon (*) — "
+                            f"remove it if a translational fusion with {right.displayLabel} is intended "
+                            "(ignore for independent cistrons).",
+                        ),
+                    )
+            preRightPrefix = leftCoding[tailStart:] + intergenic
+            preRightAligned = preRightPrefix[: (len(preRightPrefix) // 3) * 3]
+            if len(preRightAligned) >= 3:
+                try:
+                    preRightAa = str(Seq(preRightAligned).translate(table=translTable))
+                except (TranslationError, KeyError, ValueError):
+                    preRightAa = str(Seq(preRightAligned).translate(table=1))
+                if "*" in preRightAa:
+                    return (
+                        "internal_stop",
+                        f"{left.displayLabel} → {right.displayLabel}: {aa}",
+                        (
+                            f"Premature stop codon (*) across fusion seam between {left.displayLabel} "
+                            f"and {right.displayLabel}.",
+                        ),
+                    )
             if totalOffset % 3 != 0:
                 return (
                     "frameshift",
@@ -205,7 +237,9 @@ def checkJunctionReadingFrame(
                         f"({gap} bp between annotations; net offset {totalOffset % 3} nt mod 3).",
                     ),
                 )
-            if "*" in aa[:-1]:
+            reachesRightEnd = len(rightCoding) <= 12 and len(rightCoding) % 3 == 0
+            internalAa = aa[:-1] if reachesRightEnd else aa
+            if "*" in internalAa:
                 return (
                     "internal_stop",
                     f"{left.displayLabel} → {right.displayLabel}: {aa}",

@@ -22,7 +22,11 @@ from openplasmid.domain.features import (
     isFeatureColor,
 )
 from openplasmid.domain.provenance import SourceArtifact
-from openplasmid.domain.sequence import SequenceRevision
+from openplasmid.domain.sequence import (
+    ANNOTATION_TRAVERSAL_QUALIFIER,
+    VALIDATED_ANNOTATION_TRAVERSAL,
+    SequenceRevision,
+)
 from openplasmid.io.abif import ABIF_MAGIC, readAbifView
 from openplasmid.operations.conversion import reverseComplementBases
 from openplasmid.io.atomic_io import (
@@ -559,24 +563,90 @@ def _xmlSafe(text: str) -> str:
     return "".join(ch for ch in text if _isXml10Char(ch))
 
 
-def _encodeSnapgeneFeaturesXml(revision: SequenceRevision) -> bytes:
+def _isBiologicalReverseOriginWrapPrimer(
+    revision: SequenceRevision,
+    feat,
+    validParts: list,
+    seqLen: int,
+) -> bool:
+    """Route verified circular reverse origin-wrapping primers to packet 0x0A so part order survives roundtrip."""
+    if feat.type != "primer_bind" or revision.topology != "circular" or len(validParts) != 2:
+        return False
+    strand = feat.strand if feat.strand in (1, -1) else (validParts[0].strand or 1)
+    if strand != -1 or revision.hasUnverifiedFeatureTraversal(feat):
+        return False
+    first, second = validParts[0], validParts[1]
+    return bool(
+        first.start == 0
+        and first.end is not None
+        and first.end > 0
+        and second.end == seqLen
+        and second.start is not None
+        and second.start > 0
+    )
+
+
+def _representableFeatureParts(feat, rawFeat, seqLen: int) -> tuple[list, bool, bool]:
+    """Return (representable FeatureParts, hadFuzzyBounds, hadOmittedParts)."""
+    rawLocation = rawFeat.location
+    if rawLocation is None:
+        return [], False, True
+    rawParts = list(rawLocation.parts)
+    if len(rawParts) != len(feat.parts):
+        return [], False, True
+    validParts: list = []
+    hadFuzzy = False
+    hadOmitted = False
+    for part, rawPart in zip(feat.parts, rawParts, strict=True):
+        if (
+            rawPart.ref is None
+            and rawPart.ref_db is None
+            and part.start is not None
+            and part.end is not None
+            and 0 <= part.start < part.end <= seqLen
+        ):
+            validParts.append(part)
+            if not part.isSelectable:
+                hadFuzzy = True
+        else:
+            hadOmitted = True
+    return validParts, hadFuzzy, hadOmitted
+
+
+def _encodeSnapgeneFeaturesXml(
+    revision: SequenceRevision,
+    sourceRecord: SeqRecord,
+    fuzzyLabels: list[str],
+    omittedLabels: list[str],
+) -> bytes:
     seqLen = len(revision.sequence)
+    circular = revision.topology == "circular"
     featureNodes: list[str] = []
-    for feat in revision.features:
-        if feat.type == "primer_bind":
+    for feat, rawFeat in zip(revision.features, sourceRecord.features, strict=True):
+        displayName = _xmlSafe(feat.displayLabel or feat.type or "feature") or "feature"
+        validParts, hadFuzzy, hadOmitted = _representableFeatureParts(feat, rawFeat, seqLen)
+        if feat.type == "primer_bind" and not _isBiologicalReverseOriginWrapPrimer(
+            revision, feat, validParts, seqLen,
+        ):
             continue
-        validParts = [p for p in feat.parts if p.start is not None and p.end is not None and p.isSelectable]
         if not validParts:
+            if hadOmitted:
+                omittedLabels.append(displayName)
             continue
+        if hadFuzzy:
+            fuzzyLabels.append(displayName)
+        if hadOmitted:
+            omittedLabels.append(displayName)
         strand = feat.strand if feat.strand in (1, -1) else (validParts[0].strand or 0)
         directionality = "1" if strand == 1 else ("2" if strand == -1 else "0")
         orderedParts = list(reversed(validParts)) if (strand == -1 and len(validParts) > 1) else validParts
 
-        qualMap = dict(feat.qualifiers)
+        rawQualMap = dict(rawFeat.qualifiers)
         color = feat.color if isFeatureColor(feat.color) else "#3b82f6"
         if not isFeatureColor(feat.color):
             for key in ("ApEinfo_fwdcolor", "ApEinfo_revcolor"):
-                vals = qualMap.get(key)
+                rawVals = rawQualMap.get(key)
+                vals = rawVals if isinstance(rawVals, (list, tuple)) else ([rawVals] if rawVals is not None else ())
                 if vals and isinstance(vals[0], str) and isFeatureColor(vals[0].strip()):
                     color = vals[0].strip()
                     break
@@ -590,14 +660,29 @@ def _encodeSnapgeneFeaturesXml(revision: SequenceRevision) -> bytes:
                 f'<Segment range={quoteattr(rng)} color={quoteattr(color)} type="standard"{nameAttr}/>'
             )
 
+        if (
+            circular
+            and strand == -1
+            and len(validParts) > 1
+            and any(part.start == 0 for part in validParts)
+            and any(part.end == seqLen for part in validParts)
+            and not revision.hasUnverifiedFeatureTraversal(feat)
+        ):
+            prior = rawQualMap.get(ANNOTATION_TRAVERSAL_QUALIFIER)
+            priorVals = list(prior) if isinstance(prior, (list, tuple)) else ([prior] if prior is not None else [])
+            if VALIDATED_ANNOTATION_TRAVERSAL not in priorVals:
+                priorVals.append(VALIDATED_ANNOTATION_TRAVERSAL)
+            rawQualMap[ANNOTATION_TRAVERSAL_QUALIFIER] = priorVals
+
         qualXml: list[str] = []
-        displayName = _xmlSafe(feat.displayLabel or feat.type or "feature") or "feature"
-        for qKey, qVals in qualMap.items():
+        emittedKeys: set[str] = set()
+        for qKey, rawVal in rawQualMap.items():
             if qKey in ("parts", "snapgene_strand", SNAPGENE_DIRECTION, SNAPGENE_STRAND_EDIT):
                 continue
             cleanKey = _xmlSafe(qKey).strip()
             if not cleanKey:
                 continue
+            qVals = rawVal if isinstance(rawVal, (list, tuple)) else ([rawVal] if rawVal is not None else [])
             if cleanKey == "label" and qVals and qVals[0] == displayName:
                 continue
             valsXml: list[str] = []
@@ -610,6 +695,12 @@ def _encodeSnapgeneFeaturesXml(revision: SequenceRevision) -> bytes:
                         valsXml.append(f'<V text={quoteattr(cleanVal)}/>')
             if valsXml:
                 qualXml.append(f'<Q name={quoteattr(cleanKey)}>{"".join(valsXml)}</Q>')
+                emittedKeys.add(cleanKey)
+            elif cleanKey in feat.presenceOnlyQualifiers and cleanKey in _PRESENCE_QUALIFIERS:
+                qualXml.append(f'<Q name={quoteattr(cleanKey)}/>')
+                emittedKeys.add(cleanKey)
+        if hadFuzzy and "partial" not in emittedKeys:
+            qualXml.append('<Q name="partial"/>')
 
         featType = _xmlSafe(feat.type or "misc_feature").strip() or "misc_feature"
         featXml = (
@@ -655,17 +746,28 @@ def _primerSiteFootprint(
     return sites
 
 
-def _encodeSnapgenePrimersXml(revision: SequenceRevision) -> bytes | None:
+def _encodeSnapgenePrimersXml(
+    revision: SequenceRevision,
+    sourceRecord: SeqRecord,
+    omittedLabels: list[str],
+) -> bytes | None:
     primerNodes: list[str] = []
     seq = revision.sequence
+    seqLen = len(seq)
     circular = revision.topology == "circular"
-    for feat in revision.features:
+    for feat, rawFeat in zip(revision.features, sourceRecord.features, strict=True):
         if feat.type != "primer_bind":
             continue
-        validParts = [p for p in feat.parts if p.start is not None and p.end is not None and p.isSelectable]
-        if not validParts:
-            continue
         name = _xmlSafe(feat.displayLabel or "primer").strip() or "primer"
+        validParts, _hadFuzzy, hadOmitted = _representableFeatureParts(feat, rawFeat, seqLen)
+        if _isBiologicalReverseOriginWrapPrimer(revision, feat, validParts, seqLen):
+            continue
+        if not validParts:
+            if hadOmitted:
+                omittedLabels.append(name)
+            continue
+        if hadOmitted:
+            omittedLabels.append(name)
         strand = feat.strand if feat.strand in (1, -1) else (validParts[0].strand or 1)
         boundStrand = "1" if strand == -1 else "0"
         footprints = _primerSiteFootprint(seq, validParts, strand, circular=circular)
@@ -708,8 +810,7 @@ def _encodeSnapgeneNotesXml(revision: SequenceRevision) -> bytes:
     return xml.encode("utf-8")
 
 
-def writeSnapgeneBytes(revision: SequenceRevision) -> bytes:
-    """Serialize a DNA SequenceRevision into native binary SnapGene (.dna) bytes."""
+def _buildSnapgeneExportPayload(revision: SequenceRevision) -> tuple[bytes, tuple[str, ...]]:
     if revision.moleculeType != "DNA":
         raise ValueError("SnapGene export requires a defined DNA revision.")
     if not revision.sequence:
@@ -718,24 +819,47 @@ def writeSnapgeneBytes(revision: SequenceRevision) -> bytes:
     cookie = pack(">8sHHH", b"SnapGene", 1, 14, 15)
     dnaFlags = 0x03 if revision.topology == "circular" else 0x02
     dnaPayload = bytes((dnaFlags,)) + seqBytes
+    sourceRecord = revision.toSeqRecord(preserveTraversalEvidence=True)
+    fuzzyLabels: list[str] = []
+    omittedLabels: list[str] = []
     chunks = [
         _tlvPacket(0x09, cookie),
         _tlvPacket(0x00, dnaPayload),
-        _tlvPacket(0x0A, _encodeSnapgeneFeaturesXml(revision)),
+        _tlvPacket(0x0A, _encodeSnapgeneFeaturesXml(revision, sourceRecord, fuzzyLabels, omittedLabels)),
     ]
-    primersXml = _encodeSnapgenePrimersXml(revision)
+    primersXml = _encodeSnapgenePrimersXml(revision, sourceRecord, omittedLabels)
     if primersXml is not None:
         chunks.append(_tlvPacket(0x05, primersXml))
     chunks.append(_tlvPacket(0x06, _encodeSnapgeneNotesXml(revision)))
-    return b"".join(chunks)
+    warnings = [
+        "SnapGene export preserves DNA sequence, topology, annotated features, and primer binding sites; "
+        "OpenPlasmid project history and view settings are omitted.",
+    ]
+    if revision.topology is None:
+        warnings.append("SnapGene requires explicit linear or circular DNA topology; undeclared topology was exported as linear.")
+    if fuzzyLabels:
+        warnings.append(
+            "SnapGene cannot encode fuzzy INSDC endpoint markers (< or >); exported spanned coordinates for: "
+            + ", ".join(dict.fromkeys(fuzzyLabels))
+            + "."
+        )
+    if omittedLabels:
+        warnings.append(
+            "SnapGene omitted unrepresentable zero-width, unknown, or remote feature coordinates for: "
+            + ", ".join(dict.fromkeys(omittedLabels))
+            + "."
+        )
+    return b"".join(chunks), tuple(warnings)
+
+
+def writeSnapgeneBytes(revision: SequenceRevision) -> bytes:
+    """Serialize a DNA SequenceRevision into native binary SnapGene (.dna) bytes."""
+    payload, _warnings = _buildSnapgeneExportPayload(revision)
+    return payload
 
 
 def writeSnapgeneRecord(handle, revision: SequenceRevision) -> tuple[str | None, tuple[str, ...]]:
     """Write native SnapGene binary bytes to an open binary file handle."""
-    payload = writeSnapgeneBytes(revision)
+    payload, warnings = _buildSnapgeneExportPayload(revision)
     handle.write(payload)
-    warnings = (
-        "SnapGene export preserves DNA sequence, topology, annotated features, and primer binding sites; "
-        "OpenPlasmid project history and view settings are omitted.",
-    )
     return revision.name or None, warnings

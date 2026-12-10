@@ -11,6 +11,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 from Bio import SeqIO
@@ -21,6 +22,7 @@ from openplasmid.data import DATABASE_DIRECTORY
 from openplasmid.domain.primers import SavedPrimerPair
 from openplasmid.domain.sequence import SequenceRevision
 from openplasmid.io.atomic_io import MAX_FILE_BYTES
+from openplasmid.operations.alignment import runCancellableCommand
 from openplasmid.operations.conversion import reverseComplementBases
 from openplasmid.operations.offline_motifs import scanOfflineMotifs
 from openplasmid.operations.orfs import OrfOptions, scanOrfs
@@ -262,22 +264,22 @@ def _tryPlannotateCli(
             warningsOut.append("pLannotate CLI not found on PATH; using built-in offline plasmid feature library.")
         return None
     try:
-        with TemporaryDirectory(prefix="openplasmid-plannotate-") as tmpDir:
+        with TemporaryDirectory(
+            prefix="openplasmid-plannotate-",
+            ignore_cleanup_errors=(sys.platform == "win32"),
+        ) as tmpDir:
             tmp = Path(tmpDir)
             inFasta = tmp / "input.fasta"
             inFasta.write_text(f">input\n{revision.sequence}\n", encoding="utf-8")
             cmd = [exe, "batch", "-i", str(inFasta), "-o", str(tmp), "-f", "annotated"]
             if revision.topology == "linear":
                 cmd.append("--linear")
-            runKwargs: dict[str, object] = {
-                "capture_output": True,
-                "text": True,
-                "timeout": timeoutSeconds,
-                "check": False,
-            }
-            if hasattr(subprocess, "CREATE_NO_WINDOW"):
-                runKwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-            proc = subprocess.run(cmd, **runKwargs)
+            proc = runCancellableCommand(
+                cmd,
+                timeoutSeconds=timeoutSeconds,
+                isCanceled=isCanceled,
+                cancelMessage="Plasmid annotation canceled.",
+            )
             if proc.returncode != 0:
                 if warningsOut is not None:
                     warningsOut.append(
@@ -297,7 +299,8 @@ def _tryPlannotateCli(
                         "pLannotate CLI output exceeded the file size limit; using built-in offline plasmid feature library."
                     )
                 return None
-            rec = SeqIO.read(gbFiles[0], "genbank")
+            with gbFiles[0].open("r", encoding="utf-8", errors="replace") as handle:
+                rec = SeqIO.read(handle, "genbank")
             if str(rec.seq).upper() != revision.sequence.upper():
                 if warningsOut is not None:
                     warningsOut.append(
@@ -309,6 +312,8 @@ def _tryPlannotateCli(
             rec.annotations["topology"] = revision.topology or "circular"
             rec.annotations["molecule_type"] = "DNA"
             return SequenceRevision.fromSeqRecord(rec, moleculeType="DNA")
+    except InterruptedError:
+        raise
     except subprocess.TimeoutExpired:
         if warningsOut is not None:
             warningsOut.append(

@@ -24,13 +24,19 @@ your_plasmid.fasta
 /installers/
 *.dmg
 *.dmg.sha256
+*.rw.dmg
 *.AppImage
 *-SHA256SUMS.txt
+*.sha256
 *.pkg
 *.app/
 *.exe
 *.msi
 /artifacts/
+/lifecycle-results/
+/audit-results/
+/win-results/
+/test-results/
 /scratch/
 /_scratch/
 /private/
@@ -100,6 +106,13 @@ __pycache__/
 *.so
 *.dylib
 *.dll
+*.pyd
+*.obj
+*.ilk
+*.exp
+*.dmp
+*.hdmp
+*.mdmp
 .pytest_cache/
 .mypy_cache/
 .pyright/
@@ -127,6 +140,8 @@ MANIFEST
 *.csr
 *.jks
 *.keystore
+*.mobileprovision
+*.notary*
 .pypirc
 .netrc
 
@@ -163,3 +178,18 @@ MANIFEST
 Thumbs.db
 [Dd]esktop.ini
 $RECYCLE.BIN/
+
+# 8. Desktop-only, packaging, and internal test trees excluded from the scientific core
+/openplasmid/gui/
+/openplasmid/licensing/
+/openplasmid/__main__.py
+/software_distribution/
+/tests/
+/dev/
+/docs/notebooks/
+/docs/tab-analysis-guides/
+/docs/architecture-audit-*/
+/docs/audit-*.md
+/docs/code-quality-audit-*.html
+/docs/competitive-audit-report.md
+/openplasmid_development/

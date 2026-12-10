@@ -5,39 +5,35 @@ from __future__ import annotations
 from dataclasses import replace
 
 from Bio.Seq import Seq
-from Bio.SeqFeature import CompoundLocation, SeqFeature, SimpleLocation
 from Bio.SeqRecord import SeqRecord
 
+from openplasmid.domain.fragment_annotations import mapDigestAnnotations
 from openplasmid.domain.fragments import DuplexGeometry, FragmentEnd, FragmentSpan
 from openplasmid.domain.sequence import SequenceRevision
-from openplasmid.operations.conversion import reverseComplementBases
 
 
-def _cloneRecordWithSequence(
+def _suffixedName(name: str, nameSuffix: str) -> str:
+    if nameSuffix and not name.endswith(nameSuffix):
+        return f"{name}{nameSuffix}"
+    return name
+
+
+def _cloneRecordWithEnds(
     revision: SequenceRevision,
-    sequence: str,
-    features: list[SeqFeature],
     geometry: DuplexGeometry,
     *,
     nameSuffix: str = "",
 ) -> SequenceRevision:
-    baseName = revision.name
-    if nameSuffix and not baseName.endswith(nameSuffix):
-        newName = f"{baseName}{nameSuffix}"
-    else:
-        newName = baseName
-    record = SeqRecord(
-        Seq(sequence),
-        id=revision.recordId,
-        name=newName,
-        description=revision.description,
-        annotations={
-            "molecule_type": "DNA",
-            "topology": "linear",
-        },
-        features=features,
+    record = revision.toSeqRecord(preserveTraversalEvidence=True)
+    record.name = _suffixedName(revision.name, nameSuffix)
+    record.annotations["molecule_type"] = "DNA"
+    record.annotations["topology"] = "linear"
+    return SequenceRevision.fromSeqRecord(
+        record,
+        moleculeType="DNA",
+        duplexGeometry=geometry,
+        methylation=revision.methylation,
     )
-    return SequenceRevision.fromSeqRecord(record, moleculeType="DNA", duplexGeometry=geometry)
 
 
 def dephosphorylateEnds(revision: SequenceRevision) -> SequenceRevision:
@@ -57,9 +53,7 @@ def dephosphorylateEnds(revision: SequenceRevision) -> SequenceRevision:
         leftEnd=replace(leftEnd, fivePrimeChemistry="hydroxyl"),
         rightEnd=replace(rightEnd, fivePrimeChemistry="hydroxyl"),
     )
-    return _cloneRecordWithSequence(
-        revision, revision.sequence, revision.toSeqRecord().features, newGeom, nameSuffix=" [CIP]",
-    )
+    return _cloneRecordWithEnds(revision, newGeom, nameSuffix=" [CIP]")
 
 
 def phosphorylateEnds(revision: SequenceRevision) -> SequenceRevision:
@@ -79,37 +73,7 @@ def phosphorylateEnds(revision: SequenceRevision) -> SequenceRevision:
         leftEnd=replace(leftEnd, fivePrimeChemistry="phosphate"),
         rightEnd=replace(rightEnd, fivePrimeChemistry="phosphate"),
     )
-    return _cloneRecordWithSequence(
-        revision, revision.sequence, revision.toSeqRecord().features, newGeom, nameSuffix=" [PNK]",
-    )
-
-
-def _shiftFeaturesToBlunt(
-    revision: SequenceRevision, *, sliceStart: int, sliceEnd: int, leftPrefixLen: int,
-) -> list[SeqFeature]:
-    """Remap annotations cleanly across blunted terminal overhang trimming/fill-in."""
-    kept: list[SeqFeature] = []
-    spanLen = max(0, sliceEnd - sliceStart)
-    for feat in revision.features:
-        mapped: list[SimpleLocation] = []
-        for part in feat.parts:
-            if not part.isSelectable or part.start is None or part.end is None:
-                continue
-            ovStart = max(part.start, sliceStart)
-            ovEnd = min(part.end, sliceEnd)
-            if ovStart < ovEnd:
-                mapped.append(SimpleLocation(
-                    leftPrefixLen + (ovStart - sliceStart),
-                    leftPrefixLen + (ovEnd - sliceStart),
-                    strand=part.strand,
-                ))
-        if not mapped:
-            continue
-        loc = mapped[0] if len(mapped) == 1 else CompoundLocation(mapped, operator="join")
-        qualifiers = {k: list(v) for k, v in feat.qualifiers if not (k == "translation" and len(feat.parts) != len(mapped))}
-        if spanLen > 0:
-            kept.append(SeqFeature(location=loc, type=feat.type, qualifiers=qualifiers))
-    return kept
+    return _cloneRecordWithEnds(revision, newGeom, nameSuffix=" [PNK]")
 
 
 def bluntEnds(revision: SequenceRevision) -> SequenceRevision:
@@ -124,27 +88,43 @@ def bluntEnds(revision: SequenceRevision) -> SequenceRevision:
     if leftEnd.kind == "unknown" or rightEnd.kind == "unknown":
         raise ValueError("Both fragment ends must have known geometry before blunting.")
 
-    seq = revision.sequence.upper()
-    pairedStart, pairedEnd = geom.pairedSpan.start, geom.pairedSpan.end
-    coreSeq = seq[pairedStart:pairedEnd]
-
-    # 5' overhangs are filled in by polymerase (bases retained on both strands).
-    # 3' overhangs are chewed back by 3'->5' exonuclease (removed down to paired duplex).
-    leftPrefix = ""
-    if leftEnd.kind == "5-prime-overhang" and leftEnd.overhangSequence:
-        leftPrefix = leftEnd.overhangSequence.upper()
-    rightSuffix = ""
-    if rightEnd.kind == "5-prime-overhang" and rightEnd.overhangSequence:
-        rightSuffix = reverseComplementBases(rightEnd.overhangSequence.upper(), "DNA")
-
-    newSeq = leftPrefix + coreSeq + rightSuffix
-    if not newSeq:
+    # 5' overhangs are filled in by polymerase (all bases in [0, len(revision)) are retained on both strands).
+    # 3' overhangs are chewed back by 3'->5' exonuclease down to pairedSpan.
+    retainedStart = 0 if leftEnd.kind == "5-prime-overhang" else geom.pairedSpan.start
+    retainedEnd = len(revision) if rightEnd.kind == "5-prime-overhang" else geom.pairedSpan.end
+    if retainedStart >= retainedEnd:
         raise ValueError("Blunting would leave an empty sequence.")
+
+    newSeq = revision.sequence[retainedStart:retainedEnd]
     fullSpan = FragmentSpan(0, len(newSeq))
     bluntLeft = FragmentEnd("blunt", "", None, leftEnd.fivePrimeChemistry, "hydroxyl")
     bluntRight = FragmentEnd("blunt", "", None, rightEnd.fivePrimeChemistry, "hydroxyl")
     newGeom = DuplexGeometry(fullSpan, fullSpan, bluntLeft, bluntRight)
-    features = _shiftFeaturesToBlunt(
-        revision, sliceStart=pairedStart, sliceEnd=pairedEnd, leftPrefixLen=len(leftPrefix),
+
+    sourceRecord = revision.toSeqRecord(preserveTraversalEvidence=True)
+    record = SeqRecord(
+        Seq(newSeq),
+        id=revision.sourceId,
+        name=_suffixedName(revision.name, " [Blunt]"),
+        description=revision.description,
+        annotations={
+            "molecule_type": "DNA",
+            "topology": "linear",
+        },
     )
-    return _cloneRecordWithSequence(revision, newSeq, features, newGeom, nameSuffix=" [Blunt]")
+    isUncut = retainedStart == 0 and retainedEnd == len(revision)
+    mapDigestAnnotations(
+        revision,
+        record,
+        (FragmentSpan(retainedStart, retainedEnd),),
+        newGeom,
+        isUncut=isUncut,
+        makeFeatureId=lambda fid, idx: f"{fid}_{idx}",
+        sourceRecord=sourceRecord,
+    )
+    return SequenceRevision.fromSeqRecord(
+        record,
+        moleculeType="DNA",
+        duplexGeometry=newGeom,
+        methylation=revision.methylation,
+    )

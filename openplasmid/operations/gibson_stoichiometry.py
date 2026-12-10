@@ -25,7 +25,7 @@ _SSDNA_BASE_DA = {
     "C": 289.18,
     "G": 329.21,
 }
-_SSDNA_AVG_NT_DA = 303.70
+_SSDNA_AVG_NT_DA = 308.95
 _SSDNA_END_OFFSET_DA = 61.96
 
 DEFAULT_VECTOR_MASS_NG = 50.0
@@ -146,7 +146,7 @@ class GibsonStoichiometryPartRow:
 
 @dataclass(frozen=True, slots=True)
 class GibsonReactionMix:
-    """Complete wet-lab Gibson / NEBuilder HiFi reaction pipetting sheet."""
+    """Complete wet-lab Gibson / HiFi 2X reaction pipetting sheet."""
 
     kit: GibsonKit
     vectorMassNg: float

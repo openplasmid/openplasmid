@@ -10,4 +10,4 @@ at https://openplasmid.org/download/ and https://github.com/openplasmid/openplas
 """
 
 __version__ = "0.0.1"
-__copyright__ = "Copyright (c) 2026 OpenPlasmid"
+__copyright__ = "Copyright (c) 2026 Luis Aguilera"

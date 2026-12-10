@@ -302,6 +302,7 @@ def _motifMatchesRegion(motif: str, sequence: str) -> int:
 
 def buildRestrictionTail(
     enzyme: EnzymeRecord, *, clampBases: str = "TAAGCA", ampliconSequence: str = "",
+    isReverse: bool = False,
 ) -> tuple[str, tuple[str, ...]]:
     """Build a 5′ restriction-site tail (clamp + site) and screen the unmethylated amplicon."""
     motif = enzyme.recognitionSite.upper()
@@ -312,7 +313,14 @@ def buildRestrictionTail(
     tail = clampBases.upper() + _concreteMotif(motif)
     warnings: list[str] = []
     if ampliconSequence:
-        internalHits = _motifMatchesRegion(motif, ampliconSequence)
+        seqUpper = ampliconSequence.upper()
+        synthesized = (
+            seqUpper + reverseComplementBases(tail, "DNA")
+            if isReverse
+            else tail + seqUpper
+        )
+        tailHits = _motifMatchesRegion(motif, tail)
+        internalHits = max(0, _motifMatchesRegion(motif, synthesized) - tailHits)
         if internalHits > 0:
             warnings.append(
                 f"{enzyme.name} ({motif}) cuts internally {internalHits} time(s) inside the "
@@ -403,7 +411,9 @@ def buildGoldenGateTails(
     revTail = clampBases.upper() + concrete + spacer + reverseComplementBases(rightOh, "DNA")
     warnings: list[str] = []
     if ampliconSequence:
-        internalHits = _motifMatchesRegion(motif, ampliconSequence)
+        fullAmplicon = fwdTail + ampliconSequence.upper() + reverseComplementBases(revTail, "DNA")
+        designedHits = _motifMatchesRegion(motif, fwdTail) + _motifMatchesRegion(motif, revTail)
+        internalHits = max(0, _motifMatchesRegion(motif, fullAmplicon) - designedHits)
         if internalHits > 0:
             warnings.append(
                 f"Type IIS enzyme {enzyme.name} ({motif}) cuts internally {internalHits} time(s) "

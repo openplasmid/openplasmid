@@ -52,6 +52,15 @@ def findKalignExecutable() -> Path | None:
             executablePath.parent.parent / binaryName,
             *candidates,
         ]
+    else:
+        candidates.append(
+            Path(__file__).resolve().parents[2]
+            / "software_distribution"
+            / "windows"
+            / "vendor"
+            / "kalign-bin"
+            / binaryName
+        )
     for candidate in candidates:
         if candidate.is_file():
             return candidate
@@ -191,6 +200,7 @@ def _runKalignCli(executable: Path, filename: str, sequenceType: str) -> list[li
     ]
     runKwargs: dict[str, object] = {
         "cwd": str(inputPath.parent),
+        "stdin": subprocess.DEVNULL,
         "capture_output": True,
         "text": True,
         "encoding": "utf-8",

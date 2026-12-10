@@ -63,6 +63,8 @@ def _scanFragmentLengths(
 def _scoreDiagnosticPattern(
     constructBands: tuple[int, ...],
     referenceBands: tuple[int, ...],
+    *,
+    referenceUncutCircular: bool = False,
 ) -> tuple[float, str] | None:
     n = len(constructBands)
     if n == 0 or n > 6:
@@ -88,7 +90,13 @@ def _scoreDiagnosticPattern(
             score += 4.0
 
     shiftSummary = f"{n} band(s): {', '.join(f'{b:,}' for b in constructBands)} bp"
-    if referenceBands:
+    if referenceUncutCircular:
+        score += 20.0 + min(30.0, len(constructBands) * 6.0)
+        shiftSummary = (
+            f"Construct: {', '.join(f'{b:,}' for b in constructBands)} bp "
+            "(vs Vector: uncut circular)"
+        )
+    elif referenceBands:
         if constructBands == referenceBands:
             return None
         diffCount = len(set(constructBands).symmetric_difference(set(referenceBands)))
@@ -144,12 +152,21 @@ def suggestDiagnosticDigests(
             continue
         if len(conBands) <= 2:
             singleCutters.append(name)
-        refBands = (
-            (_scanFragmentLengths(refScan, referenceBackbone, catalogue, (name,)) or (len(referenceBackbone),))
-            if hasRef and referenceBackbone is not None
-            else ()
+        refBands: tuple[int, ...] = ()
+        refUncutCircular = False
+        if hasRef and referenceBackbone is not None:
+            rawRefBands = _scanFragmentLengths(refScan, referenceBackbone, catalogue, (name,))
+            if rawRefBands is not None:
+                refBands = rawRefBands
+            elif referenceBackbone.topology == "circular":
+                refUncutCircular = True
+            else:
+                refBands = (len(referenceBackbone),)
+        scored = _scoreDiagnosticPattern(
+            conBands,
+            refBands,
+            referenceUncutCircular=refUncutCircular,
         )
-        scored = _scoreDiagnosticPattern(conBands, refBands)
         if scored is not None:
             score, summary = scored
             candidates.append(DiagnosticDigestSuggestion(
@@ -168,12 +185,21 @@ def suggestDiagnosticDigests(
                 conBands = _scanFragmentLengths(conScan, construct, catalogue, (e1, e2))
                 if conBands is None or len(conBands) < 2:
                     continue
-                refBands = (
-                    (_scanFragmentLengths(refScan, referenceBackbone, catalogue, (e1, e2)) or (len(referenceBackbone),))
-                    if hasRef and referenceBackbone is not None
-                    else ()
+                refBands = ()
+                refUncutCircular = False
+                if hasRef and referenceBackbone is not None:
+                    rawRefBands = _scanFragmentLengths(refScan, referenceBackbone, catalogue, (e1, e2))
+                    if rawRefBands is not None:
+                        refBands = rawRefBands
+                    elif referenceBackbone.topology == "circular":
+                        refUncutCircular = True
+                    else:
+                        refBands = (len(referenceBackbone),)
+                scored = _scoreDiagnosticPattern(
+                    conBands,
+                    refBands,
+                    referenceUncutCircular=refUncutCircular,
                 )
-                scored = _scoreDiagnosticPattern(conBands, refBands)
                 if scored is not None:
                     score, summary = scored
                     candidates.append(DiagnosticDigestSuggestion(

@@ -1,4 +1,4 @@
-"""Offline multi-mode Gibson / NEBuilder HiFi assembly, primer design, and verification engine."""
+"""Offline multi-mode Gibson / HiFi assembly, primer design, and verification engine."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from openplasmid.domain.catalogues import RestrictionCatalogueReader
 from openplasmid.domain.fragment_annotations import (
     AssemblyOccurrencePlacement,
     mapAssemblyAnnotations,
+    mapDigestAnnotations,
 )
 from openplasmid.domain.fragments import DNAFragment, DuplexGeometry, FragmentEnd, FragmentSpan
 from openplasmid.domain.primers import (
@@ -139,7 +140,7 @@ def _purificationTier(lengthNt: int, *, isDsDna: bool = False) -> str:
         return "Standard Desalt"
     if lengthNt <= 100:
         return "PAGE"
-    return "Ultramer / PAGE"
+    return "Long-oligo / PAGE"
 
 
 def _extensionSecondsForLength(lengthBp: int, chemistry: PrimerChemistry) -> int:
@@ -342,7 +343,7 @@ class GibsonJunctionResult:
 
 @dataclass(frozen=True, slots=True)
 class GibsonDesignResult:
-    """Complete immutable output of a multi-mode Gibson / NEBuilder HiFi design run."""
+    """Complete immutable output of a multi-mode Gibson / HiFi design run."""
 
     operationId: str
     status: GibsonAssemblyStatus
@@ -562,6 +563,24 @@ def _pickBindingCore(
     return core, tmC, fullTmC, tuple(dict.fromkeys(extraWarns))
 
 
+def _coalesceOriginBridgedLinearParts(parts: list[SimpleLocation]) -> list[SimpleLocation]:
+    """Merge physically contiguous parts that only split because the parent feature crossed origin."""
+    if len(parts) < 2:
+        return parts
+    merged: list[SimpleLocation] = [parts[0]]
+    for loc in parts[1:]:
+        prev = merged[-1]
+        if prev.strand in (1, -1) and prev.strand == loc.strand:
+            if loc.strand == 1 and int(prev.end) == int(loc.start):
+                merged[-1] = SimpleLocation(prev.start, loc.end, strand=1)
+                continue
+            if loc.strand == -1 and int(loc.end) == int(prev.start):
+                merged[-1] = SimpleLocation(loc.start, prev.end, strand=-1)
+                continue
+        merged.append(loc)
+    return merged
+
+
 def _sliceRevisionWithFeatures(
     source: SequenceRevision,
     start: int,
@@ -588,42 +607,11 @@ def _sliceRevisionWithFeatures(
         else:
             segments = ((s0, length), (0, e0))
 
-    projectedFeatures: list[SeqFeature] = []
-    for feat in source.features:
-        if not feat.parts:
-            continue
-        mappedParts: list[SimpleLocation] = []
-        for part in feat.parts:
-            if not part.isSelectable or part.start is None or part.end is None:
-                continue
-            partMapped: list[SimpleLocation] = []
-            cursor = 0
-            for segStart, segEnd in segments:
-                ovStart = max(part.start, segStart)
-                ovEnd = min(part.end, segEnd)
-                if ovStart < ovEnd:
-                    partMapped.append(
-                        SimpleLocation(cursor + (ovStart - segStart), cursor + (ovEnd - segStart), strand=part.strand)
-                    )
-                cursor += segEnd - segStart
-            if len(partMapped) > 1 and part.strand != -1:
-                partMapped.reverse()
-            mappedParts.extend(partMapped)
-        if not mappedParts:
-            continue
-        if len(mappedParts) == 1:
-            location = mappedParts[0]
-        else:
-            operator = feat.operator if feat.operator in ("join", "order", "bond") else "join"
-            location = CompoundLocation(mappedParts, operator=operator)
-        qualifiers = {key: list(values) for key, values in feat.qualifiers}
-        # Strip stale /translation qualifiers whenever a CDS was truncated across slice boundaries.
-        if feat.type == "CDS" and "translation" in qualifiers:
-            origSpanLen = sum((p.end - p.start) for p in feat.parts if p.isSelectable and p.start is not None and p.end is not None)
-            mappedSpanLen = sum(p.end - p.start for p in mappedParts)
-            if mappedSpanLen < origSpanLen:
-                qualifiers.pop("translation", None)
-        projectedFeatures.append(SeqFeature(location=location, type=feat.type, qualifiers=qualifiers))
+    sourceSpans = tuple(
+        FragmentSpan(segStart, segEnd)
+        for segStart, segEnd in segments
+        if segStart < segEnd
+    )
 
     cleanPartName = sanitizeGibsonDisplayName(label, "part")
     partId = sanitizeGibsonIdentifier(cleanPartName, "part")
@@ -633,11 +621,39 @@ def _sliceRevisionWithFeatures(
         name=cleanPartName,
         description=source.description,
         annotations={"molecule_type": "DNA", "topology": "linear"},
-        features=projectedFeatures,
     )
     span = FragmentSpan(0, subLen)
     bluntEnd = FragmentEnd("blunt", "", None, "unknown", "unknown")
     geometry = DuplexGeometry(span, span, bluntEnd, bluntEnd)
+    isUncut = not circular and source.topology != "circular" and start == 0 and end == length
+    mappings, _ = mapDigestAnnotations(
+        source,
+        record,
+        sourceSpans,
+        geometry,
+        isUncut=isUncut,
+        makeFeatureId=lambda fid, idx: f"{fid}_{idx}",
+    )
+
+    if circular or source.topology == "circular":
+        for feat, mapping in zip(record.features, mappings, strict=True):
+            srcFeat = source.findFeature(mapping.sourceFeatureId)
+            if (
+                srcFeat is not None
+                and not source.hasUnverifiedFeatureTraversal(srcFeat)
+                and any(p.start == 0 for p in srcFeat.parts)
+                and any(p.end == length for p in srcFeat.parts)
+                and isinstance(feat.location, CompoundLocation)
+                and feat.location.operator == "join"
+            ):
+                mergedParts = _coalesceOriginBridgedLinearParts(list(feat.location.parts))
+                if len(mergedParts) < len(feat.location.parts):
+                    feat.location = (
+                        mergedParts[0]
+                        if len(mergedParts) == 1
+                        else CompoundLocation(mergedParts, operator="join")
+                    )
+
     return SequenceRevision.fromSeqRecord(record, moleculeType="DNA", duplexGeometry=geometry)
 
 
@@ -695,16 +711,16 @@ def _resolveDigestCore(
                     warnings.append(
                         f"{spec.label} ({sideLabel} {ovLen}-nt 3′ overhang): Classic Gibson Master Mix "
                         "cannot efficiently chew or clip unmatched 3′ restriction overhangs; switch to "
-                        "NEBuilder HiFi or set site policy to Regenerate."
+                        "HiFi 2X or set site policy to Regenerate."
                     )
                 elif ovLen > 6:
                     warnings.append(
                         f"{spec.label} ({sideLabel} {ovLen}-nt 3′ overhang): long 3′ flaps (>6 nt) may reduce "
-                        "NEBuilder HiFi efficiency when removing the restriction site."
+                        "HiFi 2X efficiency when removing the restriction site."
                     )
                 else:
                     warnings.append(
-                        f"{spec.label} ({sideLabel} {ovLen}-nt 3′ overhang): NEBuilder HiFi 3′→5′ proofreading "
+                        f"{spec.label} ({sideLabel} {ovLen}-nt 3′ overhang): HiFi 2X 3′→5′ proofreading "
                         "will clip the short unmatched 3′ restriction overhang."
                     )
     else:
@@ -806,7 +822,7 @@ def _resolvePartCore(
             warnings=warnings,
         )
 
-    # mode == "dsdna_fragment" (pre-made linear dsDNA / synthetic gBlock)
+    # mode == "dsdna_fragment" (pre-made linear dsDNA / synthetic Block)
     coreSeq = reverseComplementBases(seq, "DNA") if spec.orientation == "reverse" else seq
     if len(coreSeq) < SHORT_DSDNA_CHEWBACK_BP:
         warnings.append(
@@ -815,7 +831,7 @@ def _resolvePartCore(
         )
     if spec.homologyMode == "append_for_synthesis" and len(coreSeq) > 3000:
         warnings.append(
-            f"{spec.label} ({len(coreSeq):,} bp) exceeds typical 3 kb single-piece gBlock synthesis limits."
+            f"{spec.label} ({len(coreSeq):,} bp) exceeds typical 3 kb single-piece dsDNA block synthesis limits."
         )
     subSnapshot = _sliceRevisionWithFeatures(
         source, 0, len(seq), circular=False, label=spec.label,
@@ -865,22 +881,22 @@ def _checkJunctionReadingFrame(
 
 
 def _assessDnaFragmentSynthesis(label: str, sequence: str) -> list[str]:
-    """Screen synthetic gBlock/gene fragments (post-arm append) for common IDT/Twist manufacturability risks."""
+    """Screen synthetic dsDNA blocks/gene fragments (post-arm append) for common synthesis risks."""
     warnings: list[str] = []
     n = len(sequence)
     if n < 125:
         warnings.append(
-            f"{label}: total synthetic fragment length ({n} bp) is below 125 bp minimum for standard gBlocks; "
+            f"{label}: total synthetic fragment length ({n} bp) is below 125 bp minimum for standard dsDNA blocks; "
             "consider an ssDNA bridging oligo."
         )
     elif n > 3000:
         warnings.append(
-            f"{label}: total synthetic fragment length ({n:,} bp including homology arms) exceeds 3,000 bp gBlock limit."
+            f"{label}: total synthetic fragment length ({n:,} bp including homology arms) exceeds 3,000 bp dsDNA block limit."
         )
     if n > 0:
         gc = 100.0 * (sequence.count("G") + sequence.count("C")) / n
         if gc < 25.0 or gc > 65.0:
-            warnings.append(f"{label}: overall GC content ({gc:.1f}%) is outside typical 25–65% gBlock synthesis guidelines.")
+            warnings.append(f"{label}: overall GC content ({gc:.1f}%) is outside typical 25–65% dsDNA block synthesis guidelines.")
         if n >= 50:
             worstSpike = max(
                 100.0 * (sequence[i : i + 50].count("G") + sequence[i : i + 50].count("C")) / 50.0
@@ -1420,17 +1436,17 @@ def _designPartOligos(
             pWarnings.extend(f"{revItem.name}: {w}" for w in revWarn)
             pWarnings.extend(pairWarn)
             if len(fwdSeq) > 60 or len(revSeq) > 60:
-                pWarnings.append(f"{spec.label}: primer exceeds 60 nt; PAGE or Ultramer purification recommended.")
+                pWarnings.append(f"{spec.label}: primer exceeds 60 nt; PAGE or long-oligo purification recommended.")
         elif spec.mode == "ssdna_bridge":
             safePrefix = _uniquePrefix(spec.label, f"Bridge{idx + 1}")
             if len(preparedSeq) > MAX_SSDNA_BRIDGE_NT:
                 pWarnings.append(
                     f"{spec.label}: ssDNA bridge oligo ({len(preparedSeq)} nt) exceeds {MAX_SSDNA_BRIDGE_NT} nt; "
-                    "consider switching to a dsDNA gBlock."
+                    "consider switching to a dsDNA Block."
                 )
             elif len(preparedSeq) > 120:
                 pWarnings.append(
-                    f"{spec.label}: ssDNA bridge oligo ({len(preparedSeq)} nt) exceeds 120 nt; order as Ultramer."
+                    f"{spec.label}: ssDNA bridge oligo ({len(preparedSeq)} nt) exceeds 120 nt; order as a long synthetic oligo."
                 )
             bridgeHp = assessIsothermalHairpin(preparedSeq, temperatureC=50.0, name=f"{spec.label} 50 °C fold")
             if bridgeHp.predicted and bridgeHp.dg37 is not None and bridgeHp.dg37 <= -3.0:
@@ -1452,9 +1468,9 @@ def _designPartOligos(
             ))
         elif spec.mode == "dsdna_fragment" and spec.homologyMode == "append_for_synthesis":
             pWarnings.extend(_assessDnaFragmentSynthesis(spec.label, preparedSeq))
-            safePrefix = _uniquePrefix(spec.label, f"gBlock{idx + 1}")
+            safePrefix = _uniquePrefix(spec.label, f"Block{idx + 1}")
             oligos.append(GibsonOligoOrderItem(
-                name=f"{safePrefix}_gBlock",
+                name=f"{safePrefix}_Block",
                 role="dsdna_synthesis",
                 partId=spec.partId,
                 partLabel=spec.label,
@@ -1614,7 +1630,7 @@ def _assembleGibsonProduct(
         Seq(productSeq),
         id=constructId,
         name=cleanConstructName,
-        description=f"Assembled via {'NEBuilder HiFi' if opts.kit == 'nebuilder_hifi' else 'Gibson Assembly'} ({partCount} parts)",
+        description=f"Assembled via {'HiFi 2X' if opts.kit == 'nebuilder_hifi' else 'Gibson Assembly'} ({partCount} parts)",
         annotations={"molecule_type": "DNA", "topology": opts.targetTopology},
     )
     if placements:
@@ -1760,7 +1776,7 @@ def designGibsonAssembly(
     operationId: str | None = None,
     createdAt: str | None = None,
 ) -> GibsonDesignResult:
-    """Design a complete multi-mode Gibson / NEBuilder HiFi assembly, primers, and verified construct."""
+    """Design a complete multi-mode Gibson / HiFi assembly, primers, and verified construct."""
     opts = settings if settings is not None else GibsonDesignSettings()
     resolvedOperationId = operationId if operationId is not None else str(uuid4())
     resolvedCreatedAt = createdAt if createdAt is not None else datetime.now(timezone.utc).isoformat()
@@ -1791,7 +1807,7 @@ def designGibsonAssembly(
     allWarnings: list[str] = []
     if opts.kit == "classic_gibson" and any(part.mode == "ssdna_bridge" for part in partTuple):
         allWarnings.append(
-            "Single-stranded DNA (ssDNA) bridging oligos require NEBuilder HiFi DNA Assembly Master Mix "
+            "Single-stranded DNA (ssDNA) bridging oligos require HiFi 2X DNA Assembly Master Mix "
             "(with 3′ proofreading); Classic Gibson Master Mix is unsupported for ssDNA bridging."
         )
 

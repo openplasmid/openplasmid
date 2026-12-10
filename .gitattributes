@@ -15,7 +15,9 @@ TERMS.md text eol=lf
 DATA-NOTICES.md text eol=lf
 SB2CL-LICENSE.txt text eol=lf
 TESELAGEN-LICENSE.txt text eol=lf
-/databases/enzymes/references.json text eol=lf
+*.json text eol=lf
+*.fasta text eol=lf
+*.fa text eol=lf
 
 # Deposited and gallery GenBank records retain their byte-exact source fingerprints.
 /databases/plasmids/**/*.gb -text
@@ -31,3 +33,7 @@ TESELAGEN-LICENSE.txt text eol=lf
 *.gif binary
 *.dna binary
 *.zip binary
+*.ab1 binary
+*.abi binary
+*.ttf binary
+*.otf binary

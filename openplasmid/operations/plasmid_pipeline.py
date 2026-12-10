@@ -12,6 +12,7 @@ from math import isfinite, log10
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from typing import Literal
 
@@ -38,6 +39,7 @@ from openplasmid.io.wps_exports import (
     wpsDeliverablePaths as wpsDeliverablePaths,
     writeWholePlasmidDeliverables as writeWholePlasmidDeliverables,
 )
+from openplasmid.operations.alignment import runCancellableCommand
 from openplasmid.operations.conversion import reverseComplementBases
 from openplasmid.operations.plasmid_annotation import (
     PlasmidFeatureHit,
@@ -436,9 +438,7 @@ def _rotateAndOrientToReference(consensus: str, reference: SequenceRevision, *, 
     oriented = consensus if strand == 1 else reverseComplementBases(consensus, "DNA")
     # Refine exact 0-based shift around approxStart via exact 24-bp probe match if possible.
     doubled = oriented + oriented
-    for probeOff in (0, 24, 60, 120):
-        if probeOff + 24 > len(refSeq):
-            break
+    for probeOff in range(0, max(0, min(len(refSeq) - 24 + 1, 600)), 24):
         seed = refSeq[probeOff : probeOff + 24]
         winStart = max(0, approxStart + probeOff - 40)
         winEnd = min(len(doubled), approxStart + probeOff + 64)
@@ -446,6 +446,23 @@ def _rotateAndOrientToReference(consensus: str, reference: SequenceRevision, *, 
         if hit >= 0:
             exactStart = (hit - probeOff) % cLen
             return oriented[exactStart:] + oriented[:exactStart]
+    localProbe = refSeq[: min(len(refSeq), 120)]
+    winStart = max(0, approxStart - 36)
+    winEnd = min(len(doubled), approxStart + len(localProbe) + 36)
+    window = doubled[winStart:winEnd]
+    if localProbe and window:
+        aligner = PairwiseAligner()
+        aligner.mode = "local"
+        aligner.match_score = 2.0
+        aligner.mismatch_score = -2.0
+        aligner.open_gap_score = -5.0
+        aligner.extend_gap_score = -1.0
+        alignments = aligner.align(localProbe, window)
+        if alignments:
+            refBlocks, obsBlocks = alignments[0].aligned
+            if len(refBlocks) > 0 and len(obsBlocks) > 0:
+                exactStart = (winStart + int(obsBlocks[0][0]) - int(refBlocks[0][0])) % cLen
+                return oriented[exactStart:] + oriented[:exactStart]
     return oriented[approxStart:] + oriented[:approxStart]
 
 
@@ -469,7 +486,10 @@ def _tryExternalFlyeConsensus(
         return None
     resolvedFastq = Path(fastqPath).resolve()
     try:
-        with TemporaryDirectory(prefix="openplasmid-flye-") as tmpDir:
+        with TemporaryDirectory(
+            prefix="openplasmid-flye-",
+            ignore_cleanup_errors=(sys.platform == "win32"),
+        ) as tmpDir:
             outDir = Path(tmpDir) / "flye_out"
             cmd = [
                 flyeExe, "--nano-hq", str(resolvedFastq), "--out-dir", str(outDir),
@@ -477,22 +497,20 @@ def _tryExternalFlyeConsensus(
             ]
             if circular:
                 cmd.append("--plasmid")
-            runKwargs: dict[str, object] = {
-                "capture_output": True,
-                "text": True,
-                "timeout": timeoutSeconds,
-                "check": False,
-            }
-            if hasattr(subprocess, "CREATE_NO_WINDOW"):
-                runKwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-            proc = subprocess.run(cmd, **runKwargs)
+            proc = runCancellableCommand(
+                cmd,
+                timeoutSeconds=timeoutSeconds,
+                isCanceled=isCanceled,
+                cancelMessage="Whole-plasmid pipeline canceled.",
+            )
             _checkCanceled(isCanceled)
             assemblyFasta = outDir / "assembly.fasta"
             if proc.returncode != 0 or not assemblyFasta.is_file():
                 return None
             if assemblyFasta.stat().st_size > MAX_FILE_BYTES:
                 return None
-            records = list(SeqIO.parse(assemblyFasta, "fasta"))
+            with assemblyFasta.open("r", encoding="utf-8", errors="replace") as handle:
+                records = list(SeqIO.parse(handle, "fasta"))
             if not records:
                 return None
             bestRec = max(records, key=lambda r: len(r.seq))
@@ -500,6 +518,8 @@ def _tryExternalFlyeConsensus(
             if not bestSeq or not set(bestSeq) <= DNA_ALPHABET:
                 return None
             return bestSeq
+    except InterruptedError:
+        raise
     except (subprocess.TimeoutExpired, OSError, ValueError) as error:
         logging.getLogger("openplasmid").warning("External Flye consensus skipped: %s", error)
         return None
