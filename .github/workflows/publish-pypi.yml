@@ -1,0 +1,100 @@
+# Publish the OpenPlasmid BSD 3-Clause Python scientific core to PyPI
+# via OpenID Connect Trusted Publishing (environment: pypi).
+
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-pypi-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and verify distributions
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build and validation tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "build>=1.2" "twine>=6.0"
+
+      - name: Verify release tag matches package version
+        if: github.event_name == 'release'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+
+          pkg_version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          tag_version = os.environ["RELEASE_TAG"].removeprefix("v")
+          if pkg_version != tag_version:
+              raise SystemExit(
+                  f"pyproject.toml version ({pkg_version!r}) does not match release tag ({tag_version!r})"
+              )
+          print(f"Verified release tag matches pyproject.toml version {pkg_version}.")
+          PY
+
+      - name: Build sdist and wheel
+        run: |
+          python -m build
+          python -m twine check --strict dist/*
+
+      - name: Smoke-test built wheel in a fresh venv
+        run: |
+          WHEEL_VENV="$(mktemp -d)"
+          trap 'rm -rf "$WHEEL_VENV"' EXIT
+          python -m venv "$WHEEL_VENV"
+          "$WHEEL_VENV/bin/python" -m pip install --upgrade pip
+          "$WHEEL_VENV/bin/python" -m pip install dist/openplasmid-*.whl
+          "$WHEEL_VENV/bin/python" -m pip check
+          "$WHEEL_VENV/bin/python" -c "import openplasmid, openplasmid.operations.restriction, openplasmid.operations.pcr, openplasmid.rendering.maps; print(openplasmid.__version__)"
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pypi-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish to PyPI
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/p/openplasmid
+    permissions:
+      id-token: write
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: pypi-dist
+          path: dist/
+
+      - name: Publish distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

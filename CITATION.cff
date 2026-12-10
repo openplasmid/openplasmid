@@ -3,6 +3,7 @@ message: "If you use OpenPlasmid in research or teaching, please cite it using t
 title: "OpenPlasmid"
 type: software
 version: "0.0.1"
+doi: "10.5281/zenodo.25061266"
 authors:
   - family-names: "Aguilera"
     given-names: "Luis"
