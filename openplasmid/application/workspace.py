@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import pairwise
 from typing import TYPE_CHECKING
@@ -261,6 +261,19 @@ class Workspace:
             raise StaleWorkspaceError("The sequence changed before the annotation action.")
         return self.getDocument(target.documentId)
 
+    def _recordAnnotationStep(
+        self, document: WorkspaceDocument, previous: SequenceRevision, result: AnnotationEdit,
+    ) -> None:
+        capture = (
+            document.capture
+            if previous is document.session.baseRevision
+            and matchRevisionCapture(document.capture, previous)
+            else None
+        )
+        self._annotationPredecessors[result.revision] = _AnnotationPredecessor(
+            previous, capture, capture is not None and document.isIndependentIntake,
+        )
+
     def applyAnnotationEdit(
         self, target: DocumentTarget, edit: Callable[[SequenceRevision, str], AnnotationEdit],
     ) -> AnnotationEdit:
@@ -269,17 +282,31 @@ class Workspace:
         previous = document.revision
         result = document.session.applyAnnotationEdit(edit, hasUnsavedRoot=document.hasUnsavedRoot)
         if result.revision is not previous:
-            capture = (
-                document.capture
-                if previous is document.session.baseRevision
-                and matchRevisionCapture(document.capture, previous)
-                else None
-            )
-            self._annotationPredecessors[result.revision] = _AnnotationPredecessor(
-                previous, capture, capture is not None and document.isIndependentIntake,
-            )
+            self._recordAnnotationStep(document, previous, result)
             self.synchronizeAlignment()
         return result
+
+    def autoAnnotateUnannotatedDrafts(
+        self,
+        documents: Sequence[WorkspaceDocument],
+        edit: Callable[[SequenceRevision, str], AnnotationEdit],
+    ) -> None:
+        """Auto-annotate newly opened unannotated DNA draft documents once."""
+        changed = False
+        for doc in documents:
+            if not doc.isDraft:
+                continue
+            previous = doc.revision
+            if previous.moleculeType != "DNA" or not (15 <= len(previous) <= 250_000):
+                continue
+            if any(f.type.casefold() != "source" for f in previous.features):
+                continue
+            result = doc.session.applyAnnotationEdit(edit, hasUnsavedRoot=doc.hasUnsavedRoot)
+            if result.revision is not previous:
+                self._recordAnnotationStep(doc, previous, result)
+                changed = True
+        if changed:
+            self.synchronizeAlignment()
 
     def undoAnnotationEdit(self, target: DocumentTarget) -> bool:
         """Switch the targeted tab to its previous annotation snapshot."""

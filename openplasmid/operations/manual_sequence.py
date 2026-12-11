@@ -20,7 +20,9 @@ from openplasmid.domain.validation import (
     sanitizeAsciiRecordIdentifier,
 )
 from openplasmid.io.genbank import readGenbankBytes, writeGenbankRecord
+from openplasmid.io.text_intake import CLIPBOARD_INVISIBLE_SPACE_CHARS
 from openplasmid.operations.conversion import complementBases, reverseComplementBases
+from openplasmid.operations.plasmid_annotation import annotatePlasmid
 
 
 ManualTopology = Literal["linear", "circular"]
@@ -46,7 +48,7 @@ _GENBANK_DATE_MONTHS = (
 _TRANSCRIBE_MAP = str.maketrans("Tt", "Uu")
 _BACK_TRANSCRIBE_MAP = str.maketrans("Uu", "Tt")
 _WHITESPACE_STRIP = str.maketrans("", "", " \t\r\n")
-_INVISIBLE_SPACE_CHARS = ("\ufeff", "\u00a0", "\u200b", "\u200c", "\u200d", "\u2060", "\v", "\f")
+_INVISIBLE_SPACE_CHARS = (*CLIPBOARD_INVISIBLE_SPACE_CHARS, "\ufeff", "\v", "\f")
 _INVISIBLE_SPACE_TABLE = str.maketrans("", "", "".join(_INVISIBLE_SPACE_CHARS))
 _PROTEIN_RARE_NON_BLOSUM62 = frozenset("OUJ")
 
@@ -132,7 +134,9 @@ def _extractFastaBodyWithCount(rawText: str) -> tuple[str, str | None, str | Non
     for lineIdx, rawLine in enumerate(text.splitlines()):
         checkLine = rawLine.lstrip("\ufeff") if lineIdx == 0 else rawLine
         invisibleRemoved += len(rawLine) - len(checkLine)
-        stripped = checkLine.strip()
+        noInvisible = checkLine.translate(_INVISIBLE_SPACE_TABLE)
+        invisibleRemoved += len(checkLine) - len(noInvisible)
+        stripped = noInvisible.strip()
         if not stripped:
             continue
         if stripped.startswith(">"):
@@ -144,8 +148,6 @@ def _extractFastaBodyWithCount(rawText: str) -> tuple[str, str | None, str | Non
                     headerName = parts[0] or None
                     headerDescription = (parts[1].strip() if len(parts) > 1 else None) or None
             continue
-        noInvisible = checkLine.translate(_INVISIBLE_SPACE_TABLE)
-        invisibleRemoved += len(checkLine) - len(noInvisible)
         bodyLines.append(noInvisible)
 
     cleaned = "".join(bodyLines).translate(_WHITESPACE_STRIP)
@@ -177,7 +179,8 @@ def stripInvalidManualCharacters(rawText: str, moleculeType: MoleculeType) -> st
         seenHeader = False
         for lineIdx, rawLine in enumerate((rawText or "").replace("\x00", "").splitlines()):
             checkLine = rawLine.lstrip("\ufeff") if lineIdx == 0 else rawLine
-            stripped = checkLine.strip()
+            noInvisible = checkLine.translate(_INVISIBLE_SPACE_TABLE)
+            stripped = noInvisible.strip()
             if not stripped:
                 continue
             if stripped.startswith(">"):
@@ -185,7 +188,7 @@ def stripInvalidManualCharacters(rawText: str, moleculeType: MoleculeType) -> st
                     break
                 seenHeader = True
                 continue
-            lines.append(checkLine.translate(_INVISIBLE_SPACE_TABLE))
+            lines.append(noInvisible)
         cleaned = "".join(lines).translate(_WHITESPACE_STRIP)
     return "".join(ch for ch in cleaned if ch != "\x00" and ch.upper() in alphabet)
 
@@ -389,6 +392,7 @@ def buildManualSequence(
     transform: ManualTransform = "none",
     name: str = "",
     description: str = "",
+    autoAnnotate: bool = True,
 ) -> ManualSequenceBuild:
     """Validate, transform, and construct a GenBank-verified SequenceRevision from manual text."""
     validation = validateManualSequenceInput(rawText, moleculeType)
@@ -427,8 +431,10 @@ def buildManualSequence(
 
     if effectiveType == "DNA":
         draftRevision = SequenceRevision.fromSeqRecord(record, moleculeType="DNA")
+        if autoAnnotate and 15 <= len(draftRevision) <= 250_000:
+            draftRevision = annotatePlasmid(draftRevision, includeOrfs=False).annotatedRevision
         buffer = StringIO()
-        locusName, _ = writeGenbankRecord(buffer, draftRevision, record)
+        locusName, _ = writeGenbankRecord(buffer, draftRevision, draftRevision.toSeqRecord())
         genbankBytes = buffer.getvalue().encode("utf-8")
         # Round-trip through OpenPlasmid's strict GenBank parser so the loaded DNA record
         # is guaranteed to be a valid GenBank record.

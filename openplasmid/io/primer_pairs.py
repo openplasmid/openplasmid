@@ -67,13 +67,72 @@ def _buildPairRecord(
     )
 
 
+_NAME_HEADERS = frozenset(("name", "primer", "id", "oligo", "oligo name", "primer name"))
+_SEQUENCE_HEADERS = frozenset(("sequence", "seq", "bases", "oligo sequence", "primer sequence"))
 _NUMERIC_TAIL_HEADERS = ("tail_length", "tail length")
 _LITERAL_TAIL_HEADERS = ("tail", "5' tail")
 
 
+def _validateMinPrimers(minPrimers: int) -> None:
+    if type(minPrimers) is not int or minPrimers < 1:
+        raise ValueError("minPrimers must be a positive integer.")
+
+
+def _findHeaderColumn(header: list[str], candidates: frozenset[str]) -> int | None:
+    return next((i for i, h in enumerate(header) if h in candidates), None)
+
+
+def _hasNameAndSequenceHeaders(line: str, delimiter: str) -> bool:
+    try:
+        rows = list(csv.reader([line], delimiter=delimiter))
+    except csv.Error:
+        return False
+    if not rows:
+        return False
+    header = [cell.strip().lower() for cell in rows[0]]
+    return (
+        _findHeaderColumn(header, _NAME_HEADERS) is not None
+        and _findHeaderColumn(header, _SEQUENCE_HEADERS) is not None
+    )
+
+
+def _detectTabularDelimiter(text: str, *, default: str = ",", allowTab: bool = False) -> str:
+    """Detect tab, semicolon, or comma delimiter from the first non-empty line outside quotes."""
+    firstLine = ""
+    for line in text.splitlines():
+        if line.strip():
+            firstLine = line
+            break
+    if not firstLine:
+        return default
+    inQuotes = False
+    unquotedTabs = 0
+    unquotedSemicolons = 0
+    unquotedCommas = 0
+    for ch in firstLine:
+        if ch == '"':
+            inQuotes = not inQuotes
+        elif not inQuotes:
+            if ch == "\t":
+                unquotedTabs += 1
+            elif ch == ";":
+                unquotedSemicolons += 1
+            elif ch == ",":
+                unquotedCommas += 1
+    if allowTab and unquotedTabs > 0:
+        return "\t"
+    if unquotedSemicolons >= 1:
+        if unquotedCommas == 0:
+            return ";"
+        if _hasNameAndSequenceHeaders(firstLine, ";") and not _hasNameAndSequenceHeaders(firstLine, ","):
+            return ";"
+    return default
+
+
 def _parseTabularPrimers(
-    text: str, *, delimiter: str, allowDegenerate: bool = False,
+    text: str, *, delimiter: str, allowDegenerate: bool = False, minPrimers: int = 1,
 ) -> tuple[PairRecord, ...]:
+    _validateMinPrimers(minPrimers)
     if "\x00" in text:
         raise ValueError("Primer table cannot contain NUL bytes.")
     try:
@@ -88,8 +147,8 @@ def _parseTabularPrimers(
     if not rows:
         raise ValueError("The primer table is empty.")
     header = [cell.lower() for cell in rows[0][1]]
-    nameIdx = next((i for i, h in enumerate(header) if h in ("name", "primer", "id", "oligo", "oligo name", "primer name")), None)
-    seqIdx = next((i for i, h in enumerate(header) if h in ("sequence", "seq", "bases", "oligo sequence", "primer sequence")), None)
+    nameIdx = _findHeaderColumn(header, _NAME_HEADERS)
+    seqIdx = _findHeaderColumn(header, _SEQUENCE_HEADERS)
     tailIdx = next((i for i, h in enumerate(header) if h in (*_LITERAL_TAIL_HEADERS, *_NUMERIC_TAIL_HEADERS)), None)
     roleIdx = next((i for i, h in enumerate(header) if h in ("role", "strand", "direction")), None)
     hasHeader = nameIdx is not None and seqIdx is not None
@@ -154,15 +213,18 @@ def _parseTabularPrimers(
             elif token in ("reverse", "rev", "r", "-", "-1"):
                 role = "reverse"
         parsed.append(_buildPairRecord(rawName, bases, tail, mods, role, allowDegenerate=allowDegenerate))
-    if len(parsed) < 2:
+    if len(parsed) < minPrimers:
+        if minPrimers == 1:
+            raise ValueError("The primer table contains no primers.")
         raise ValueError("Choose a primer file with at least two primers.")
     return tuple(parsed)
 
 
 def _parseFlexibleFastaPrimers(
-    text: str, *, allowDegenerate: bool = False,
+    text: str, *, allowDegenerate: bool = False, minPrimers: int = 1,
 ) -> tuple[PairRecord, ...]:
-    """Parse 2+ FASTA primer records, tolerating internal spaces and disambiguating multi-word headers."""
+    """Parse 1+ FASTA primer records, tolerating internal spaces and disambiguating multi-word headers."""
+    _validateMinPrimers(minPrimers)
     rawEntries: list[tuple[str, str]] = []
     currentHeader: str | None = None
     seqChunks: list[str] = []
@@ -181,7 +243,9 @@ def _parseFlexibleFastaPrimers(
             seqChunks.append(line)
     if currentHeader is not None:
         rawEntries.append((currentHeader, "".join(seqChunks)))
-    if len(rawEntries) < 2:
+    if len(rawEntries) < minPrimers:
+        if minPrimers == 1:
+            raise ValueError("Choose at least one FASTA primer record.")
         raise ValueError("Choose at least two FASTA primer records.")
 
     # Disambiguate identifiers if multi-word headers share the same first token (e.g. >GFP primer fwd / rev).
@@ -215,12 +279,17 @@ def _parseFlexibleFastaPrimers(
 
 
 def readPrimerCollection(
-    path: str | Path, *, allowMultiFasta: bool = False, allowDegenerate: bool = False,
+    path: str | Path,
+    *,
+    allowMultiFasta: bool = False,
+    allowDegenerate: bool = False,
+    minPrimers: int = 1,
 ) -> tuple[PairRecord, ...]:
-    """Read 2 or more primers from CSV/TSV vendor sheets or FASTA files.
+    """Read 1 or more primers from CSV/TSV vendor sheets or FASTA files.
 
     Strict 2-record FASTA pair rules remain enforced by default unless ``allowMultiFasta=True``.
     """
+    _validateMinPrimers(minPrimers)
     filePath = Path(path)
     rawBytes = captureBoundedFile(filePath, _MAX_PRIMER_FILE_BYTES)
     try:
@@ -229,20 +298,28 @@ def readPrimerCollection(
         raise ValueError(f"Primer file {filePath.name} is not valid UTF-8 text.") from error
     suffix = filePath.suffix.lower()
     if suffix == ".csv":
-        return _parseTabularPrimers(text, delimiter=",", allowDegenerate=allowDegenerate)
+        delimiter = _detectTabularDelimiter(text, default=",")
+        return _parseTabularPrimers(
+            text, delimiter=delimiter, allowDegenerate=allowDegenerate, minPrimers=minPrimers,
+        )
     if suffix == ".tsv":
-        return _parseTabularPrimers(text, delimiter="\t", allowDegenerate=allowDegenerate)
+        return _parseTabularPrimers(
+            text, delimiter="\t", allowDegenerate=allowDegenerate, minPrimers=minPrimers,
+        )
     if suffix in (".fa", ".fas", ".fasta", ".fna") or text.lstrip().startswith(">"):
         if allowMultiFasta:
-            return _parseFlexibleFastaPrimers(text, allowDegenerate=allowDegenerate)
+            return _parseFlexibleFastaPrimers(
+                text, allowDegenerate=allowDegenerate, minPrimers=minPrimers,
+            )
         if len(rawBytes) > 64 * 1024:
             raise ValueError("Choose a primer FASTA file up to 64 KB.")
         resolved = filePath.resolve()
         records = readFastaBytes(filePath, resolved, rawBytes, "DNA", maxRecords=2).records
         return _parseStrictPrimerPair(records, allowDegenerate=allowDegenerate)
-    stripped = text.lstrip()
-    delimiter = "\t" if stripped and "\t" in stripped.splitlines()[0] else ","
-    return _parseTabularPrimers(text, delimiter=delimiter, allowDegenerate=allowDegenerate)
+    delimiter = _detectTabularDelimiter(text, default=",", allowTab=True)
+    return _parseTabularPrimers(
+        text, delimiter=delimiter, allowDegenerate=allowDegenerate, minPrimers=minPrimers,
+    )
 
 
 def _parseStrictPrimerPair(

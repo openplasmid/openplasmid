@@ -1,7 +1,7 @@
 """Index measured chromatograms on reference or alignment columns for display."""
 
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 from math import ceil, floor
@@ -23,6 +23,24 @@ def qualityScoreColor(quality: int) -> str:
     if quality < 20:
         return "#b91c1c"
     return "#92400e" if quality < 30 else "#15803d"
+
+
+def robustTraceIntensityRange(
+    channels: Sequence[np.ndarray], *, minPositiveScans: int = 32, percentile: float = 99.0,
+) -> tuple[int, int]:
+    """Compute display amplitude bounds resilient to isolated dye-blob spikes."""
+    if not channels or any(ch.size == 0 for ch in channels):
+        return 0, 1
+    low = min(0, *(int(ch.min()) for ch in channels))
+    rawHigh = max(1, *(int(ch.max()) for ch in channels))
+    scanMax = np.maximum.reduce(channels)
+    positiveCount = int(np.count_nonzero(scanMax > 0))
+    if positiveCount < minPositiveScans:
+        return low, rawHigh
+    p99 = int(round(float(np.percentile(np.concatenate(channels), percentile))))
+    if p99 <= 0:
+        p99 = int(round(float(np.percentile(scanMax[scanMax > 0], 98.0))))
+    return low, max(1, min(rawHigh, p99))
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,11 +153,7 @@ class ProjectedChromatogram:
     @property
     def intensityRange(self) -> tuple[int, int]:
         if self._intensityRange is None:
-            channels = self._sampleChannels()
-            self._intensityRange = (
-                min(0, *(int(channel.min()) for channel in channels)),
-                max(1, *(int(channel.max()) for channel in channels)),
-            )
+            self._intensityRange = robustTraceIntensityRange(self._sampleChannels())
         return self._intensityRange
 
     def height(self, showQuality: bool, *, showWaveform: bool = True) -> int:
@@ -277,7 +291,8 @@ def _samplePoints(
     count = stop - first
     buckets = max(1, ceil(xRight - xLeft))
     if count > 0:
-        scale = (xRight - xLeft) / (high - low)
+        span = high - low
+        scale = (xRight - xLeft) / span if span > 0 else 0.0
         if count <= 2 * buckets:
             indexes = range(first, stop)
         else:

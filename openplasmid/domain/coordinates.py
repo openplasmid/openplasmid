@@ -104,9 +104,10 @@ class SequenceSelection:
             if circular and spans[0] == (0, sequenceLength):
                 # A complete turn may have been entered with adjacent reversed endpoints.
                 first, last = self.segments[0], self.segments[-1]
-                if first[0] == last[1]:
+                isReverseOrder = self.strand == -1 or self.retainsReverseTraversal
+                if not isReverseOrder and first[0] == last[1]:
                     return first[0] + 1, last[1]
-                if self.strand == -1 and last[0] == first[1]:
+                if isReverseOrder and not self.unverifiedTraversal and last[0] == first[1]:
                     return last[0] + 1, first[1]
             return spans[0][0] + 1, spans[0][1]
         if circular and len(spans) == 2 and spans[0][0] == 0 and spans[1][1] == sequenceLength:

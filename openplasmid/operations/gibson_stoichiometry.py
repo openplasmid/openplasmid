@@ -248,11 +248,39 @@ def calculateGibsonStoichiometry(
         volumeUl = targetNg / item.stockNgPerUl
         rowWarnings: list[str] = []
         if volumeUl < MIN_ACCURATE_PIPETTE_UL:
-            dilutedVol = min(max(volumeUl * 10.0, 0.5), masterMixUl)
-            msg = (
-                f"{item.label}: required volume ({volumeUl:.2f} µL) is below 0.5 µL; "
-                f"prepare a 1:10 working dilution (1 µL stock + 9 µL H₂O) and pipette {dilutedVol:.2f} µL."
-            )
+            diluted10 = volumeUl * 10.0
+            diluted5 = volumeUl * 5.0
+            if MIN_ACCURATE_PIPETTE_UL - 1e-9 <= diluted10 <= masterMixUl + 1e-9:
+                msg = (
+                    f"{item.label}: required volume ({volumeUl:.2f} µL) is below 0.5 µL; "
+                    f"prepare a 1:10 working dilution (1 µL stock + 9 µL H₂O) and pipette {diluted10:.2f} µL."
+                )
+            elif diluted10 > masterMixUl + 1e-9:
+                if MIN_ACCURATE_PIPETTE_UL - 1e-9 <= diluted5 <= masterMixUl + 1e-9:
+                    msg = (
+                        f"{item.label}: required volume ({volumeUl:.2f} µL) is below 0.5 µL; "
+                        f"prepare a 1:5 working dilution (1 µL stock + 4 µL H₂O) and pipette {diluted5:.2f} µL "
+                        f"(a 1:10 dilution would require {diluted10:.2f} µL, which exceeds {masterMixUl:.2f} µL DNA allowance)."
+                    )
+                else:
+                    msg = (
+                        f"{item.label}: required volume ({volumeUl:.2f} µL) is below 0.5 µL; "
+                        f"prepare a 1:10 working dilution ({diluted10:.2f} µL) exceeds {masterMixUl:.2f} µL DNA allowance; "
+                        "increase reaction volume or adjust stock concentration."
+                    )
+            else:
+                diluted100 = volumeUl * 100.0
+                if MIN_ACCURATE_PIPETTE_UL - 1e-9 <= diluted100 <= masterMixUl + 1e-9:
+                    msg = (
+                        f"{item.label}: required volume ({volumeUl:.2f} µL) is below 0.5 µL; "
+                        f"prepare a 1:100 working dilution (1 µL stock + 99 µL H₂O) and pipette {diluted100:.2f} µL."
+                    )
+                else:
+                    msg = (
+                        f"{item.label}: required volume ({volumeUl:.2f} µL) is below 0.5 µL; "
+                        f"prepare a 1:10 working dilution (1 µL stock + 9 µL H₂O) -> {diluted10:.2f} µL "
+                        "(still below 0.5 µL; dilute stock further)."
+                    )
             rowWarnings.append(msg)
             mixWarnings.append(msg)
         rows.append(GibsonStoichiometryPartRow(

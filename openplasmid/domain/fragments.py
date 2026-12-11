@@ -4,6 +4,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 import json
+from typing import Literal
 from uuid import NAMESPACE_URL, uuid5
 
 from Bio.Seq import Seq, reverse_complement
@@ -278,16 +279,25 @@ def validateDigestFragmentGeometry(
 
 def digestFragmentLengths(
     template: SequenceRevision, cuts: tuple[tuple[int, int], ...],
+    *, metric: Literal["reference", "forward"] = "reference",
 ) -> tuple[int, ...]:
-    """Return ordered linear fragment reference lengths for distinct paired breaks.
+    """Return ordered linear fragment lengths for distinct paired breaks.
 
-    Matches :func:`buildDigestFragments` fragment lengths (including staggered overhangs)
-    without constructing ``SeqRecord`` objects or projecting annotations.
+    Matches :func:`buildDigestFragments` fragment ``referenceLength`` (default)
+    or ``forwardLength`` (``metric="forward"``) without constructing ``SeqRecord``
+    objects or projecting annotations.
     """
+    if metric not in ("reference", "forward"):
+        raise ValueError(f"Unsupported fragment length metric: {metric!r}.")
     sourceGeometry = _digestSourceGeometry(template)
     boundaries = _supportedBoundaries(template, sourceGeometry, cuts)
     if not cuts:
-        return (len(template),)
+        return (len(sourceGeometry.forwardSpan),) if metric == "forward" else (len(template),)
+    if metric == "forward":
+        return tuple(
+            forwardEnd - forwardStart
+            for ((forwardStart, _), _), ((forwardEnd, _), _) in pairwise(boundaries)
+        )
     return tuple(
         max(forwardEnd, reverseEnd) - min(forwardStart, reverseStart)
         for ((forwardStart, reverseStart), _), ((forwardEnd, reverseEnd), _) in pairwise(boundaries)

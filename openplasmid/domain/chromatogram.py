@@ -1,7 +1,9 @@
 """Measured Sanger calls and fluorescence in acquisition order."""
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from itertools import pairwise
+from struct import unpack_from
 
 from openplasmid.domain.validation import DNA_ALPHABET
 
@@ -62,6 +64,39 @@ class ChromatogramTrace:
     @property
     def scanCount(self) -> int:
         return self.channels.scanCount
+
+    def _peakAmplitudes(self, *, halfWindow: int = 2) -> Iterator[tuple[int, int]]:
+        if halfWindow < 0:
+            raise ValueError("Half-window must be non-negative.")
+        scanCount = self.scanCount
+        buffers = (self.channels.a, self.channels.c, self.channels.g, self.channels.t)
+        for peak in self.peakLocations:
+            start = max(0, peak - halfWindow)
+            stop = min(scanCount, peak + halfWindow + 1)
+            fmt = f"<{stop - start}i"
+            offset = start * 4
+            amplitudes = sorted(
+                (max(0, max(unpack_from(fmt, buffer, offset))) for buffer in buffers),
+                reverse=True,
+            )
+            yield amplitudes[0], amplitudes[1]
+
+    def peakSecondaryRatios(self, *, halfWindow: int = 2) -> tuple[float, ...]:
+        """Return secondary/primary local channel peak ratios for each base call."""
+        return tuple(
+            secondary / primary if primary > 0 else 0.0
+            for primary, secondary in self._peakAmplitudes(halfWindow=halfWindow)
+        )
+
+    def mixedPeakIndices(
+        self, *, minRatio: float = 0.25, minPrimaryAmplitude: int = 50, halfWindow: int = 2,
+    ) -> tuple[int, ...]:
+        """Return 0-based call indices whose secondary/primary local peak ratio reaches minRatio."""
+        return tuple(
+            index
+            for index, (primary, secondary) in enumerate(self._peakAmplitudes(halfWindow=halfWindow))
+            if primary > 0 and primary >= minPrimaryAmplitude and (secondary / primary) >= minRatio
+        )
 
 
 @dataclass(frozen=True, slots=True)

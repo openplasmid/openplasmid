@@ -1,0 +1,624 @@
+{
+  "schema_version": 1,
+  "manifest_id": "07_tags_fusions_signals",
+  "entries": [
+    {
+      "feature_key": "sumo_tag",
+      "name": "SUMO tag",
+      "feature_type": "CDS",
+      "category": "tag",
+      "family": "sumo",
+      "match_mode": "homolog",
+      "min_identity": 0.92,
+      "sequence": "TCGGACTCAGAAGTCAATCAAGAAGCTAAGCCAGAGGTCAAGCCAGAAGTCAAGCCTGAGACTCACATCAATTTAAAGGTGTCCGATGGATCTTCAGAGATCTTCTTCAAGATCAAAAAGACCACTCCTTTAAGAAGGCTGATGGAAGCGTTCGCTAAAAGACAGGGTAAGGAAATGGACTCCTTAAGATTCTTGTACGACGGTATTAGAATTCAAGCTGATCAGACCCCTGAAGATTTGGACATGGAGGATAACGATATTATTGAGGCTCACAGAGAACAGATTGGTGGA",
+      "license": "CC0-1.0",
+      "source_attribution": "Bundled permissive map pBH4-His-SUMO-GFP-LPETGG.gb (SUMO cleavage)",
+      "cds_validation": {
+        "transl_table": 1,
+        "require_start": false,
+        "require_stop": false,
+        "expected_aa_length": 97,
+        "expected_prefix_aa": "SDSEVNQEAK"
+      }
+    },
+    {
+      "feature_key": "mbp_tag",
+      "name": "MBP",
+      "feature_type": "CDS",
+      "category": "tag",
+      "family": "mbp_male",
+      "match_mode": "homolog",
+      "min_identity": 0.92,
+      "sequence": "ATGAAAATCGAAGAAGGTAAACTGGTAATCTGGATTAACGGCGATAAAGGCTATAACGGTCTCGCTGAAGTCGGTAAGAAATTCGAGAAAGATACCGGAATTAAAGTCACCGTTGAGCATCCGGATAAACTGGAAGAGAAATTCCCACAGGTTGCGGCAACTGGCGATGGCCCTGACATTATCTTCTGGGCACACGACCGCTTTGGTGGCTACGCTCAATCTGGCCTGTTGGCTGAAATCACCCCGGACAAAGCGTTCCAGGACAAGCTGTATCCGTTTACCTGGGATGCCGTACGTTACAACGGCAAGCTGATTGCTTACCCGATCGCTGTTGAAGCGTTATCGCTGATTTATAACAAAGATCTGCTGCCGAACCCGCCAAAAACCTGGGAAGAGATCCCGGCGCTGGATAAAGAACTGAAAGCGAAAGGTAAGAGCGCGCTGATGTTCAACCTGCAAGAACCGTACTTCACCTGGCCGCTGATTGCTGCTGACGGGGGTTATGCGTTCAAGTATGAAAACGGCAAGTACGACATTAAAGACGTGGGCGTGGATAACGCTGGCGCGAAAGCGGGTCTGACCTTCCTGGTTGACCTGATTAAAAACAAACACATGAATGCAGACACCGATTACTCCATCGCAGAAGCTGCCTTTAATAAAGGCGAAACAGCGATGACCATCAACGGCCCGTGGGCATGGTCCAACATCGACACCAGCAAAGTGAATTATGGTGTAACGGTACTGCCGACCTTCAAGGGTCAACCATCCAAACCGTTCGTTGGCGTGCTGAGCGCAGGTATTAACGCCGCCAGTCCGAACAAAGAGCTGGCAAAAGAGTTCCTCGAAAACTATCTGCTGACTGATGAAGGTCTGGAAGCGGTTAATAAAGACAAACCGCTGGGTGCCGTAGCGCTGAAGTCTTACGAGGAAGAGTTGGCGAAAGATCCACGTATTGCCGCCACCATGGAAAACGCCCAGAAAGGTGAAATCATGCCGAACATCCCGCAGATGTCCGCTTTCTGGTATGCCGTGCGTACTGCGGTGATCAACGCCGCCAGCGGTCGTCAGACTGTCGATGAAGCCCTGAAAGACGCGCAGACTAATTCGAGCTCGAACAACAACAACAATAACAATAACAACAACCTCGGGATCGAGGGAAGGGGA",
+      "license": "CC0-1.0",
+      "source_attribution": "Bundled permissive map pBH4-MBP-TeCH.gb (MBP)",
+      "cds_validation": {
+        "transl_table": 1,
+        "require_start": true,
+        "require_stop": false,
+        "expected_aa_length": 388,
+        "expected_prefix_aa": "MKIEEGKLVI"
+      }
+    },
+    {
+      "feature_key": "mbp_male_mature",
+      "name": "MBP (malE mature)",
+      "feature_type": "CDS",
+      "category": "tag",
+      "family": "mbp_male",
+      "match_mode": "homolog",
+      "min_identity": 0.92,
+      "sequence": "AAAATCGAAGAAGGTAAACTGGTAATCTGGATTAACGGCGATAAAGGCTATAACGGTCTCGCTGAAGTCGGTAAGAAATTCGAGAAAGATACCGGAATTAAAGTCACCGTTGAGCATCCGGATAAACTGGAAGAGAAATTCCCACAGGTTGCGGCAACTGGCGATGGCCCTGACATTATCTTCTGGGCACACGACCGCTTTGGTGGCTACGCTCAATCTGGCCTGTTGGCTGAAATCACCCCGGACAAAGCGTTCCAGGACAAGCTGTATCCGTTTACCTGGGATGCCGTACGTTACAACGGCAAGCTGATTGCTTACCCGATCGCTGTTGAAGCGTTATCGCTGATTTATAACAAAGATCTGCTGCCGAACCCGCCAAAAACCTGGGAAGAGATCCCGGCGCTGGATAAAGAACTGAAAGCGAAAGGTAAGAGCGCGCTGATGTTCAACCTGCAAGAACCGTACTTCACCTGGCCGCTGATTGCTGCTGACGGGGGTTATGCGTTCAAGTATGAAAACGGCAAGTACGACATTAAAGACGTGGGCGTGGATAACGCTGGCGCGAAAGCGGGTCTGACCTTCCTGGTTGACCTGATTAAAAACAAACACATGAATGCAGACACCGATTACTCCATCGCAGAAGCTGCCTTTAATAAAGGCGAAACAGCGATGACCATCAACGGCCCGTGGGCATGGTCCAACATCGACACCAGCAAAGTGAATTATGGTGTAACGGTACTGCCGACCTTCAAGGGTCAACCATCCAAACCGTTCGTTGGCGTGCTGAGCGCAGGTATTAACGCCGCCAGTCCGAACAAAGAGCTGGCGAAAGAGTTCCTCGAAAACTATCTGCTGACTGATGAAGGTCTGGAAGCGGTTAATAAAGACAAACCGCTGGGTGCCGTAGCGCTGAAGTCTTACGAGGAAGAGTTGGCGAAAGATCCACGTATTGCCGCCACCATGGAAAACGCCCAGAAAGGTGAAATCATGCCGAACATCCCGCAGATGTCCGCTTTCTGGTATGCCGTGCGTACTGCGGTGATCAACGCCGCCAGCGGTCGTCAGACTGTCGATGAAGCCCTGAAAGACGCGCAGACTCGTATCACCAAGTAA",
+      "license": "Public Domain",
+      "source_attribution": "NCBI RefSeq NC_000913.3 (E. coli K-12 MG1655 malE mature domain, aa 27-396)",
+      "cds_validation": {
+        "transl_table": 11,
+        "require_start": false,
+        "require_stop": true,
+        "expected_aa_length": 370,
+        "expected_prefix_aa": "KIEEGKLVIW"
+      }
+    },
+    {
+      "feature_key": "gst_tag",
+      "name": "GST",
+      "feature_type": "CDS",
+      "category": "tag",
+      "family": "gst",
+      "match_mode": "homolog",
+      "min_identity": 0.92,
+      "sequence": "ATGTCCCCTATACTAGGTTATTGGAAAATTAAGGGCCTTGTGCAACCCACTCGACTTCTTTTGGAATATCTTGAAGAAAAATATGAAGAGCATTTGTATGAGCGCGATGAAGGTGATAAATGGCGAAACAAAAAGTTTGAATTGGGTTTGGAGTTTCCCAATCTTCCTTATTATATTGATGGTGATGTTAAATTAACACAGTCTATGGCCATCATACGTTATATAGCTGACAAGCACAACATGTTGGGTGGTTGTCCAAAAGAGCGTGCAGAGATTTCAATGCTTGAAGGAGCGGTTTTGGATATTAGATACGGTGTTTCGAGAATTGCATATAGTAAAGACTTTGAAACTCTCAAAGTTGATTTTCTTAGCAAGCTACCTGAAATGCTGAAAATGTTCGAAGATCGTTTATGTCATAAAACATATTTAAATGGTGATCATGTAACCCATCCTGACTTCATGTTGTATGACGCTCTTGATGTTGTTTTATACATGGACCCAATGTGCCTGGATGCGTTCCCAAAATTAGTTTGTTTTAAAAAACGTATTGAAGCTATCCCACAAATTGATAAGTACTTGAAATCCAGCAAGTATATAGCATGGCCTTTGCAGGGCTGGCAAGCCACGTTTGGTGGTGGCGACCATCCTCCAAAA",
+      "license": "Public Domain",
+      "source_attribution": "NCBI GenBank U13850.1 (pGEX-2T Schistosoma japonicum GST, aa 1-218)",
+      "cds_validation": {
+        "transl_table": 1,
+        "require_start": true,
+        "require_stop": false,
+        "expected_aa_length": 218,
+        "expected_prefix_aa": "MSPILGYWKI"
+      }
+    },
+    {
+      "feature_key": "sumo_smt3",
+      "name": "SUMO (Smt3)",
+      "feature_type": "CDS",
+      "category": "tag",
+      "family": "sumo",
+      "match_mode": "homolog",
+      "min_identity": 0.92,
+      "sequence": "ATGTCGGACTCAGAAGTCAATCAAGAAGCTAAGCCAGAGGTCAAGCCAGAAGTCAAGCCTGAGACTCACATCAATTTAAAGGTGTCCGATGGATCTTCAGAGATCTTCTTCAAGATCAAAAAGACCACTCCTTTAAGAAGGCTGATGGAAGCGTTCGCTAAAAGACAGGGTAAGGAAATGGACTCCTTAAGATTCTTGTACGACGGTATTAGAATTCAAGCTGATCAGACCCCTGAAGATTTGGACATGGAGGATAACGATATTATTGAGGCTCACAGAGAACAGATTGGTGGTGCTACGTATTAG",
+      "license": "Public Domain",
+      "source_attribution": "NCBI RefSeq NM_001180818.1 (Saccharomyces cerevisiae SMT3)",
+      "cds_validation": {
+        "transl_table": 1,
+        "require_start": true,
+        "require_stop": true,
+        "expected_aa_length": 101,
+        "expected_prefix_aa": "MSDSEVNQEA"
+      }
+    },
+    {
+      "feature_key": "trxa_tag",
+      "name": "Thioredoxin (TrxA)",
+      "feature_type": "CDS",
+      "category": "tag",
+      "family": "trxa",
+      "match_mode": "homolog",
+      "min_identity": 0.92,
+      "sequence": "ATGAGCGATAAAATTATTCACCTGACTGACGACAGTTTTGACACGGATGTACTCAAAGCGGACGGGGCGATCCTCGTCGATTTCTGGGCAGAGTGGTGCGGTCCGTGCAAAATGATCGCCCCGATTCTGGATGAAATCGCTGACGAATATCAGGGCAAACTGACCGTTGCAAAACTGAACATCGATCAAAACCCTGGCACTGCGCCGAAATATGGCATCCGTGGTATCCCGACTCTGCTGCTGTTCAAAAACGGTGAAGTGGCGGCAACCAAAGTGGGTGCACTGTCTAAAGGTCAGTTGAAAGAGTTCCTCGACGCTAACCTGGCGTAA",
+      "license": "Public Domain",
+      "source_attribution": "NCBI RefSeq NC_000913.3 (E. coli K-12 MG1655 trxA)",
+      "cds_validation": {
+        "transl_table": 11,
+        "require_start": true,
+        "require_stop": true,
+        "expected_aa_length": 109,
+        "expected_prefix_aa": "MSDKIIHLTD"
+      }
+    },
+    {
+      "feature_key": "nusa_tag",
+      "name": "NusA",
+      "feature_type": "CDS",
+      "category": "tag",
+      "family": "nusa",
+      "match_mode": "homolog",
+      "min_identity": 0.92,
+      "sequence": "ATGAACAAAGAAATTTTGGCTGTAGTTGAAGCCGTATCCAATGAAAAGGCGCTACCTCGCGAGAAGATTTTCGAAGCATTGGAAAGCGCGCTGGCGACAGCAACAAAGAAAAAATATGAACAAGAGATCGACGTCCGCGTACAGATCGATCGCAAAAGCGGTGATTTTGACACTTTCCGTCGCTGGTTAGTTGTTGATGAAGTCACCCAGCCGACCAAGGAAATCACCCTTGAAGCCGCACGTTATGAAGATGAAAGCCTGAACCTGGGCGATTACGTTGAAGATCAGATTGAGTCTGTTACCTTTGACCGTATCACTACCCAGACGGCAAAACAGGTTATCGTGCAGAAAGTGCGTGAAGCCGAACGTGCGATGGTGGTTGATCAGTTCCGTGAACACGAAGGTGAAATCATCACCGGCGTGGTGAAAAAAGTAAACCGCGACAACATCTCTCTGGATCTGGGCAACAACGCTGAAGCCGTGATCCTGCGCGAAGATATGCTGCCGCGTGAAAACTTCCGCCCTGGCGACCGCGTTCGTGGCGTGCTCTATTCCGTTCGCCCGGAAGCGCGTGGCGCGCAACTGTTCGTCACTCGTTCCAAGCCGGAAATGCTGATCGAACTGTTCCGTATTGAAGTGCCAGAAATCGGCGAAGAAGTGATTGAAATTAAAGCAGCGGCTCGCGATCCGGGTTCTCGTGCGAAAATCGCGGTGAAAACCAACGATAAACGTATCGATCCGGTAGGTGCTTGCGTAGGTATGCGTGGCGCGCGTGTTCAGGCGGTGTCTACTGAACTGGGTGGCGAGCGTATCGATATCGTCCTGTGGGATGATAACCCGGCGCAGTTCGTGATTAACGCAATGGCACCGGCAGACGTTGCTTCTATCGTGGTGGATGAAGATAAACACACCATGGATATCGCCGTTGAAGCCGGTAACCTGGCGCAGGCGATTGGCCGTAACGGTCAGAACGTGCGTCTGGCTTCGCAGCTGAGCGGTTGGGAACTCAACGTGATGACCGTTGACGACCTGCAGGCTAAGCATCAGGCGGAAGCGCACGCAGCGATCGACACCTTCACCAAATATCTCGACATCGACGAAGACTTCGCGACTGTTCTGGTAGAAGAAGGCTTCTCGACGCTGGAAGAATTGGCCTATGTGCCGATGAAAGAGCTGTTGGAAATCGAAGGCCTTGATGAGCCGACCGTTGAAGCACTGCGCGAGCGTGCTAAAAATGCACTGGCCACCATTGCACAGGCCCAGGAAGAAAGCCTCGGTGATAACAAACCGGCTGACGATCTGCTGAACCTTGAAGGGGTAGATCGTGATTTGGCATTCAAACTGGCCGCCCGTGGCGTTTGTACGCTGGAAGATCTCGCCGAACAGGGCATTGATGATCTGGCTGATATCGAAGGGTTGACCGACGAAAAAGCCGGAGCACTGATTATGGCTGCCCGTAATATTTGCTGGTTCGGTGACGAAGCGTAA",
+      "license": "Public Domain",
+      "source_attribution": "NCBI RefSeq NC_000913.3 (E. coli K-12 MG1655 nusA)",
+      "cds_validation": {
+        "transl_table": 11,
+        "require_start": true,
+        "require_stop": true,
+        "expected_aa_length": 495,
+        "expected_prefix_aa": "MNKEILAVVE"
+      }
+    },
+    {
+      "feature_key": "gb1_tag",
+      "name": "GB1",
+      "feature_type": "CDS",
+      "category": "tag",
+      "family": "gb1",
+      "match_mode": "homolog",
+      "min_identity": 0.92,
+      "sequence": "ACTTACAAATTAATCCTTAATGGTAAAACATTGAAAGGCGAAACAACTACTGAAGCTGTTGATGCTGCTACTGCAGAAAAAGTCTTCAAACAATACGCTAACGACAACGGTGTTGACGGTGAATGGACTTACGACGATGCGACTAAGACCTTTACAGTTACTGAAAAA",
+      "license": "Public Domain",
+      "source_attribution": "NCBI GenBank X06173.1 (Streptococcus Protein G B1 domain, 56 aa)",
+      "cds_validation": {
+        "transl_table": 1,
+        "require_start": false,
+        "require_stop": false,
+        "expected_aa_length": 56,
+        "expected_prefix_aa": "TYKLILNGKT"
+      }
+    },
+    {
+      "feature_key": "zz_domain_tag",
+      "name": "ZZ domain",
+      "feature_type": "CDS",
+      "category": "tag",
+      "family": "zz_domain",
+      "match_mode": "homolog",
+      "min_identity": 0.92,
+      "sequence": "GTAGACAACAAATTCAACAAAGAACAACAAAACGCGTTCTATGAGATCTTACATTTACCTAACTTAAACGAAGAACAACGAAACGCCTTCATCCAAAGTTTAAAAGATGACCCAAGCCAAAGCGCTAACCTTTTAGCAGAAGCTAAAAAGCTAAATGATGCTCAGGCGCCGAAAGTAGACAACAAATTCAACAAAGAACAACAAAACGCGTTCTATGAGATCTTACATTTACCTAACTTAAACGAAGAACAACGAAACGCCTTCATCCAAAGTTTAAAAGATGACCCAAGCCAAAGCGCTAACCTTTTAGCAGAAGCTAAAAAGCTAAATGATGCTCAGGCGCCGAAA",
+      "license": "Public Domain",
+      "source_attribution": "NCBI GenBank M74186.1 (pEZZ18 tandem Staphylococcus Protein A Z domains)",
+      "cds_validation": {
+        "transl_table": 1,
+        "require_start": false,
+        "require_stop": false,
+        "expected_aa_length": 116,
+        "expected_prefix_aa": "VDNKFNKEQQ"
+      }
+    },
+    {
+      "feature_key": "cbd_chitin",
+      "name": "CBD (chitin-binding domain)",
+      "feature_type": "CDS",
+      "category": "tag",
+      "family": "cbd_chitin",
+      "match_mode": "homolog",
+      "min_identity": 0.92,
+      "sequence": "ACGACAAATCCTGGTGTATCCGCTTGGCAGGTCAACACAGCTTATACTGCGGGACAATTGGTCACATATAACGGCAAGACGTATAAATGTTTGCAGCCCCACACCTCCTTGGCAGGATGGGAACCATCCAACGTTCCTGCCTTGTGGCAGCTTCAA",
+      "license": "Public Domain",
+      "source_attribution": "NCBI GenBank MW879740.1 (Bacillus circulans chiA1 chitin-binding domain)",
+      "cds_validation": {
+        "transl_table": 1,
+        "require_start": false,
+        "require_stop": false,
+        "expected_aa_length": 52,
+        "expected_prefix_aa": "TTNPGVSAWQ"
+      }
+    },
+    {
+      "feature_key": "fkbp12_tag",
+      "name": "FKBP12",
+      "feature_type": "CDS",
+      "category": "tag",
+      "family": "fkbp12",
+      "match_mode": "homolog",
+      "min_identity": 0.92,
+      "sequence": "ATGGGAGTGCAGGTGGAAACCATCTCCCCAGGAGACGGGCGCACCTTCCCCAAGCGCGGCCAGACCTGCGTGGTGCACTACACCGGGATGCTTGAAGATGGAAAGAAATTTGATTCCTCCCGGGACAGAAACAAGCCCTTTAAGTTTATGCTAGGCAAGCAGGAGGTGATCCGAGGCTGGGAAGAAGGGGTTGCCCAGATGAGTGTGGGTCAGAGAGCCAAACTGACTATATCTCCAGATTATGCCTATGGTGCCACTGGGCACCCAGGCATCATCCCACCACATGCCACTCTCGTCTTCGATGTGGAGCTTCTAAAACTGGAATGA",
+      "license": "Public Domain",
+      "source_attribution": "NCBI RefSeq NM_000801.5 (Human FKBP1A)",
+      "cds_validation": {
+        "transl_table": 1,
+        "require_start": true,
+        "require_stop": true,
+        "expected_aa_length": 108,
+        "expected_prefix_aa": "MGVQVETISP"
+      }
+    },
+    {
+      "feature_key": "frb_tag",
+      "name": "FRB",
+      "feature_type": "CDS",
+      "category": "tag",
+      "family": "frb",
+      "match_mode": "homolog",
+      "min_identity": 0.92,
+      "sequence": "ATCCTCTGGCATGAGATGTGGCATGAAGGCCTGGAAGAGGCATCTCGTTTGTACTTTGGGGAAAGGAACGTGAAAGGCATGTTTGAGGTGCTGGAGCCCTTGCATGCTATGATGGAACGGGGCCCCCAGACTCTGAAGGAAACATCCTTTAATCAGGCCTATGGTCGAGATTTAATGGAGGCCCAAGAGTGGTGCAGGAAGTACATGAAATCAGGGAATGTCAAGGACCTCACCCAAGCCTGGGACCTCTATTATCATGTGTTCCGACGAATCTCAAAGCAG",
+      "license": "Public Domain",
+      "source_attribution": "NCBI RefSeq NM_004958.4 (Human MTOR FRB domain, aa 2021-2114)",
+      "cds_validation": {
+        "transl_table": 1,
+        "require_start": false,
+        "require_stop": false,
+        "expected_aa_length": 94,
+        "expected_prefix_aa": "ILWHEMWHEG"
+      }
+    },
+    {
+      "feature_key": "igg1_fc_tag",
+      "name": "Human IgG1 Fc",
+      "feature_type": "CDS",
+      "category": "tag",
+      "family": "igg1_fc",
+      "match_mode": "homolog",
+      "min_identity": 0.92,
+      "sequence": "GAGCCCAAATCTTGTGACAAAACTCACACATGCCCACCGTGCCCAGCACCTGAACTCCTGGGGGGACCGTCAGTCTTCCTCTTCCCCCCAAAACCCAAGGACACCCTCATGATCTCCCGGACCCCTGAGGTCACATGCGTGGTGGTGGACGTGAGCCACGAAGACCCTGAGGTCAAGTTCAACTGGTACGTGGACGGCGTGGAGGTGCATAATGCCAAGACAAAGCCGCGGGAGGAGCAGTACAACAGCACGTACCGTGTGGTCAGCGTCCTCACCGTCCTGCACCAGGACTGGCTGAATGGCAAGGAGTACAAGTGCAAGGTCTCCAACAAAGCCCTCCCAGCCCCCATCGAGAAAACCATCTCCAAAGCCAAAGGGCAGCCCCGAGAACCACAGGTGTACACCCTGCCCCCATCCCGGGATGAGCTGACCAAGAACCAGGTCAGCCTGACCTGCCTGGTCAAAGGCTTCTATCCCAGCGACATCGCCGTGGAGTGGGAGAGCAATGGGCAGCCGGAGAACAACTACAAGACCACGCCTCCCGTGCTGGACTCCGACGGCTCCTTCTTCCTCTACAGCAAGCTCACCGTGGACAAGAGCAGGTGGCAGCAGGGGAACGTCTTCTCATGCTCCGTGATGCATGAGGCTCTGCACAACCACTACACGCAGAAGAGCCTCTCCCTGTCTCCGGGTAAA",
+      "license": "Public Domain",
+      "source_attribution": "NCBI GenBank AJ294730.1 (Human IGHG1 hinge-CH2-CH3 Fc region)",
+      "cds_validation": {
+        "transl_table": 1,
+        "require_start": false,
+        "require_stop": false,
+        "expected_aa_length": 232,
+        "expected_prefix_aa": "EPKSCDKTHT"
+      }
+    },
+    {
+      "feature_key": "halotag",
+      "name": "HaloTag",
+      "feature_type": "CDS",
+      "category": "tag",
+      "family": "halotag",
+      "match_mode": "homolog",
+      "min_identity": 0.92,
+      "sequence": "ATGGCAGAAATCGGTACTGGCTTTCCATTCGACCCCCATTATGTGGAAGTCCTGGGCGAGCGCATGCACTACGTCGATGTTGGTCCGCGCGATGGCACCCCTGTGCTGTTCCTGCACGGTAACCCGACCTCCTCCTACGTGTGGCGCAACATCATCCCGCATGTTGCACCGACCCATCGCTGCATTGCTCCAGACCTGATCGGTATGGGCAAATCCGACAAACCAGACCTGGGTTATTTCTTCGACGACCACGTCCGCTTCATGGATGCCTTCATCGAAGCCCTGGGTCTGGAAGAGGTCGTCCTGGTCATTCACGACTGGGGCTCCGCTCTGGGTTTCCACTGGGCCAAGCGCAATCCAGAGCGCGTCAAAGGTATTGCATTTATGGAGTTCATCCGCCCTATCCCGACCTGGGACGAATGGCCAGAATTTGCCCGCGAGACCTTCCAGGCCTTCCGCACCACCGACGTCGGCCGCAAGCTGATCATCGATCAGAACGTTTTTATCGAGGGTACGCTGCCGATGGGTGTCGTCCGCCCGCTGACTGAAGTCGAGATGGACCATTACCGCGAGCCGTTCCTGAATCCTGTTGACCGCGAGCCACTGTGGCGCTTCCCAAACGAGCTGCCAATCGCCGGTGAGCCAGCGAACATCGTCGCGCTGGTCGAAGAATACATGGACTGGCTGCACCAGTCCCCTGTCCCGAAGCTGCTGTTCTGGGGCACCCCAGGCGTTCTGATCCCACCGGCCGAAGCCGCTCGCCTGGCCAAAAGCCTGCCTAACTGCAAGGCTGTGGACATCGGCCCGGGTCTGAATCTGCTGCAAGAAGACAACCCGGACCTGATCGGCAGCGAGATCGCGCGCTGGCTGTCGACGCTCGAGATTTCCGGC",
+      "license": "Public Domain",
+      "source_attribution": "NCBI GenBank EU621374.1 (HaloTag 7 engineered DhaA haloalkane dehalogenase)",
+      "cds_validation": {
+        "transl_table": 1,
+        "require_start": true,
+        "require_stop": false,
+        "expected_aa_length": 297,
+        "expected_prefix_aa": "MAEIGTGFPF"
+      }
+    },
+    {
+      "feature_key": "snap_tag",
+      "name": "SNAP-tag",
+      "feature_type": "CDS",
+      "category": "tag",
+      "family": "mgmt_tag",
+      "match_mode": "homolog",
+      "min_identity": 0.95,
+      "sequence": "ATGGACAAAGACTGCGAAATGAAGCGCACCACCCTGGATAGCCCTCTGGGCAAGCTGGAACTGTCTGGGTGCGAACAGGGCCTGCACCGTATCATCTTCCTGGGCAAAGGAACATCTGCCGCCGACGCCGTGGAAGTGCCTGCCCCAGCCGCCGTGCTGGGCGGACCAGAGCCACTGATGCAGGCCACCGCCTGGCTCAACGCCTACTTTCACCAGCCTGAGGCCATCGAGGAGTTCCCTGTGCCAGCCCTGCACCACCCAGTGTTCCAGCAGGAGAGCTTTACCCGCCAGGTGCTGTGGAAACTGCTGAAAGTGGTGAAGTTCGGAGAGGTCATCAGCTACAGCCACCTCGCTGCCCTCGCCGGCAATCCAGCTGCTACAGCCGCCGTTAAAACCGCCCTGAGCGGAAATCCCGTGCCCATTCTGATCCCCTGCCACCGGGTGGTGCAGGGCGACCTGGACGTGGGAGGCTACGAGGGCGGGCTCGCCGTGAAAGAGTGGCTGCTGGCCCACGAGGGCCACAGACTGGGCAAGCCTGGGCTGGGTTAA",
+      "license": "Public Domain",
+      "source_attribution": "NCBI GenBank KY511554.1 (SNAPf engineered hAGT self-labeling tag)",
+      "cds_validation": {
+        "transl_table": 1,
+        "require_start": true,
+        "require_stop": true,
+        "expected_aa_length": 182,
+        "expected_prefix_aa": "MDKDCEMKRT"
+      }
+    },
+    {
+      "feature_key": "clip_tag",
+      "name": "CLIP-tag",
+      "feature_type": "CDS",
+      "category": "tag",
+      "family": "mgmt_tag",
+      "match_mode": "homolog",
+      "min_identity": 0.95,
+      "sequence": "ATGGATAAGGATTGCGAGATGAAGCGTACAACATTGGATTCCCCGTTGGGAAAGTTGGAGTTGTCCGGATGCGAGCAGGGATTGCACCGCATTATCTTCTTGGGAAAGGGCACCTCCGCTGCTGATGCTGTCGAGGTCCCCGCTCCGGCTGCTGTCTTGGGAGGCCCCGAGCCCTTGATCCAGGCTACGGCTTGGTTGAACGCTTACTTCCACCAGCCCGAGGCTATTGAGGAGTTCCCCGTCCCCGCTTTGCACCACCCCGTCTTCCAGCAGGAGTCCTTCACGCGTCAGGTCTTGTGGAAGTTGCTGAAGGTCGTGAAGTTCGGCGAGGTGATCTCCGAGTCCCACTTGGCTGCCTTGGTGGGAAACCCGGCTGCCACGGCCGCTGTCAACACGGCTTTGGATGGCAACCCCGTCCCGATCTTGATCCCGTGCCACCGTGTGGTCCAGGGAGATTCCGATGTCGGACCCTACCTGGGAGGCCTGGCTGTCAAGGAGTGGTTGTTGGCTCACGAGGGACACCGCTTGGGAAAGCCCGGCTTGGGATGA",
+      "license": "Public Domain",
+      "source_attribution": "NCBI GenBank KY511554.1 (CLIPf engineered hAGT self-labeling tag)",
+      "cds_validation": {
+        "transl_table": 1,
+        "require_start": true,
+        "require_stop": true,
+        "expected_aa_length": 182,
+        "expected_prefix_aa": "MDKDCEMKRT"
+      }
+    },
+    {
+      "feature_key": "spycatcher",
+      "name": "SpyCatcher",
+      "feature_type": "CDS",
+      "category": "tag",
+      "family": "spycatcher",
+      "match_mode": "homolog",
+      "min_identity": 0.92,
+      "sequence": "GCCATGGTTGATACCTTATCAGGTTTATCAAGTGAGCAAGGTCAGTCCGGTGATATGACAATTGAAGAAGATAGTGCTACCCATATTAAATTCTCAAAACGTGATGAGGACGGCAAAGAGTTAGCTGGTGCAACTATGGAGTTGCGTGATTCATCTGGTAAAACTATTAGTACATGGATTTCAGATGGACAAGTGAAAGATTTCTACCTGTATCCAGGAAAATATACATTTGTCGAAACCGCAGCACCAGACGGTTATGAGGTAGCAACTGCTATTACCTTTACAGTTAATGAGCAAGGTCAGGTTACTGTAAATGGCAAAGCAACTAAAGGTGACGCTCATATT",
+      "license": "Public Domain",
+      "source_attribution": "NCBI GenBank JQ478411.1 (SpyCatcher CnaB2 domain, Zakeri et al.)",
+      "cds_validation": {
+        "transl_table": 1,
+        "require_start": false,
+        "require_stop": false,
+        "expected_aa_length": 115,
+        "expected_prefix_aa": "AMVDTLSGLS"
+      }
+    },
+    {
+      "feature_key": "snoopcatcher",
+      "name": "SnoopCatcher",
+      "feature_type": "CDS",
+      "category": "tag",
+      "family": "snoopcatcher",
+      "match_mode": "homolog",
+      "min_identity": 0.92,
+      "sequence": "ATGAAGCCGCTGCGTGGTGCCGTGTTTAGCCTGCAGAAACAGCATCCCGACTATCCCGATATCTATGGCGCGATTGATCAGAATGGGACCTATCAAAATGTGCGTACCGGCGAAGATGGTAAACTGACCTTTAAGAATCTGAGCGATGGCAAATATCGCCTGTTTGAAAATAGCGAACCCGCTGGCTATAAACCGGTGCAGAATAAGCCGATTGTGGCGTTTCAGATTGTGAATGGCGAAGTGCGTGATGTGACCAGCATTGTGCCGCAGGATATTCCGGCTACATATGAATTTACCAACGGTAAACATTATATCACCAATGAACCGATACCGCCGAAA",
+      "license": "Public Domain",
+      "source_attribution": "NCBI GenBank KU500646.1 (SnoopCatcher RrgA D4 domain, Veggiani et al.)",
+      "cds_validation": {
+        "transl_table": 1,
+        "require_start": true,
+        "require_stop": false,
+        "expected_aa_length": 113,
+        "expected_prefix_aa": "MKPLRGAVFS"
+      }
+    },
+    {
+      "feature_key": "apex2",
+      "name": "APEX2",
+      "feature_type": "CDS",
+      "category": "tag",
+      "family": "apex2",
+      "match_mode": "homolog",
+      "min_identity": 0.92,
+      "sequence": "GGAAAGTCCTACCCGACTGTGAGTGCTGATTACCAGGACGCCGTTGAGAAGGCGAAGAAGAAGCTCCGGGGCTTCATCGCTGAGAAGAGATGCGCTCCCCTAATGCTCCGTTTGGCATTCCACTCTGCTGGCACCTTCGACAAGGGCACGAAGACCGGCGGACCCTTCGGAACCATCAAGCACCCTGCCGAACTGGCTCACAGCGCTAACAACGGCCTCGACATCGCTGTTAGGCTCCTGGAGCCACTCAAGGCGGAGTTCCCGATTTTGAGCTACGCCGATTTCTACCAGTTGGCTGGCGTTGTTGCCGTTGAGGTCACGGGCGGACCGAAGGTCCCCTTCCACCCTGGGAGAGAGGACAAGCCGGAGCCGCCACCGGAGGGTCGCTTGCCTGATCCCACCAAGGGCTCTGACCACCTGCGGGATGTGTTCGGCAAAGCGATGGGGCTCACCGACCAAGACATCGTGGCGCTATCTGGGGGTCACACCATCGGGGCTGCACACAAGGAGCGGTCGGGATTTGAGGGACCCTGGACCTCCAACCCGCTTATCTTCGACAACTCGTACTTCACGGAGTTGTTGAGCGGCGAGAAGGAAGGGCTGCTCCAGCTCCCGTCTGACAAGGCACTGTTCTCCGACCCGGTATTCCGCCCTCTCGTGGATAAATACGCAGCGGACGAAGACGCCTTCTTTGCTGATTACGCAGAGGCCCACCAAAAGCTCTCCGAGCTTGGGTTTGCTGACGCA",
+      "license": "Public Domain",
+      "source_attribution": "NCBI GenBank MT232525.1 (Engineered soybean ascorbate peroxidase APEX2)",
+      "cds_validation": {
+        "transl_table": 1,
+        "require_start": false,
+        "require_stop": false,
+        "expected_aa_length": 249,
+        "expected_prefix_aa": "GKSYPTVSAD"
+      }
+    },
+    {
+      "feature_key": "bira_r118g",
+      "name": "BirA* (R118G)",
+      "feature_type": "CDS",
+      "category": "tag",
+      "family": "bira",
+      "match_mode": "homolog",
+      "min_identity": 0.95,
+      "sequence": "ATGAAGGATAACACCGTGCCACTGAAATTGATTGCCCTGTTAGCGAACGGTGAATTTCACTCTGGCGAGCAGTTGGGTGAAACGCTGGGAATGAGCCGGGCGGCTATTAATAAACACATTCAGACACTGCGTGACTGGGGCGTTGATGTCTTTACCGTTCCGGGTAAAGGATACAGCCTGCCTGAGCCTATCCAGTTACTTAATGCTAAACAGATATTGGGTCAGCTGGATGGCGGTAGTGTAGCCGTGCTGCCAGTGATTGACTCCACGAATCAGTACCTTCTTGATCGTATCGGAGAGCTTAAATCGGGCGATGCTTGCATTGCAGAATACCAGCAGGCTGGCCGTGGTGGTCGGGGTCGGAAATGGTTTTCGCCTTTTGGCGCAAACTTATATTTGTCGATGTTCTGGCGTCTGGAACAAGGCCCGGCGGCGGCGATTGGTTTAAGTCTGGTTATCGGTATCGTGATGGCGGAAGTATTACGCAAGCTGGGTGCAGATAAAGTTCGTGTTAAATGGCCTAATGACCTCTATCTGCAGGATCGCAAGCTGGCAGGCATTCTGGTGGAGCTGACTGGCAAAACTGGCGATGCGGCGCAAATAGTCATTGGAGCCGGGATCAACATGGCAATGCGCCGTGTTGAAGAGAGTGTCGTTAATCAGGGGTGGATCACGCTGCAGGAAGCGGGGATCAATCTCGATCGTAATACGTTGGCGGCCATGCTAATACGTGAATTACGTGCTGCGTTGGAACTCTTCGAACAAGAAGGATTGGCACCTTATCTGTCGCGCTGGGAAAAGCTGGATAATTTTATTAATCGCCCAGTGAAACTTATCATTGGTGATAAAGAAATATTTGGCATTTCACGCGGAATAGACAAACAGGGGGCTTTATTACTTGAGCAGGATGGAATAATAAAACCCTGGATGGGCGGTGAAATATCCCTGCGTAGTGCAGAAAAATAA",
+      "license": "Public Domain",
+      "source_attribution": "NCBI RefSeq NC_000913.3 (E. coli K-12 birA with BioID R118G substitution)",
+      "cds_validation": {
+        "transl_table": 11,
+        "require_start": true,
+        "require_stop": true,
+        "expected_aa_length": 321,
+        "expected_prefix_aa": "MKDNTVPLKL"
+      }
+    },
+    {
+      "feature_key": "turboid",
+      "name": "TurboID",
+      "feature_type": "CDS",
+      "category": "tag",
+      "family": "bira",
+      "match_mode": "homolog",
+      "min_identity": 0.95,
+      "sequence": "ATGAAAGACAATACTGTGCCTCTGAAGCTGATCGCTCTCCTGGCTAATGGCGAGTTCCATAGTGGCGAACAGCTGGGAGAAACCCTGGGCATGTCCAGGGCCGCTATCAACAAGCACATTCAGACTCTGCGCGACTGGGGCGTGGACGTGTTCACCGTGCCCGGAAAGGGCTACTCTCTGCCCGAGCCTATCCCGCTGCTGAACGCTAAACAGATTCTGGGACAGCTGGACGGCGGGAGCGTGGCAGTCCTGCCTGTGGTCGACTCCACCAATCAGTACCTGCTGGATCGAATCGGCGAGCTGAAGAGTGGGGATGCTTGCATTGCAGAATATCAGCAGGCAGGGAGAGGAAGCAGAGGGAGGAAATGGTTCTCTCCTTTTGGAGCTAACCTGTACCTGAGTATGTTTTGGCGCCTGAAGCGGGGACCAGCAGCAATCGGCCTGGGCCCGGTCATCGGAATTGTCATGGCAGAAGCGCTGCGAAAGCTGGGAGCAGACAAGGTGCGAGTCAAATGGCCCAATGACCTGTATCTGCAGGATAGAAAGCTGGCAGGCATCCTGGTGGAGCTGGCCGGAATAACAGGCGATGCTGCACAGATCGTCATTGGCGCCGGGATTAACGTGGCTATGAGGCGCGTGGAGGAAAGCGTGGTCAATCAGGGCTGGATCACACTGCAGGAAGCAGGGATTAACCTGGACAGGAATACTCTGGCCGCTACGCTGATCCGAGAGCTGCGGGCAGCCCTGGAACTGTTCGAGCAGGAAGGCCTGGCTCCATATCTGCCACGGTGGGAGAAGCTGGATAACTTCATCAATAGACCCGTGAAGCTGATCATTGGGGACAAAGAGATTTTCGGGATTAGCCGGGGGATTGATAAACAGGGAGCCCTGCTGCTGGAACAGGACGGAGTTATCAAACCCTGGATGGGCGGAGAAATCAGTCTGCGGTCTGCCGAAAAG",
+      "license": "Public Domain",
+      "source_attribution": "NCBI GenBank OQ615333.1 (TurboID engineered BirA proximity biotin ligase)",
+      "cds_validation": {
+        "transl_table": 1,
+        "require_start": true,
+        "require_stop": false,
+        "expected_aa_length": 320,
+        "expected_prefix_aa": "MKDNTVPLKL"
+      }
+    },
+    {
+      "feature_key": "mxe_gyra_intein",
+      "name": "Mxe GyrA intein",
+      "feature_type": "CDS",
+      "category": "tag",
+      "family": "mxe_gyra_intein",
+      "match_mode": "homolog",
+      "min_identity": 0.92,
+      "sequence": "TGCATCACGGGAGATGCGCTGGTTGCCCTACCCGAGGGCGAGTCGGTACGCATCGCCGACATCGTGCCGGGTGCGCGGCCCAACAGTGACAACGCCATCGACCTGAAAGTCCTTGACCGGCATGGCAATCCCGTGCTCGCCGACCGGCTGTTCCACTCCGGCGAGCATCCGGTGTACACGGTGCGTACGGTCGAAGGTCTGCGTGTGACGGGCACCGCGAACCACCCGTTGTTGTGTTTGGTCGACGTCGCCGGGGTGCCGACCCTGCTGTGGAAGCTGATCGACGAAATCAAGCCGGGCGATTACGCGGTGATTCAACGCAGCGCATTCAGCGTCGACTGTGCAGGTTTTGCCCGCGGAAAACCCGAATTTGCGCCCACAACCTACACAGTCGGCGTCCCTGGACTGGTGCGTTTCTTGGAAGCACACCACCGAGACCCGGACGCCCAAGCTATCGCCGACGAGCTGACCGACGGGCGGTTCTACTACGCGAAAGTCGCCAGTGTCACCGACGCCGGCGTGCAGCCGGTGTATAGCCTTCGTGTCGACACGGCAGACCACGCGTTTATCACCAACGGGTTCGTCAGCCACAAC",
+      "license": "Public Domain",
+      "source_attribution": "NCBI GenBank U67876.1 (Mycobacterium xenopi GyrA intein, 198 aa)",
+      "cds_validation": {
+        "transl_table": 1,
+        "require_start": false,
+        "require_stop": false,
+        "expected_aa_length": 198,
+        "expected_prefix_aa": "CITGDALVAL"
+      }
+    },
+    {
+      "feature_key": "npu_dnae_n_intein",
+      "name": "Npu DnaE N-intein",
+      "feature_type": "CDS",
+      "category": "tag",
+      "family": "npu_dnae_intein",
+      "match_mode": "homolog",
+      "min_identity": 0.92,
+      "sequence": "TGTTTAAGCTATGAAACGGAAATATTGACAGTAGAATATGGATTATTACCGATTGGTAAAATTGTAGAAAAGCGCATCGAATGTACTGTTTATAGCGTTGATAATAATGGAAATATTTATACACAACCTGTAGCACAATGGCACGATCGCGGAGAACAAGAGGTGTTTGAGTATTGTTTGGAAGATGGTTCATTGATTCGGGCAACAAAAGACCATAAGTTTATGACTGTTGATGGTCAAATGTTGCCAATTGATGAAATATTTGAACGTGAATTGGATTTGATGCGGGTTGATAATTTGCCGAAT",
+      "license": "Public Domain",
+      "source_attribution": "NCBI RefSeq NC_010628.1 (Nostoc punctiforme PCC 73102 DnaE-N split intein, 102 aa)",
+      "cds_validation": {
+        "transl_table": 1,
+        "require_start": false,
+        "require_stop": false,
+        "expected_aa_length": 102,
+        "expected_prefix_aa": "CLSYETEILT"
+      }
+    },
+    {
+      "feature_key": "npu_dnae_c_intein",
+      "name": "Npu DnaE C-intein",
+      "feature_type": "CDS",
+      "category": "tag",
+      "family": "npu_dnae_intein",
+      "match_mode": "homolog",
+      "min_identity": 0.92,
+      "sequence": "ATGATCAAAATAGCCACACGTAAATATTTAGGCAAACAAAATGTCTATGACATTGGAGTTGAGCGCGACCATAATTTTGCACTCAAAAATGGCTTCATAGCTTCTAAT",
+      "license": "Public Domain",
+      "source_attribution": "NCBI RefSeq NC_010628.1 (Nostoc punctiforme PCC 73102 DnaE-C split intein, 36 aa)",
+      "cds_validation": {
+        "transl_table": 1,
+        "require_start": true,
+        "require_stop": false,
+        "expected_aa_length": 36,
+        "expected_prefix_aa": "MIKIATRKYL"
+      }
+    },
+    {
+      "feature_key": "sce_vma1_intein",
+      "name": "Sce VMA1 intein",
+      "feature_type": "CDS",
+      "category": "tag",
+      "family": "sce_vma1_intein",
+      "match_mode": "homolog",
+      "min_identity": 0.92,
+      "sequence": "TGCTTTGCCAAGGGTACCAATGTTTTAATGGCGGATGGGTCTATTGAATGTATTGAAAACATTGAGGTTGGTAATAAGGTCATGGGTAAAGATGGCAGACCTCGTGAGGTAATTAAATTGCCCAGAGGAAGAGAAACTATGTACAGCGTCGTGCAGAAAAGTCAGCACAGAGCCCACAAAAGTGACTCAAGTCGTGAAGTGCCAGAATTACTCAAGTTTACGTGTAATGCGACCCATGAGTTGGTTGTTAGAACACCTCGTAGTGTCCGCCGTTTGTCTCGTACCATTAAGGGTGTCGAATATTTTGAAGTTATTACTTTTGAGATGGGCCAAAAGAAAGCCCCCGACGGTAGAATTGTTGAGCTTGTCAAGGAAGTTTCAAAGAGCTACCCAATATCTGAGGGGCCTGAGAGAGCCAACGAATTAGTAGAATCCTATAGAAAGGCTTCAAATAAAGCTTATTTTGAGTGGACTATTGAGGCCAGAGATCTTTCTCTGTTGGGTTCCCATGTTCGTAAAGCTACCTACCAGACTTACGCTCCAATTCTTTATGAGAATGACCACTTTTTCGACTACATGCAAAAAAGTAAGTTTCATCTCACCATTGAAGGTCCAAAAGTACTTGCTTATTTACTTGGTTTATGGATTGGTGATGGATTGTCTGACAGGGCAACTTTTTCGGTTGATTCCAGAGATACTTCTTTGATGGAACGTGTTACTGAATATGCTGAAAAGTTGAATTTGTGCGCCGAGTATAAGGACAGAAAAGAACCACAAGTTGCCAAAACTGTTAATTTGTACTCTAAAGTTGTCAGAGGTAATGGTATTCGCAATAATCTTAATACTGAGAATCCATTATGGGACGCTATTGTTGGCTTAGGATTCTTGAAGGACGGTGTCAAAAATATTCCTTCTTTCTTGTCTACGGACAATATCGGTACTCGTGAAACATTTCTTGCTGGTCTAATTGATTCTGATGGCTATGTTACTGATGAGCATGGTATTAAAGCAACAATAAAGACAATTCATACTTCTGTCAGAGATGGTTTGGTTTCCCTTGCTCGTTCTTTAGGCTTAGTAGTCTCGGTTAACGCAGAACCTGCTAAGGTTGACATGAATGGCACCAAACATAAAATTAGTTATGCTATTTATATGTCTGGTGGAGATGTTTTGCTTAACGTTCTTTCGAAGTGTGCCGGCTCTAAAAAATTCAGGCCTGCTCCCGCCGCTGCTTTTGCACGTGAGTGCCGCGGATTTTATTTCGAGTTACAAGAATTGAAGGAAGACGATTATTATGGGATTACTTTATCTGATGATTCTGATCATCAGTTTTTGCTTGCCAACCAGGTTGTCGTCCATAAT",
+      "license": "Public Domain",
+      "source_attribution": "NCBI RefSeq NC_001136.10 (Saccharomyces cerevisiae VMA1 intein, 454 aa)",
+      "cds_validation": {
+        "transl_table": 1,
+        "require_start": false,
+        "require_stop": false,
+        "expected_aa_length": 454,
+        "expected_prefix_aa": "CFAKGTNVLM"
+      }
+    },
+    {
+      "feature_key": "pelb_signal",
+      "name": "PelB signal",
+      "feature_type": "sig_peptide",
+      "category": "tag",
+      "family": "pelb_signal",
+      "match_mode": "homolog",
+      "min_identity": 0.94,
+      "sequence": "ATGAAATACCTATTGCCTACGGCAGCCGCTGGATTGTTATTACTCGCTGCCCAACCAGCGATGGCC",
+      "license": "Public Domain",
+      "source_attribution": "NCBI GenBank M17364.1 (Erwinia carotovora pelB signal peptide, 22 aa)",
+      "cds_validation": null
+    },
+    {
+      "feature_key": "ompa_signal",
+      "name": "OmpA signal",
+      "feature_type": "sig_peptide",
+      "category": "tag",
+      "family": "ompa_signal",
+      "match_mode": "homolog",
+      "min_identity": 0.94,
+      "sequence": "ATGAAAAAGACAGCTATCGCGATTGCAGTGGCACTGGCTGGTTTCGCTACCGTAGCGCAGGCC",
+      "license": "Public Domain",
+      "source_attribution": "NCBI RefSeq NC_000913.3 (E. coli K-12 MG1655 ompA signal peptide, 21 aa)",
+      "cds_validation": null
+    },
+    {
+      "feature_key": "dsba_signal",
+      "name": "DsbA signal",
+      "feature_type": "sig_peptide",
+      "category": "tag",
+      "family": "dsba_signal",
+      "match_mode": "homolog",
+      "min_identity": 0.94,
+      "sequence": "ATGAAAAAGATTTGGCTGGCGCTGGCTGGTTTAGTTTTAGCGTTTAGCGCATCGGCG",
+      "license": "Public Domain",
+      "source_attribution": "NCBI RefSeq NC_000913.3 (E. coli K-12 MG1655 dsbA signal peptide, 19 aa)",
+      "cds_validation": null
+    },
+    {
+      "feature_key": "male_signal",
+      "name": "MalE signal",
+      "feature_type": "sig_peptide",
+      "category": "tag",
+      "family": "male_signal",
+      "match_mode": "homolog",
+      "min_identity": 0.94,
+      "sequence": "ATGAAAATAAAAACAGGTGCACGCATCCTCGCATTATCCGCATTAACGACGATGATGTTTTCCGCCTCGGCTCTCGCC",
+      "license": "Public Domain",
+      "source_attribution": "NCBI RefSeq NC_000913.3 (E. coli K-12 MG1655 malE signal peptide, 26 aa)",
+      "cds_validation": null
+    },
+    {
+      "feature_key": "phoa_signal",
+      "name": "PhoA signal",
+      "feature_type": "sig_peptide",
+      "category": "tag",
+      "family": "phoa_signal",
+      "match_mode": "homolog",
+      "min_identity": 0.94,
+      "sequence": "GTGAAACAAAGCACTATTGCACTGGCACTCTTACCGTTACTGTTTACCCCTGTGACAAAAGCC",
+      "license": "Public Domain",
+      "source_attribution": "NCBI RefSeq NC_000913.3 (E. coli K-12 MG1655 phoA signal peptide, 21 aa)",
+      "cds_validation": null
+    },
+    {
+      "feature_key": "tora_signal",
+      "name": "TorA Tat signal",
+      "feature_type": "sig_peptide",
+      "category": "tag",
+      "family": "tora_signal",
+      "match_mode": "homolog",
+      "min_identity": 0.94,
+      "sequence": "ATGAACAATAACGATCTCTTTCAGGCATCACGTCGGCGTTTTCTGGCACAACTCGGCGGCTTAACCGTCGCCGGGATGCTGGGGCCGTCATTGTTAACGCCGCGACGTGCGACTGCG",
+      "license": "Public Domain",
+      "source_attribution": "NCBI RefSeq NC_000913.3 (E. coli K-12 MG1655 torA Tat signal peptide, 39 aa)",
+      "cds_validation": null
+    },
+    {
+      "feature_key": "igk_leader",
+      "name": "IgK leader",
+      "feature_type": "sig_peptide",
+      "category": "tag",
+      "family": "igk_leader",
+      "match_mode": "homolog",
+      "min_identity": 0.94,
+      "sequence": "ATGGAGACAGACACACTCCTGCTATGGGTGCTGCTGCTCTGGGTTCCAGGTTCCACAGGT",
+      "license": "Public Domain",
+      "source_attribution": "NCBI GenBank K02160.1 (Mouse Ig kappa V-kappa-21B signal peptide, 20 aa)",
+      "cds_validation": null
+    },
+    {
+      "feature_key": "il2_signal",
+      "name": "Human IL-2 signal",
+      "feature_type": "sig_peptide",
+      "category": "tag",
+      "family": "il2_signal",
+      "match_mode": "homolog",
+      "min_identity": 0.94,
+      "sequence": "ATGTACAGGATGCAACTCCTGTCTTGCATTGCACTAAGTCTTGCACTTGTCACAAACAGT",
+      "license": "Public Domain",
+      "source_attribution": "NCBI RefSeq NM_000586.4 (Human IL2 signal peptide, 20 aa)",
+      "cds_validation": null
+    },
+    {
+      "feature_key": "tpa_signal",
+      "name": "Human tPA signal",
+      "feature_type": "sig_peptide",
+      "category": "tag",
+      "family": "tpa_signal",
+      "match_mode": "homolog",
+      "min_identity": 0.94,
+      "sequence": "ATGGATGCAATGAAGAGAGGGCTCTGCTGTGTGCTGCTGCTGTGTGGAGCAGTCTTCGTTTCGCCC",
+      "license": "Public Domain",
+      "source_attribution": "NCBI RefSeq NM_000930.5 (Human PLAT tissue plasminogen activator signal peptide, 22 aa)",
+      "cds_validation": null
+    },
+    {
+      "feature_key": "gp67_signal",
+      "name": "gp67 signal",
+      "feature_type": "sig_peptide",
+      "category": "tag",
+      "family": "gp67_signal",
+      "match_mode": "homolog",
+      "min_identity": 0.94,
+      "sequence": "ATGGTAAGCGCTATTGTTTTATATGTGCTTTTGGCGGCGGCGGCGCATTCTGCCTTTGCG",
+      "license": "Public Domain",
+      "source_attribution": "NCBI RefSeq NC_001623.1 (AcMNPV gp64/gp67 envelope glycoprotein signal peptide, 20 aa)",
+      "cds_validation": null
+    },
+    {
+      "feature_key": "alpha_factor_leader",
+      "name": "Yeast alpha-factor prepro leader",
+      "feature_type": "sig_peptide",
+      "category": "tag",
+      "family": "alpha_factor_leader",
+      "match_mode": "homolog",
+      "min_identity": 0.94,
+      "sequence": "ATGAGATTTCCTTCAATTTTTACTGCAGTTTTATTCGCAGCATCCTCCGCATTAGCTGCTCCAGTCAACACTACAACAGAAGATGAAACGGCACAAATTCCGGCTGAAGCTGTCATCGGTTACTTAGATTTAGAAGGGGATTTCGATGTTGCTGTTTTGCCATTTTCCAACAGCACAAATAACGGGTTATTGTTTATAAATACTACTATTGCCAGCATTGCTGCTAAAGAAGAAGGGGTATCTTTGGATAAAAGA",
+      "license": "Public Domain",
+      "source_attribution": "NCBI RefSeq NM_001184001.1 (S. cerevisiae MFalpha1 pre-pro secretion leader, 85 aa)",
+      "cds_validation": null
+    }
+  ]
+}

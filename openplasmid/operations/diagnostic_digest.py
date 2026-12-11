@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from openplasmid.domain.catalogues import RestrictionCatalogueReader
 from openplasmid.domain.sequence import SequenceRevision
 from openplasmid.operations.restriction import (
+    DEFAULT_RESTRICTION_DIGEST_MODEL,
+    HOST_METHYLATION_DIGEST_MODEL,
     RestrictionScan,
     digestRestriction,
     predictDigestFragmentLengths,
@@ -18,6 +20,10 @@ _DIAGNOSTIC_ENZYMES = (
     "EcoRI", "BamHI", "HindIII", "XhoI", "SalI", "XbaI", "SpeI", "NheI",
     "BglII", "KpnI", "SacI", "SmaI", "EcoRV", "PstI", "NcoI", "NdeI",
     "NotI", "ScaI", "PvuII", "ApaI", "BspHI", "AgeI", "ClaI", "MluI",
+    "SphI", "SacII", "BglI", "DraI", "HpaI", "NruI", "PacI", "PmeI",
+    "SnaBI", "StuI", "AatII", "AflII", "AscI", "AvrII", "BsiWI", "BspEI",
+    "BstBI", "BstZ17I", "EagI", "FseI", "MfeI", "NsiI", "PmlI", "PvuI",
+    "SbfI", "SwaI", "XmaI",
 )
 
 
@@ -37,15 +43,20 @@ class DiagnosticDigestSuggestion:
 
 
 def _fragmentLengths(revision: SequenceRevision, catalogue: RestrictionCatalogueReader, enzymes: tuple[str, ...]) -> tuple[int, ...] | None:
+    digestModel = (
+        HOST_METHYLATION_DIGEST_MODEL
+        if revision.methylation is not None
+        else DEFAULT_RESTRICTION_DIGEST_MODEL
+    )
     try:
-        digest = digestRestriction(revision, catalogue, enzymes)
+        digest = digestRestriction(revision, catalogue, enzymes, digestModel=digestModel)
     except (ValueError, KeyError):
         return None
     if digest.status != "completed" or not digest.cuts or not digest.fragments:
         return None
     if any(frag.revision.topology != "linear" for frag in digest.fragments):
         return None
-    return tuple(sorted((len(frag.referenceSequence) for frag in digest.fragments), reverse=True))
+    return tuple(sorted((frag.forwardLength for frag in digest.fragments), reverse=True))
 
 
 def _scanFragmentLengths(
@@ -55,7 +66,9 @@ def _scanFragmentLengths(
     enzymes: tuple[str, ...],
 ) -> tuple[int, ...] | None:
     if scan is not None and scan.status == "completed":
-        lengths = predictDigestFragmentLengths(scan, enzymes)
+        lengths = predictDigestFragmentLengths(
+            scan, enzymes, metric="forward", respectMethylation=True,
+        )
         return tuple(sorted(lengths, reverse=True)) if lengths is not None else None
     return _fragmentLengths(revision, catalogue, enzymes)
 
@@ -81,10 +94,18 @@ def _scoreDiagnosticPattern(
     else:
         score -= (n - 4) * 5.0
 
-    # Reward well-resolved separation ratios between neighboring bands.
-    for i in range(n - 1):
-        ratio = constructBands[i] / max(1, constructBands[i + 1])
-        if ratio < 1.12:
+    # Reject construct patterns where no neighboring band pair is resolvable (< 1.10x),
+    # and penalize individual crowded doublets while rewarding well-resolved pairs.
+    pairRatios = [
+        constructBands[i] / max(1, constructBands[i + 1])
+        for i in range(n - 1)
+    ]
+    if pairRatios and all(ratio < 1.10 for ratio in pairRatios):
+        return None
+    for ratio in pairRatios:
+        if ratio < 1.10:
+            score -= 18.0
+        elif ratio < 1.12:
             score -= 10.0
         elif ratio >= 1.35:
             score += 4.0
@@ -107,6 +128,12 @@ def _scoreDiagnosticPattern(
         refSorted = sorted(referenceBands)
         conSorted = sorted(constructBands)
         if len(refSorted) == len(conSorted):
+            maxRatio = max(
+                max(a, b) / max(1, min(a, b))
+                for a, b in zip(refSorted, conSorted, strict=True)
+            )
+            if maxRatio < 1.10:
+                return None
             maxDelta = max(abs(a - b) for a, b in zip(refSorted, conSorted, strict=True))
             if maxDelta < 120:
                 score -= 22.0
@@ -125,17 +152,22 @@ def suggestDiagnosticDigests(
     catalogue: RestrictionCatalogueReader,
     *,
     maxSuggestions: int = 3,
+    candidateEnzymes: tuple[str, ...] | None = None,
 ) -> tuple[DiagnosticDigestSuggestion, ...]:
     """Recommend top restriction enzymes that cleanly confirm an assembled construct on agarose gel."""
     if construct.moleculeType != "DNA" or len(construct) < 80:
         return ()
 
+    seenNames: set[str] = set()
     availableNames: list[str] = []
-    for name in _DIAGNOSTIC_ENZYMES:
+    for name in (_DIAGNOSTIC_ENZYMES if candidateEnzymes is None else candidateEnzymes):
         try:
-            availableNames.append(catalogue.get(name).name)
+            canonical = catalogue.get(name).name
         except (KeyError, ValueError):
             continue
+        if canonical not in seenNames:
+            seenNames.add(canonical)
+            availableNames.append(canonical)
     if not availableNames:
         return ()
 
@@ -179,7 +211,7 @@ def suggestDiagnosticDigests(
 
     # Also test top double-digest pairs if we have few strong multi-band single digests.
     if len([c for c in candidates if len(c.constructBandsBp) >= 2]) < maxSuggestions:
-        pairPool = singleCutters[:8]
+        pairPool = singleCutters[:24]
         for i, e1 in enumerate(pairPool):
             for e2 in pairPool[i + 1 :]:
                 conBands = _scanFragmentLengths(conScan, construct, catalogue, (e1, e2))

@@ -1,5 +1,6 @@
 """Align two sequences and map the alignment columns to their source coordinates."""
 
+from bisect import bisect_left
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import astuple, dataclass, replace
@@ -35,7 +36,7 @@ from openplasmid.runtime import isCompiledBundle
 
 
 MAX_ALIGNMENT_CELLS = 64_000_000
-MAX_ALIGNMENT_INPUT_LENGTH = 20_000
+MAX_ALIGNMENT_INPUT_LENGTH = 50_000
 PAIRWISE_ALIGNMENT_TIMEOUT_SECONDS = 30
 ALIGNMENT_ENGINE_VERSION = f"Biopython {BIOPYTHON_VERSION} / first traceback v1"
 PROTEIN_SUBSTITUTION_MATRIX = "BLOSUM62"
@@ -45,6 +46,17 @@ _INLINE_CELLS = 250_000
 _FEATURE_TYPES = frozenset(("gene", "cds", "orf", "rep_origin"))
 _CANCEL_CHECK_COLUMNS = 512
 _SCORE_SCALE = 1000
+_ANCHOR_TRIM = 4
+_ANCHOR_TRIM_MIN_LEN = 16
+_DNA_ANCHOR_KS = (15, 11)
+_PROTEIN_ANCHOR_KS = (6,)
+_MAX_WINDOW_KMER_OCCURRENCES = 8
+_DIAGONAL_BIN_WIDTH = 256
+_CIRCULAR_BIN_WIDTH = 64
+_CIRCULAR_HEAD_BASES = 120
+_CIRCULAR_REFINE_PAD = 512
+_LOCAL_FLANK_BASES = 256
+_FIT_FLANK_PAD = 512
 
 AlignmentMode = Literal["global", "local", "fit"]
 AlignmentFrame = Literal["source", "off", -3, -2, -1, 1, 2, 3]
@@ -74,10 +86,13 @@ class AlignmentSettings:
     mismatchScore: float = -1
     openGapScore: float = -4
     extendGapScore: float = -1
+    circular: bool = False
 
     def __post_init__(self) -> None:
         if self.mode not in ("global", "local", "fit"):
             raise ValueError("Choose global, local or query placement alignment.")
+        if type(self.circular) is not bool:
+            raise ValueError("Circular alignment flag must be a boolean.")
         scores = self.matchScore, self.mismatchScore, self.openGapScore, self.extendGapScore
         if any(
             type(score) not in (int, float) or abs(score) > 1000 or not isfinite(score)
@@ -416,13 +431,14 @@ def _proteinScores() -> substitution_matrices.Array:
     return matrix * _SCORE_SCALE
 
 
-def _biopythonPath(
-    reference: str, query: str, settings: AlignmentSettings, moleculeType: MoleculeType,
-) -> _PathResult:
-    # Integer scaling keeps the C engine's score comparisons exact at this precision.
-    fit = settings.mode == "fit"
+def _configureAligner(
+    mode: AlignmentMode | Literal["global", "local"],
+    settings: AlignmentSettings,
+    moleculeType: MoleculeType,
+) -> PairwiseAligner:
+    """Create a scaled integer PairwiseAligner for exact deterministic comparisons."""
     aligner = PairwiseAligner(
-        mode="global" if fit else settings.mode, epsilon=0.5,
+        mode=mode, epsilon=0.5,
         open_gap_score=round(settings.openGapScore * _SCORE_SCALE),
         extend_gap_score=round(settings.extendGapScore * _SCORE_SCALE),
     )
@@ -431,6 +447,15 @@ def _biopythonPath(
     else:
         aligner.match_score = round(settings.matchScore * _SCORE_SCALE)
         aligner.mismatch_score = round(settings.mismatchScore * _SCORE_SCALE)
+    return aligner
+
+
+def _biopythonPath(
+    reference: str, query: str, settings: AlignmentSettings, moleculeType: MoleculeType,
+) -> _PathResult:
+    # Integer scaling keeps the C engine's score comparisons exact at this precision.
+    fit = settings.mode == "fit"
+    aligner = _configureAligner("global" if fit else settings.mode, settings, moleculeType)
     if fit:
         # Deletions at either query end consume only the reference flanks.
         aligner.end_deletion_score = 0
@@ -452,11 +477,852 @@ def _biopythonPath(
     return score, aligner.algorithm, path
 
 
+def _uniqueKmerAnchors(
+    reference: str,
+    query: str,
+    k: int,
+    moleculeType: MoleculeType,
+    isCanceled: Callable[[], bool] | None = None,
+) -> tuple[tuple[int, int, int, int], ...]:
+    """Return non-overlapping colinear exact anchors from unique shared k-mers."""
+    if len(reference) < k or len(query) < k:
+        return ()
+    refIndex: dict[str, int] = {}
+    for rPos in range(len(reference) - k + 1):
+        if rPos & 8191 == 0:
+            _checkCanceled(isCanceled)
+        kmer = reference[rPos:rPos + k]
+        refIndex[kmer] = -1 if kmer in refIndex else rPos
+    queryIndex: dict[str, int] = {}
+    for qPos in range(len(query) - k + 1):
+        if qPos & 8191 == 0:
+            _checkCanceled(isCanceled)
+        kmer = query[qPos:qPos + k]
+        if refIndex.get(kmer, -1) >= 0:
+            queryIndex[kmer] = -1 if kmer in queryIndex else qPos
+    hits = sorted(
+        (refIndex[kmer], qPos)
+        for kmer, qPos in queryIndex.items()
+        if qPos >= 0
+    )
+    if not hits:
+        return ()
+
+    tailQ: list[int] = []
+    tailHitIndex: list[int] = []
+    parent = [-1] * len(hits)
+    for index, (_, qPos) in enumerate(hits):
+        if index & 8191 == 0:
+            _checkCanceled(isCanceled)
+        pos = bisect_left(tailQ, qPos)
+        if pos == len(tailQ):
+            tailQ.append(qPos)
+            tailHitIndex.append(index)
+        else:
+            tailQ[pos] = qPos
+            tailHitIndex[pos] = index
+        parent[index] = tailHitIndex[pos - 1] if pos > 0 else -1
+
+    chain: list[tuple[int, int]] = []
+    cursor = tailHitIndex[-1]
+    while cursor != -1:
+        chain.append(hits[cursor])
+        cursor = parent[cursor]
+    chain.reverse()
+
+    runs: list[list[int]] = []
+    for rPos, qPos in chain:
+        if not runs:
+            runs.append([rPos, rPos + k, qPos, qPos + k])
+            continue
+        prevRStart, prevREnd, prevQStart, prevQEnd = runs[-1]
+        if rPos - prevRStart == qPos - prevQStart and rPos <= prevREnd:
+            runs[-1][1] = max(prevREnd, rPos + k)
+            runs[-1][3] = max(prevQEnd, qPos + k)
+        elif rPos >= prevREnd and qPos >= prevQEnd:
+            runs.append([rPos, rPos + k, qPos, qPos + k])
+        else:
+            shift = max(prevREnd - rPos, prevQEnd - qPos)
+            newRStart = rPos + shift
+            newQStart = qPos + shift
+            if newRStart < rPos + k and newQStart < qPos + k:
+                runs.append([newRStart, rPos + k, newQStart, qPos + k])
+
+    minAnchorLen = 6 if moleculeType == "protein" else 8
+    anchors: list[tuple[int, int, int, int]] = []
+    for rStart, rEnd, qStart, qEnd in runs:
+        runLen = rEnd - rStart
+        if runLen >= _ANCHOR_TRIM_MIN_LEN:
+            rStart += _ANCHOR_TRIM
+            rEnd -= _ANCHOR_TRIM
+            qStart += _ANCHOR_TRIM
+            qEnd -= _ANCHOR_TRIM
+            runLen -= 2 * _ANCHOR_TRIM
+        if runLen >= minAnchorLen:
+            anchors.append((rStart, rEnd, qStart, qEnd))
+    return tuple(anchors)
+
+
+def _coalescePath(points: list[tuple[int, int]]) -> _Path:
+    """Merge consecutive collinear steps in a monotone traceback path."""
+    if len(points) <= 2:
+        return tuple(points)
+    merged = [points[0]]
+    for point in points[1:]:
+        if point == merged[-1]:
+            continue
+        if len(merged) >= 2:
+            r0, q0 = merged[-2]
+            r1, q1 = merged[-1]
+            r2, q2 = point
+            dr1, dq1 = r1 - r0, q1 - q0
+            dr2, dq2 = r2 - r1, q2 - q1
+            sameDir = (
+                (dr1 == dq1 > 0 and dr2 == dq2 > 0)
+                or (dr1 > 0 and dq1 == 0 and dr2 > 0 and dq2 == 0)
+                or (dr1 == 0 and dq1 > 0 and dr2 == 0 and dq2 > 0)
+            )
+            if sameDir:
+                merged[-1] = point
+                continue
+        merged.append(point)
+    return tuple(merged)
+
+
+def _boundedKmerPositions(
+    sequence: str,
+    k: int,
+    length: int,
+    maxOccurrences: int,
+    *,
+    filterKeys: dict[str, list[int]] | None = None,
+    isCanceled: Callable[[], bool] | None = None,
+) -> dict[str, list[int]]:
+    """Index k-mer start positions occurring at most maxOccurrences times."""
+    positions: dict[str, list[int]] = {}
+    for pos in range(length):
+        if pos & 8191 == 0:
+            _checkCanceled(isCanceled)
+        kmer = sequence[pos:pos + k]
+        if filterKeys is not None and kmer not in filterKeys:
+            continue
+        bucket = positions.get(kmer)
+        if bucket is None:
+            positions[kmer] = [pos]
+        elif len(bucket) <= maxOccurrences:
+            bucket.append(pos)
+    return {
+        kmer: starts
+        for kmer, starts in positions.items()
+        if len(starts) <= maxOccurrences
+    }
+
+
+def _alignGapSegment(
+    reference: str,
+    query: str,
+    gap: tuple[int, int, int, int],
+    settings: AlignmentSettings,
+    moleculeType: MoleculeType,
+    openScaled: int,
+    extendScaled: int,
+    isCanceled: Callable[[], bool] | None,
+) -> tuple[int, str | None, tuple[tuple[int, int], ...]]:
+    """Align one inter-anchor gap and return (scaledScore, algorithm, addedBreakpoints)."""
+    gRStart, gREnd, gQStart, gQEnd = gap
+    _checkCanceled(isCanceled)
+    if gRStart == gREnd:
+        gapLen = gQEnd - gQStart
+        return openScaled + (gapLen - 1) * extendScaled, None, ((gREnd, gQEnd),)
+    if gQStart == gQEnd:
+        gapLen = gREnd - gRStart
+        return openScaled + (gapLen - 1) * extendScaled, None, ((gREnd, gQEnd),)
+    segScore, segAlgo, segPath = _biopythonPath(
+        reference[gRStart:gREnd], query[gQStart:gQEnd], settings, moleculeType,
+    )
+    steps = tuple((gRStart + dr, gQStart + dq) for dr, dq in segPath[1:])
+    return round(segScore * _SCORE_SCALE), segAlgo, steps
+
+
+def _appendAnchoredGap(
+    reference: str,
+    query: str,
+    gap: tuple[int, int, int, int],
+    settings: AlignmentSettings,
+    moleculeType: MoleculeType,
+    openScaled: int,
+    extendScaled: int,
+    pathPoints: list[tuple[int, int]],
+    isCanceled: Callable[[], bool] | None,
+) -> tuple[int, str | None]:
+    """Align one inter-anchor gap and append its path breakpoints."""
+    delta, segAlgo, steps = _alignGapSegment(
+        reference, query, gap, settings, moleculeType, openScaled, extendScaled, isCanceled,
+    )
+    pathPoints.extend(steps)
+    return delta, segAlgo
+
+
+def _anchoredGlobalPath(
+    reference: str,
+    query: str,
+    settings: AlignmentSettings,
+    moleculeType: MoleculeType,
+    isCanceled: Callable[[], bool] | None = None,
+) -> _PathResult | None:
+    """Align large global pairs by chaining unique k-mer anchors and aligning bounded gaps."""
+    kCandidates = _PROTEIN_ANCHOR_KS if moleculeType == "protein" else _DNA_ANCHOR_KS
+    chosenAnchors: tuple[tuple[int, int, int, int], ...] = ()
+    chosenGaps: list[tuple[int, int, int, int]] = []
+    for k in kCandidates:
+        anchors = _uniqueKmerAnchors(reference, query, k, moleculeType, isCanceled)
+        if not anchors:
+            continue
+        gaps: list[tuple[int, int, int, int]] = []
+        prevR, prevQ = 0, 0
+        for rStart, rEnd, qStart, qEnd in anchors:
+            if prevR < rStart or prevQ < qStart:
+                gaps.append((prevR, rStart, prevQ, qStart))
+            prevR, prevQ = rEnd, qEnd
+        if prevR < len(reference) or prevQ < len(query):
+            gaps.append((prevR, len(reference), prevQ, len(query)))
+        gapCells = sum((rEnd - rStart + 1) * (qEnd - qStart + 1) for rStart, rEnd, qStart, qEnd in gaps)
+        if gapCells <= MAX_ALIGNMENT_CELLS:
+            chosenAnchors = anchors
+            chosenGaps = gaps
+            break
+    if not chosenAnchors:
+        return None
+
+    openScaled = round(settings.openGapScore * _SCORE_SCALE)
+    extendScaled = round(settings.extendGapScore * _SCORE_SCALE)
+    matchScaled = round(settings.matchScore * _SCORE_SCALE)
+    proteinMatrix = _proteinScores() if moleculeType == "protein" else None
+
+    totalScaled = 0
+    algorithm = "Gotoh global alignment algorithm"
+    pathPoints: list[tuple[int, int]] = [(0, 0)]
+
+    gapIndex = 0
+    for rStart, rEnd, qStart, qEnd in chosenAnchors:
+        if gapIndex < len(chosenGaps) and (chosenGaps[gapIndex][1], chosenGaps[gapIndex][3]) == (rStart, qStart):
+            delta, segAlgo = _appendAnchoredGap(
+                reference, query, chosenGaps[gapIndex], settings, moleculeType,
+                openScaled, extendScaled, pathPoints, isCanceled,
+            )
+            totalScaled += delta
+            if segAlgo is not None:
+                algorithm = segAlgo
+            gapIndex += 1
+        _checkCanceled(isCanceled)
+        if proteinMatrix is not None:
+            totalScaled += sum(round(float(proteinMatrix[aa, aa])) for aa in reference[rStart:rEnd])
+        else:
+            totalScaled += (rEnd - rStart) * matchScaled
+        pathPoints.append((rEnd, qEnd))
+
+    if gapIndex < len(chosenGaps):
+        delta, segAlgo = _appendAnchoredGap(
+            reference, query, chosenGaps[gapIndex], settings, moleculeType,
+            openScaled, extendScaled, pathPoints, isCanceled,
+        )
+        totalScaled += delta
+        if segAlgo is not None:
+            algorithm = segAlgo
+
+    return totalScaled / _SCORE_SCALE, algorithm, _coalescePath(pathPoints)
+
+
+def _windowedSearchPath(
+    reference: str,
+    query: str,
+    settings: AlignmentSettings,
+    moleculeType: MoleculeType,
+    isCanceled: Callable[[], bool] | None = None,
+) -> _PathResult | None:
+    """Locate bounded candidate reference windows via k-mer diagonal voting for fit/local."""
+    maxWindowLen = MAX_ALIGNMENT_CELLS // (len(query) + 1) - 1
+    if maxWindowLen < 1:
+        return None
+    kCandidates = _PROTEIN_ANCHOR_KS if moleculeType == "protein" else _DNA_ANCHOR_KS
+    pad = max(128, min(512, len(query) // 10))
+    for k in kCandidates:
+        if len(reference) < k or len(query) < k:
+            continue
+        queryPositions = _boundedKmerPositions(
+            query, k, len(query) - k + 1, _MAX_WINDOW_KMER_OCCURRENCES, isCanceled=isCanceled,
+        )
+        if not queryPositions:
+            continue
+        refPositions = _boundedKmerPositions(
+            reference, k, len(reference) - k + 1, _MAX_WINDOW_KMER_OCCURRENCES,
+            filterKeys=queryPositions, isCanceled=isCanceled,
+        )
+
+        # binId -> [count, minR, maxR, minQ, maxQ, minDiag, maxDiag]
+        bins: dict[int, list[int]] = {}
+        for kmer, rList in refPositions.items():
+            qList = queryPositions[kmer]
+            for rPos in rList:
+                for qPos in qList:
+                    diag = rPos - qPos
+                    binId = diag // _DIAGONAL_BIN_WIDTH
+                    stats = bins.get(binId)
+                    if stats is None:
+                        bins[binId] = [1, rPos, rPos, qPos, qPos, diag, diag]
+                    else:
+                        stats[0] += 1
+                        if rPos < stats[1]:
+                            stats[1] = rPos
+                        if rPos > stats[2]:
+                            stats[2] = rPos
+                        if qPos < stats[3]:
+                            stats[3] = qPos
+                        if qPos > stats[4]:
+                            stats[4] = qPos
+                        if diag < stats[5]:
+                            stats[5] = diag
+                        if diag > stats[6]:
+                            stats[6] = diag
+        if not bins:
+            continue
+
+        rankedBins = sorted(bins.items(), key=lambda item: item[1][0], reverse=True)
+        windows: list[tuple[int, int]] = []
+        for binId, _ in rankedBins:
+            merged = list(bins[binId][1:])
+            for neighborId in (binId - 1, binId + 1):
+                neighbor = bins.get(neighborId)
+                if neighbor is None:
+                    continue
+                if neighbor[1] <= merged[1] + len(query) and neighbor[2] + len(query) >= merged[0]:
+                    merged[0] = min(merged[0], neighbor[1])
+                    merged[1] = max(merged[1], neighbor[2])
+                    merged[2] = min(merged[2], neighbor[3])
+                    merged[3] = max(merged[3], neighbor[4])
+                    merged[4] = min(merged[4], neighbor[5])
+                    merged[5] = max(merged[5], neighbor[6])
+            minR, maxR, minQ, maxQ, minDiag, maxDiag = merged
+            if settings.mode == "fit":
+                wStart = max(0, minDiag - pad)
+                wEnd = min(len(reference), maxDiag + len(query) + pad)
+                if wEnd - wStart > maxWindowLen:
+                    tightStart = max(0, minDiag - 32)
+                    tightEnd = min(len(reference), maxDiag + len(query) + 32)
+                    if tightEnd - tightStart > maxWindowLen:
+                        continue
+                    wStart, wEnd = tightStart, tightEnd
+                if wEnd - wStart < max(1, len(query) // 2):
+                    continue
+            else:
+                wStart = max(0, minR - minQ - pad)
+                wEnd = min(len(reference), maxR + (len(query) - maxQ) + pad)
+                if wEnd - wStart > maxWindowLen:
+                    if maxR - minR + k > maxWindowLen:
+                        continue
+                    center = (minR + maxR + k) // 2
+                    wStart = max(0, min(len(reference) - maxWindowLen, center - maxWindowLen // 2))
+                    wEnd = wStart + maxWindowLen
+            if any(not (wEnd <= prevStart or wStart >= prevEnd) for prevStart, prevEnd in windows):
+                continue
+            windows.append((wStart, wEnd))
+            if len(windows) >= 3:
+                break
+
+        bestResult: _PathResult | None = None
+        for wStart, wEnd in windows:
+            _checkCanceled(isCanceled)
+            score, algorithm, path = _biopythonPath(
+                reference[wStart:wEnd], query, settings, moleculeType,
+            )
+            shiftedPath = tuple((r + wStart, q) for r, q in path) if path else ()
+            if bestResult is None or score > bestResult[0]:
+                bestResult = (score, algorithm, shiftedPath)
+        if bestResult is not None:
+            return bestResult
+    return None
+
+
+def _gotohPrefixBest(
+    reference: str,
+    query: str,
+    settings: AlignmentSettings,
+    moleculeType: MoleculeType,
+    proteinMatrix: substitution_matrices.Array | None,
+) -> tuple[int, _Path]:
+    """Find the best-scoring prefix alignment anchored at (0, 0) in _SCORE_SCALE units."""
+    m, n = len(reference), len(query)
+    if m == 0 or n == 0:
+        return 0, ()
+    openScaled = round(settings.openGapScore * _SCORE_SCALE)
+    extendScaled = round(settings.extendGapScore * _SCORE_SCALE)
+    matchScaled = round(settings.matchScore * _SCORE_SCALE)
+    mismatchScaled = round(settings.mismatchScore * _SCORE_SCALE)
+    negInf = -10**15
+
+    matM = [[negInf] * (n + 1) for _ in range(m + 1)]
+    matD = [[negInf] * (n + 1) for _ in range(m + 1)]
+    matI = [[negInf] * (n + 1) for _ in range(m + 1)]
+    matM[0][0] = 0
+    for i in range(1, m + 1):
+        matD[i][0] = openScaled + (i - 1) * extendScaled
+    for j in range(1, n + 1):
+        matI[0][j] = openScaled + (j - 1) * extendScaled
+
+    bestScore = 0
+    bestEnd = (0, 0)
+    for i in range(1, m + 1):
+        rc = reference[i - 1]
+        rowM, prevM = matM[i], matM[i - 1]
+        rowD, prevD = matD[i], matD[i - 1]
+        rowI, prevI = matI[i], matI[i - 1]
+        for j in range(1, n + 1):
+            qc = query[j - 1]
+            dVal = max(prevM[j] + openScaled, prevD[j] + extendScaled, prevI[j] + openScaled)
+            iVal = max(rowM[j - 1] + openScaled, rowI[j - 1] + extendScaled, rowD[j - 1] + openScaled)
+            if proteinMatrix is not None:
+                sub = round(float(proteinMatrix[rc, qc]))
+            else:
+                sub = matchScaled if rc == qc else mismatchScaled
+            mVal = max(prevM[j - 1], prevD[j - 1], prevI[j - 1]) + sub
+            rowD[j] = dVal
+            rowI[j] = iVal
+            rowM[j] = mVal
+            if mVal > bestScore:
+                bestScore = mVal
+                bestEnd = (i, j)
+
+    if bestScore <= 0:
+        return 0, ()
+    i, j = bestEnd
+    state = 0
+    steps = []
+    while i > 0 or j > 0:
+        steps.append((i, j))
+        if state == 0:
+            if proteinMatrix is not None:
+                sub = round(float(proteinMatrix[reference[i - 1], query[j - 1]]))
+            else:
+                sub = matchScaled if reference[i - 1] == query[j - 1] else mismatchScaled
+            prev = matM[i][j] - sub
+            if matM[i - 1][j - 1] == prev:
+                state = 0
+            elif matD[i - 1][j - 1] == prev:
+                state = 1
+            else:
+                state = 2
+            i -= 1
+            j -= 1
+        elif state == 1:
+            if i == 1 and j == 0:
+                i = 0
+                break
+            if matD[i][j] == matD[i - 1][j] + extendScaled:
+                state = 1
+            elif matD[i][j] == matM[i - 1][j] + openScaled:
+                state = 0
+            else:
+                state = 2
+            i -= 1
+        else:
+            if j == 1 and i == 0:
+                j = 0
+                break
+            if matI[i][j] == matI[i][j - 1] + extendScaled:
+                state = 2
+            elif matI[i][j] == matM[i][j - 1] + openScaled:
+                state = 0
+            else:
+                state = 1
+            j -= 1
+    steps.append((0, 0))
+    steps.reverse()
+    return bestScore, tuple(steps)
+
+
+def _fitFlankPath(
+    refSlice: str,
+    qrySlice: str,
+    settings: AlignmentSettings,
+    moleculeType: MoleculeType,
+    *,
+    isLeft: bool,
+) -> tuple[int, str, _Path] | None:
+    """Align a bounded fit flank with free reference deletions on the outer side."""
+    if not qrySlice:
+        return 0, "Gotoh global alignment algorithm", ()
+    openScaled = round(settings.openGapScore * _SCORE_SCALE)
+    extendScaled = round(settings.extendGapScore * _SCORE_SCALE)
+    if not refSlice:
+        scoreScaled = openScaled + (len(qrySlice) - 1) * extendScaled
+        return scoreScaled, "Gotoh global alignment algorithm", ((0, 0), (0, len(qrySlice)))
+    if (len(refSlice) + 1) * (len(qrySlice) + 1) > MAX_ALIGNMENT_CELLS:
+        return None
+    aligner = _configureAligner("global", settings, moleculeType)
+    if isLeft:
+        aligner.left_deletion_score = 0
+    else:
+        aligner.right_deletion_score = 0
+    alignments = aligner.align(refSlice, qrySlice)
+    scoreScaled = round(alignments.score)
+    alignment = next(alignments, None)
+    if alignment is None:
+        return None
+    path = tuple((int(left), int(right)) for left, right in alignment.coordinates.T)
+    if isLeft and len(path) >= 2 and path[1][1] == 0:
+        path = path[1:]
+    elif not isLeft and len(path) >= 2 and path[-2][1] == len(qrySlice):
+        path = path[:-1]
+    return scoreScaled, aligner.algorithm, path
+
+
+def _anchorExactScore(
+    reference: str,
+    anchor: tuple[int, int, int, int],
+    matchScaled: int,
+    proteinMatrix: substitution_matrices.Array | None,
+) -> int:
+    rStart, rEnd, _, _ = anchor
+    if proteinMatrix is not None:
+        return sum(round(float(proteinMatrix[aa, aa])) for aa in reference[rStart:rEnd])
+    return (rEnd - rStart) * matchScaled
+
+
+def _splitAnchorComponents(
+    anchors: tuple[tuple[int, int, int, int], ...],
+) -> list[tuple[tuple[int, int, int, int], ...]]:
+    """Group anchors into components whose internal gaps fit within MAX_ALIGNMENT_CELLS."""
+    components: list[list[tuple[int, int, int, int]]] = [[anchors[0]]]
+    componentCells = 0
+    for anchor in anchors[1:]:
+        prev = components[-1][-1]
+        gapCells = (anchor[0] - prev[1] + 1) * (anchor[2] - prev[3] + 1)
+        if gapCells > MAX_ALIGNMENT_CELLS or componentCells + gapCells > MAX_ALIGNMENT_CELLS:
+            components.append([anchor])
+            componentCells = 0
+        else:
+            components[-1].append(anchor)
+            componentCells += gapCells
+    return [tuple(comp) for comp in components]
+
+
+def _anchoredFitPath(
+    reference: str,
+    query: str,
+    settings: AlignmentSettings,
+    moleculeType: MoleculeType,
+    anchors: tuple[tuple[int, int, int, int], ...],
+    isCanceled: Callable[[], bool] | None,
+) -> _PathResult | None:
+    """Align a large query in fit mode around chained k-mer anchors."""
+    gaps: list[tuple[int, int, int, int]] = []
+    for prev, nxt in pairwise(anchors):
+        if prev[1] < nxt[0] or prev[3] < nxt[2]:
+            gaps.append((prev[1], nxt[0], prev[3], nxt[2]))
+    if any((rE - rS + 1) * (qE - qS + 1) > MAX_ALIGNMENT_CELLS for rS, rE, qS, qE in gaps):
+        return None
+    if sum((rE - rS + 1) * (qE - qS + 1) for rS, rE, qS, qE in gaps) > MAX_ALIGNMENT_CELLS:
+        return None
+
+    firstRStart, _, firstQStart, _ = anchors[0]
+    _, lastREnd, _, lastQEnd = anchors[-1]
+
+    leftPad = max(128, min(_FIT_FLANK_PAD, firstQStart // 4))
+    leftRStart = max(0, firstRStart - firstQStart - leftPad)
+    leftFlank = _fitFlankPath(
+        reference[leftRStart:firstRStart], query[0:firstQStart],
+        settings, moleculeType, isLeft=True,
+    )
+    if leftFlank is None:
+        return None
+
+    remQ = len(query) - lastQEnd
+    rightPad = max(128, min(_FIT_FLANK_PAD, remQ // 4))
+    rightREnd = min(len(reference), lastREnd + remQ + rightPad)
+    rightFlank = _fitFlankPath(
+        reference[lastREnd:rightREnd], query[lastQEnd:],
+        settings, moleculeType, isLeft=False,
+    )
+    if rightFlank is None:
+        return None
+
+    openScaled = round(settings.openGapScore * _SCORE_SCALE)
+    extendScaled = round(settings.extendGapScore * _SCORE_SCALE)
+    matchScaled = round(settings.matchScore * _SCORE_SCALE)
+    proteinMatrix = _proteinScores() if moleculeType == "protein" else None
+
+    leftScaled, algorithm, leftPath = leftFlank
+    rightScaled, rightAlgo, rightPath = rightFlank
+    if leftPath:
+        pathPoints = [(leftRStart + r, q) for r, q in leftPath]
+    else:
+        pathPoints = [(firstRStart, 0)]
+
+    totalScaled = leftScaled
+    globalSettings = replace(settings, mode="global")
+    gapIndex = 0
+    for idx, anchor in enumerate(anchors):
+        if idx > 0 and gapIndex < len(gaps) and (gaps[gapIndex][1], gaps[gapIndex][3]) == (anchor[0], anchor[2]):
+            delta, segAlgo = _appendAnchoredGap(
+                reference, query, gaps[gapIndex], globalSettings, moleculeType,
+                openScaled, extendScaled, pathPoints, isCanceled,
+            )
+            totalScaled += delta
+            if segAlgo is not None:
+                algorithm = segAlgo
+            gapIndex += 1
+        _checkCanceled(isCanceled)
+        totalScaled += _anchorExactScore(reference, anchor, matchScaled, proteinMatrix)
+        pathPoints.append((anchor[1], anchor[3]))
+
+    totalScaled += rightScaled
+    if rightPath:
+        algorithm = rightAlgo
+        for dr, dq in rightPath[1:]:
+            pathPoints.append((lastREnd + dr, lastQEnd + dq))
+
+    finalScore = totalScaled / _SCORE_SCALE
+    if finalScore <= 0:
+        return finalScore, algorithm, ()
+    return finalScore, algorithm, _coalescePath(pathPoints)
+
+
+def _anchoredLocalPath(
+    reference: str,
+    query: str,
+    settings: AlignmentSettings,
+    moleculeType: MoleculeType,
+    anchors: tuple[tuple[int, int, int, int], ...],
+    isCanceled: Callable[[], bool] | None,
+) -> _PathResult | None:
+    """Find the highest-scoring local chain across anchor components and extend tips."""
+    openScaled = round(settings.openGapScore * _SCORE_SCALE)
+    extendScaled = round(settings.extendGapScore * _SCORE_SCALE)
+    matchScaled = round(settings.matchScore * _SCORE_SCALE)
+    proteinMatrix = _proteinScores() if moleculeType == "protein" else None
+    globalSettings = replace(settings, mode="global")
+
+    bestScore = 0
+    bestAlgorithm = "Smith-Waterman local alignment algorithm"
+    bestPath: _Path = ()
+
+    for comp in _splitAnchorComponents(anchors):
+        anchorScores = [
+            _anchorExactScore(reference, anchor, matchScaled, proteinMatrix)
+            for anchor in comp
+        ]
+        gapResults: list[tuple[int, str | None, tuple[tuple[int, int], ...]]] = []
+        for prev, nxt in pairwise(comp):
+            if prev[1] == nxt[0] and prev[3] == nxt[2]:
+                gapResults.append((0, None, ()))
+            else:
+                gapResults.append(_alignGapSegment(
+                    reference, query, (prev[1], nxt[0], prev[3], nxt[2]),
+                    globalSettings, moleculeType, openScaled, extendScaled, isCanceled,
+                ))
+
+        # Kadane's maximum-scoring contiguous sub-chain inside comp.
+        curStart = 0
+        curSum = anchorScores[0]
+        maxSum = curSum
+        maxRange = (0, 0)
+        for idx in range(1, len(comp)):
+            stepSum = curSum + gapResults[idx - 1][0] + anchorScores[idx]
+            if anchorScores[idx] > stepSum:
+                curStart = idx
+                curSum = anchorScores[idx]
+            else:
+                curSum = stepSum
+            if curSum > maxSum:
+                maxSum = curSum
+                maxRange = (curStart, idx)
+
+        startIdx, endIdx = maxRange
+        subAnchors = comp[startIdx:endIdx + 1]
+        firstRStart, _, firstQStart, _ = subAnchors[0]
+        _, lastREnd, _, lastQEnd = subAnchors[-1]
+
+        leftRStart = max(0, firstRStart - _LOCAL_FLANK_BASES)
+        leftQStart = max(0, firstQStart - _LOCAL_FLANK_BASES)
+        leftExtScore, leftExtPath = _gotohPrefixBest(
+            reference[leftRStart:firstRStart][::-1],
+            query[leftQStart:firstQStart][::-1],
+            settings, moleculeType, proteinMatrix,
+        )
+
+        rightREnd = min(len(reference), lastREnd + _LOCAL_FLANK_BASES)
+        rightQEnd = min(len(query), lastQEnd + _LOCAL_FLANK_BASES)
+        rightExtScore, rightExtPath = _gotohPrefixBest(
+            reference[lastREnd:rightREnd],
+            query[lastQEnd:rightQEnd],
+            settings, moleculeType, proteinMatrix,
+        )
+
+        totalScaled = leftExtScore + maxSum + rightExtScore
+        if totalScaled <= bestScore:
+            continue
+
+        pathPoints: list[tuple[int, int]] = []
+        if leftExtPath:
+            for dr, dq in reversed(leftExtPath):
+                pathPoints.append((firstRStart - dr, firstQStart - dq))
+        else:
+            pathPoints.append((firstRStart, firstQStart))
+        pathPoints.append((subAnchors[0][1], subAnchors[0][3]))
+        for idx in range(startIdx + 1, endIdx + 1):
+            pathPoints.extend(gapResults[idx - 1][2])
+            pathPoints.append((comp[idx][1], comp[idx][3]))
+        if rightExtPath:
+            for dr, dq in rightExtPath[1:]:
+                pathPoints.append((lastREnd + dr, lastQEnd + dq))
+
+        bestScore = totalScaled
+        bestPath = _coalescePath(pathPoints)
+
+    return bestScore / _SCORE_SCALE, bestAlgorithm, bestPath
+
+
+def _anchoredFitOrLocalPath(
+    reference: str,
+    query: str,
+    settings: AlignmentSettings,
+    moleculeType: MoleculeType,
+    isCanceled: Callable[[], bool] | None = None,
+) -> _PathResult | None:
+    """Align large pairs in fit or local mode by chaining unique k-mer anchors."""
+    kCandidates = _PROTEIN_ANCHOR_KS if moleculeType == "protein" else _DNA_ANCHOR_KS
+    for k in kCandidates:
+        anchors = _uniqueKmerAnchors(reference, query, k, moleculeType, isCanceled)
+        if not anchors:
+            continue
+        if settings.mode == "fit":
+            result = _anchoredFitPath(reference, query, settings, moleculeType, anchors, isCanceled)
+        else:
+            result = _anchoredLocalPath(reference, query, settings, moleculeType, anchors, isCanceled)
+        if result is not None:
+            return result
+    return None
+
+
+def _computePairwisePath(
+    reference: str,
+    query: str,
+    settings: AlignmentSettings,
+    moleculeType: MoleculeType,
+    isCanceled: Callable[[], bool] | None = None,
+) -> _PathResult:
+    """Compute a pairwise traceback directly or via anchored/windowed decomposition."""
+    _checkInputLength(len(reference))
+    _checkInputLength(len(query))
+    rawCells = (len(reference) + 1) * (len(query) + 1)
+    if rawCells <= MAX_ALIGNMENT_CELLS:
+        return _biopythonPath(reference, query, settings, moleculeType)
+    if settings.mode == "global":
+        anchored = _anchoredGlobalPath(reference, query, settings, moleculeType, isCanceled)
+    elif (len(query) + 128) * (len(query) + 1) <= MAX_ALIGNMENT_CELLS:
+        anchored = _windowedSearchPath(reference, query, settings, moleculeType, isCanceled)
+    else:
+        anchored = _anchoredFitOrLocalPath(reference, query, settings, moleculeType, isCanceled)
+    if anchored is None:
+        raise ValueError(
+            f"This pair exceeds {MAX_ALIGNMENT_CELLS:,} alignment cells. Choose a shorter region."
+        )
+    return anchored
+
+
+def rotateCircularQueryInput(referenceSeq: str, query: AlignmentInput) -> AlignmentInput:
+    """Rotate a whole-record query input to best match referenceSeq's origin."""
+    qLen = len(query)
+    if (
+        qLen < 8
+        or len(referenceSeq) < 8
+        or query.selection.featureId is not None
+        or query.selection.segments != ((0, query.sourceLength),)
+    ):
+        return query
+    qSeq = query.sequence
+    doubled = qSeq + qSeq
+    refHead = referenceSeq[:min(_CIRCULAR_HEAD_BASES, len(referenceSeq))]
+    kCandidates = (6, 4) if query.moleculeType == "protein" else (15, 11, 8, 6)
+
+    topOffsets: list[int] = []
+    for k in kCandidates:
+        if k > min(qLen, len(referenceSeq)):
+            continue
+        qIndex = _boundedKmerPositions(doubled, k, qLen, _MAX_WINDOW_KMER_OCCURRENCES)
+        if not qIndex:
+            continue
+        rIndex = _boundedKmerPositions(
+            referenceSeq, k, len(referenceSeq) - k + 1, _MAX_WINDOW_KMER_OCCURRENCES,
+            filterKeys=qIndex,
+        )
+
+        bins: dict[int, list[int]] = {}
+        for kmer, rList in rIndex.items():
+            dList = qIndex[kmer]
+            for rPos in rList:
+                for dPos in dList:
+                    offset = (dPos - rPos) % qLen
+                    binId = offset // _CIRCULAR_BIN_WIDTH
+                    stats = bins.get(binId)
+                    if stats is None:
+                        bins[binId] = [1, offset]
+                    else:
+                        stats[0] += 1
+        if bins:
+            ranked = sorted(bins.values(), key=lambda item: item[0], reverse=True)
+            topOffsets = [entry[1] for entry in ranked[:2]]
+            break
+
+    fitSettings = AlignmentSettings(mode="fit")
+    bestScore = float("-inf")
+    bestRot = 0
+    if not topOffsets:
+        if qLen <= 2 * _CIRCULAR_REFINE_PAD + len(refHead):
+            score, _, path = _biopythonPath(doubled, refHead, fitSettings, query.moleculeType)
+            if score > 0 and path:
+                bestRot = path[0][0] % qLen
+        else:
+            return query
+    elif qLen <= len(refHead) + 64:
+        score, _, path = _biopythonPath(doubled, refHead, fitSettings, query.moleculeType)
+        if score > 0 and path:
+            bestRot = path[0][0] % qLen
+    else:
+        pad = min(_CIRCULAR_REFINE_PAD, max(32, (qLen - len(refHead)) // 3))
+        for estRot in topOffsets:
+            wStart = (estRot - pad) % qLen
+            windowSeq = doubled[wStart:wStart + 2 * pad + len(refHead)]
+            score, _, path = _biopythonPath(windowSeq, refHead, fitSettings, query.moleculeType)
+            if score > 0 and path and score > bestScore:
+                bestScore = score
+                bestRot = (wStart + path[0][0]) % qLen
+
+    if not 0 < bestRot < qLen:
+        return query
+    if query.strand != -1:
+        segments = ((bestRot, query.sourceLength), (0, bestRot))
+        cut = bestRot
+    else:
+        cut = query.sourceLength - bestRot
+        segments = ((0, cut), (cut, query.sourceLength))
+    rotatedSelection = replace(
+        query.selection,
+        anchor=cut,
+        caret=cut,
+        segments=segments,
+    )
+    return replace(
+        query,
+        sequence=qSeq[bestRot:] + qSeq[:bestRot],
+        selection=rotatedSelection,
+    )
+
+
 def runPairwiseWorkerStdio() -> None:
     """Read one alignment request from stdin and write its traceback to stdout."""
     reference, query, settings, moleculeType = json.load(sys.stdin)
-    pairwiseCellCount(len(reference), len(query))
-    path = _biopythonPath(reference, query, AlignmentSettings(*settings), moleculeType)
+    path = _computePairwisePath(reference, query, AlignmentSettings(*settings), moleculeType)
     json.dump(path, sys.stdout)
 
 
@@ -757,13 +1623,19 @@ def alignPair(
     _checkCanceled(isCanceled)
     if reference.moleculeType != query.moleculeType:
         raise ValueError("Choose a reference and query of the same molecule type.")
-    cells = pairwiseCellCount(len(reference), len(query))
-    if isCanceled is not None and cells > _INLINE_CELLS:
+    _checkInputLength(len(reference))
+    _checkInputLength(len(query))
+    if settings.circular and settings.mode == "global":
+        query = rotateCircularQueryInput(reference.sequence, query)
+    rawCells = (len(reference) + 1) * (len(query) + 1)
+    if isCanceled is not None and rawCells > _INLINE_CELLS:
         path = _cancellablePath(
             reference.sequence, query.sequence, settings, reference.moleculeType, isCanceled,
         )
     else:
-        path = _biopythonPath(reference.sequence, query.sequence, settings, reference.moleculeType)
+        path = _computePairwisePath(
+            reference.sequence, query.sequence, settings, reference.moleculeType, isCanceled,
+        )
     _checkCanceled(isCanceled)
     return _summarize(reference, query, settings, path, isCanceled)
 

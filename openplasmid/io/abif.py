@@ -3,6 +3,7 @@
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from io import BytesIO
+from itertools import pairwise
 from pathlib import Path, PureWindowsPath
 from struct import Struct, error as StructError
 import sys
@@ -113,7 +114,7 @@ def _readIntegers(entry: _Entry, label: str, limit: int) -> np.ndarray:
     return np.frombuffer(entry.checkedData(int(encoding[-1]), limit, label), dtype=encoding)
 
 
-def _readCalls(directory: dict[tuple[bytes, int], _Entry]) -> tuple[str, bytes, tuple[int, ...]]:
+def _readCalls(directory: dict[tuple[bytes, int], _Entry], warnings: list[str]) -> tuple[str, bytes, tuple[int, ...]]:
     # The two base-call sets may differ if the instrument calls were edited.
     # Only pair tags across sets if the other base-call string is absent or identical.
     bases = {}
@@ -125,14 +126,29 @@ def _readCalls(directory: dict[tuple[bytes, int], _Entry]) -> tuple[str, bytes, 
     for number, rawBases in bases.items():
         other = 3 - number
         candidates = (number, other) if bases.get(other, rawBases) == rawBases else (number,)
-        peakTag = next((tag for tag in candidates if (b"PLOC", tag) in directory), None)
+        callCount = len(rawBases)
+        peakTag = next(
+            (
+                tag for tag in candidates
+                if (entry := directory.get((b"PLOC", tag))) is not None and entry.count == callCount
+            ),
+            None,
+        )
         if peakTag is None:
             continue
         try:
             sequence = rawBases.decode("ascii")
         except UnicodeDecodeError as error:
             raise ValueError("ABIF base calls must be ASCII IUPAC DNA letters.") from error
-        peaks = tuple(_readIntegers(directory[b"PLOC", peakTag], f"PLOC{peakTag}", _MAX_BASE_CALLS).tolist())
+        plocEntry = directory[b"PLOC", peakTag]
+        rawPeaks = _readIntegers(plocEntry, f"PLOC{peakTag}", _MAX_BASE_CALLS)
+        if plocEntry.elementType == _SHORT and rawPeaks.size and int(rawPeaks.min()) < 0:
+            rawPeaks = np.frombuffer(
+                plocEntry.checkedData(2, _MAX_BASE_CALLS, f"PLOC{peakTag}"),
+                dtype=">u2",
+            )
+            warnings.append("ABIF peak locations used unsigned 16-bit offsets in a signed SHORT tag (>32,767 scans).")
+        peaks = tuple(rawPeaks.tolist())
         qualities = b""
         for qualityTag in candidates:
             entry = directory.get((b"PCON", qualityTag))
@@ -140,8 +156,10 @@ def _readCalls(directory: dict[tuple[bytes, int], _Entry]) -> tuple[str, bytes, 
                 label = f"PCON{qualityTag}"
                 if entry.elementType not in (_BYTE, _CHAR):
                     raise ValueError(f"ABIF {label} has an unsupported quality element type.")
-                qualities = bytes(entry.checkedData(1, _MAX_BASE_CALLS, label))
-                break
+                data = entry.checkedData(1, _MAX_BASE_CALLS, label)
+                if entry.count == callCount:
+                    qualities = bytes(data)
+                    break
         return sequence, qualities, peaks
     raise ValueError("ABIF peak locations matching the base calls are missing (PLOC2/PLOC1).")
 
@@ -151,10 +169,12 @@ def _readChannels(
 ) -> TraceChannelBuffers:
     orderEntry = directory.get((b"FWO_", 1))
     if orderEntry is None:
-        raise ValueError("ABIF dye channel order is missing (FWO_1).")
-    order = _readText(orderEntry, "FWO_1", 8).upper()
-    if len(order) != 4 or set(order) != set(b"ACGT"):
-        raise ValueError("ABIF dye channel order must contain A, C, G and T exactly once.")
+        order = b"GATC"
+        warnings.append("ABIF dye channel order (FWO_1) is missing; assuming standard GATC order.")
+    else:
+        order = _readText(orderEntry, "FWO_1", 8).upper()
+        if len(order) != 4 or set(order) != set(b"ACGT"):
+            raise ValueError("ABIF dye channel order must contain A, C, G and T exactly once.")
 
     analyzedTags, rawTags = range(9, 13), range(1, 5)
     analyzedCount = sum((b"DATA", number) in directory for number in analyzedTags)
@@ -174,14 +194,38 @@ def _readChannels(
     return TraceChannelBuffers(**channels)
 
 
-def readAbifView(raw: memoryview) -> ChromatogramTrace:
+def _resolveEqualPeaks(
+    peaks: tuple[int, ...], scanCount: int, warnings: list[str],
+) -> tuple[int, ...]:
+    """Advance tied non-decreasing peaks by +1 scan where waveform space allows."""
+    if len(peaks) < 2 or any(not 0 <= peak < scanCount for peak in peaks):
+        return peaks
+    if any(left > right for left, right in pairwise(peaks)):
+        return peaks
+    if not any(left == right for left, right in pairwise(peaks)):
+        return peaks
+    adjusted = [peaks[0]]
+    for peak in peaks[1:]:
+        if peak <= adjusted[-1] and adjusted[-1] + 1 < scanCount:
+            adjusted.append(adjusted[-1] + 1)
+        else:
+            adjusted.append(peak)
+    if not any(left >= right for left, right in pairwise(adjusted)):
+        warnings.append("ABIF peak locations contained tied positions that were advanced by +1 scan.")
+        return tuple(adjusted)
+    return peaks
+
+
+def readAbifView(raw: memoryview, *, allowEqualPeaks: bool = False) -> ChromatogramTrace:
     """Read a bounded ABIF byte view, including when contained in another format."""
     checkCaptureSize(len(raw), MAX_FILE_BYTES)
     directory = _readDirectory(raw)
-    sequence, qualities, peaks = _readCalls(directory)
-    warnings = []
+    warnings: list[str] = []
+    sequence, qualities, peaks = _readCalls(directory, warnings)
     if not qualities:
         warnings.append(_MISSING_QUALITIES)
+    elif len(qualities) >= 2 and max(qualities) <= 1:
+        warnings.append("ABIF per-base quality values contain only 0/1 placeholder bytes and are uncalibrated.")
 
     sampleName = ""
     for key in ((b"SMPL", 1), (b"SpNm", 1)):
@@ -198,20 +242,25 @@ def readAbifView(raw: memoryview) -> ChromatogramTrace:
         sampleName = "Unnamed sample"
         warnings.append("ABIF sample name is missing.")
     channels = _readChannels(directory, warnings)
+    if allowEqualPeaks:
+        peaks = _resolveEqualPeaks(peaks, channels.scanCount, warnings)
     return ChromatogramTrace(sampleName, sequence, qualities, peaks, channels, tuple(warnings))
 
 
-def readAbifBytes(raw: bytes) -> ChromatogramTrace:
+def readAbifBytes(raw: bytes, *, allowEqualPeaks: bool = False) -> ChromatogramTrace:
     """Decode measured calls, peak locations and waveforms from captured ABIF bytes."""
     if type(raw) is not bytes:
         raise TypeError("ABIF input must be immutable bytes.")
-    return readAbifView(memoryview(raw))
+    return readAbifView(memoryview(raw), allowEqualPeaks=allowEqualPeaks)
 
 
-def readAbif(path: str | Path, *, maxBytes: int = MAX_FILE_BYTES) -> ChromatogramTrace:
+def readAbif(path: str | Path, *, maxBytes: int = MAX_FILE_BYTES, allowEqualPeaks: bool = False) -> ChromatogramTrace:
     """Read a regular ABIF file within the caller and format size limits."""
     validateByteLimit(maxBytes)
-    return readAbifBytes(captureBoundedFile(Path(path), min(maxBytes, MAX_FILE_BYTES)))
+    return readAbifBytes(
+        captureBoundedFile(Path(path), min(maxBytes, MAX_FILE_BYTES)),
+        allowEqualPeaks=allowEqualPeaks,
+    )
 
 
 def _channelTags(trace: ChromatogramTrace) -> range:

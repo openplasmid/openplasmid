@@ -2,6 +2,8 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
+import re
 from typing import Literal
 
 from Bio.Data import CodonTable
@@ -13,6 +15,14 @@ from openplasmid.operations.conversion import geneticCodeProblem, reverseComplem
 
 
 StartCodonMode = Literal["atg", "table"]
+_DEFINITE_DNA_BASES = frozenset("ACGT")
+
+
+@lru_cache(maxsize=16)
+def _compiledCodonRegex(tokens: tuple[str, ...]) -> re.Pattern[str]:
+    if tokens and all(len(t) == 3 and t[0] == "T" and "T" not in t[1:] for t in tokens):
+        return re.compile("|".join(tokens))
+    return re.compile("(?=(" + "|".join(tokens) + "))")
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,12 +105,18 @@ def _scoreStartContext(
 def _candidateParts(
     start: int, end: int, length: int, strand: int, lower: int,
 ) -> tuple[SelectionSegment, ...]:
-    parts = ((start, min(end, length)),)
-    if end > length:
-        parts += ((0, end - length),)
+    parts: list[SelectionSegment] = []
+    cursor = start
+    while cursor < end:
+        lapStart = (cursor // length) * length
+        lapEnd = lapStart + length
+        segEnd = min(end, lapEnd)
+        parts.append((cursor - lapStart, segEnd - lapStart))
+        cursor = segEnd
+    result = tuple(parts)
     if strand == -1:
-        parts = tuple((length - stop, length - begin) for begin, stop in parts)
-    return tuple((lower + begin, lower + stop) for begin, stop in parts)
+        result = tuple((length - stop, length - begin) for begin, stop in result)
+    return tuple((lower + begin, lower + stop) for begin, stop in result)
 
 
 def _scanStrand(
@@ -113,38 +129,281 @@ def _scanStrand(
         bases = reverseComplementBases(bases, "DNA")
     length = len(bases)
     isCircular = revision.topology == "circular"
-    scan = bases + bases if isCircular else bases
+    if not isCircular:
+        scan = bases
+        maxStopSpan = length
+    elif length % 3 != 0:
+        scan = bases * 4
+        maxStopSpan = 3 * length
+    else:
+        scan = bases + bases
+        maxStopSpan = length
     stops = frozenset(table.stop_codons)
     allowedStarts = (
         frozenset(("ATG",))
         if options.startCodons == "atg"
         else frozenset(str(codon).upper() for codon in table.start_codons)
     )
+    stopSet = set(stops)
+    validSet = set(table.forward_table) | stopSet
+    startSet = set(allowedStarts)
+    minimumCodingLength = options.minimumAa * 3
+    includeNoStop = options.includeNoStop
+    includeNested = options.includeNested
     selectedHits: dict[tuple[int, int, bool] | tuple[int, bool], tuple[int, int, int, str]] = {}
-    for offset in range(3):
-        end = len(scan) - (len(scan) - offset) % 3
-        hasStop = False
-        hasEndpoint = options.includeNoStop and not isCircular
-        # Walk backwards so each start can use the next stop in constant time.
-        for index, start in enumerate(range(end - 3, offset - 1, -3)):
-            if index % 2048 == 0 and isCanceled():
+    if set(bases) <= _DEFINITE_DNA_BASES and len(scan) >= 3 and options.startCodons == "atg" and not includeNested:
+        stopPattern = _compiledCodonRegex(tuple(sorted(stops)))
+        stopsByFrame: tuple[list[int], list[int], list[int]] = ([], [], [])
+        a0, a1, a2 = stopsByFrame[0].append, stopsByFrame[1].append, stopsByFrame[2].append
+        for match in stopPattern.finditer(scan):
+            pos = match.start()
+            mod = pos % 3
+            if mod == 0:
+                a0(pos)
+            elif mod == 1:
+                a1(pos)
+            else:
+                a2(pos)
+        scanLen = len(scan)
+        scanFind = scan.find
+        for offset in range(3):
+            if isCanceled():
                 raise InterruptedError("ORF search was canceled.")
-            codon = scan[start:start + 3]
-            if codon in stops:
-                end, hasStop, hasEndpoint = start, True, True
-            elif codon not in table.forward_table:
-                hasEndpoint = False
-            elif codon in allowedStarts and start < length and hasEndpoint:
-                codingLength = end - start
-                stopLength = 3 if hasStop else 0
-                if codingLength < options.minimumAa * 3 or codingLength + stopLength > length:
+            frameEnd = scanLen - (scanLen - offset) % 3
+            prevStop = offset - 3
+            for stopPos in stopsByFrame[offset]:
+                if stopPos > frameEnd - 3:
+                    break
+                if stopPos - (prevStop + 3) >= minimumCodingLength:
+                    winLow = max(prevStop + 3, stopPos + 3 - maxStopSpan)
+                    rem = (winLow - offset) % 3
+                    cursor = winLow if rem == 0 else winLow + (3 - rem)
+                    limitHigh = min(length, stopPos)
+                    while cursor < limitHigh:
+                        atg = scanFind("ATG", cursor, limitHigh + 2)
+                        if atg < 0 or atg >= limitHigh:
+                            break
+                        if (atg - offset) % 3 == 0:
+                            codingLength = stopPos - atg
+                            if codingLength >= minimumCodingLength:
+                                stopKey = stopPos % length if isCircular else stopPos
+                                key = (stopKey, True)
+                                previous = selectedHits.get(key)
+                                if (
+                                    previous is None
+                                    or codingLength > previous[1]
+                                    or (codingLength == previous[1] and atg < previous[0])
+                                ):
+                                    selectedHits[key] = atg, codingLength, (offset + 1) * strand, "ATG"
+                            break
+                        cursor = atg + 1
+                prevStop = stopPos
+            if includeNoStop and not isCircular:
+                winLow = max(offset, prevStop + 3)
+                limitHigh = min(length, frameEnd - 2)
+                rem = (winLow - offset) % 3
+                cursor = winLow if rem == 0 else winLow + (3 - rem)
+                while cursor < limitHigh:
+                    atg = scanFind("ATG", cursor, limitHigh + 2)
+                    if atg < 0 or atg >= limitHigh:
+                        break
+                    if (atg - offset) % 3 == 0:
+                        codingLength = frameEnd - atg
+                        if codingLength >= minimumCodingLength and codingLength <= length:
+                            key = (frameEnd, False)
+                            previous = selectedHits.get(key)
+                            if (
+                                previous is None
+                                or codingLength > previous[1]
+                                or (codingLength == previous[1] and atg < previous[0])
+                            ):
+                                selectedHits[key] = atg, codingLength, (offset + 1) * strand, "ATG"
+                        break
+                    cursor = atg + 1
+        if isCircular and includeNoStop and length >= 3:
+            circularCodingLength = (length // 3) * 3
+            if circularCodingLength >= minimumCodingLength:
+                if length % 3 == 0:
+                    for offset in range(3):
+                        fStops = stopsByFrame[offset]
+                        if fStops and fStops[0] < length:
+                            continue
+                        cursor = offset
+                        while cursor < length:
+                            atg = scanFind("ATG", cursor, length + 2)
+                            if atg < 0 or atg >= length:
+                                break
+                            if (atg - offset) % 3 == 0:
+                                key = (-(offset + 1), False)
+                                if key not in selectedHits:
+                                    selectedHits[key] = (
+                                        atg, circularCodingLength, (offset + 1) * strand, "ATG",
+                                    )
+                                break
+                            cursor = atg + 1
+                elif not any(fStops and fStops[0] < length for fStops in stopsByFrame):
+                    atg = scanFind("ATG", 0, length + 2)
+                    if 0 <= atg < length:
+                        key = (-1, False)
+                        if key not in selectedHits:
+                            selectedHits[key] = (
+                                atg, circularCodingLength, ((atg % 3) + 1) * strand, "ATG",
+                            )
+    elif set(bases) <= _DEFINITE_DNA_BASES and len(scan) >= 3:
+        pattern = _compiledCodonRegex(tuple(sorted(stops | allowedStarts)))
+        byFrame: tuple[list[tuple[int, str]], list[tuple[int, str]], list[tuple[int, str]]] = ([], [], [])
+        hasStopInCircle = [False, False, False]
+        for match in pattern.finditer(scan):
+            pos = match.start()
+            codon = match.group(1)
+            frameIdx = pos % 3
+            byFrame[frameIdx].append((pos, codon))
+            if pos < length and codon in stopSet:
+                hasStopInCircle[frameIdx] = True
+        scanLen = len(scan)
+        for offset in range(3):
+            if isCanceled():
+                raise InterruptedError("ORF search was canceled.")
+            end = scanLen - (scanLen - offset) % 3
+            hasStop = False
+            hasEndpoint = includeNoStop and not isCircular
+            for start, codon in reversed(byFrame[offset]):
+                if start > end - 3:
                     continue
-                # Distinct passes through a circular stop refer to the same physical endpoint.
-                stopKey = end % length if isCircular else end
-                key = (start, stopKey, hasStop) if options.includeNested else (stopKey, hasStop)
-                previous = selectedHits.get(key)
-                if previous is None or codingLength > previous[1]:
-                    selectedHits[key] = start, codingLength, (offset + 1) * strand, codon
+                if codon in stopSet:
+                    end, hasStop, hasEndpoint = start, True, True
+                elif start < length and hasEndpoint:
+                    codingLength = end - start
+                    stopLength = 3 if hasStop else 0
+                    limitSpan = maxStopSpan if hasStop else length
+                    if codingLength < minimumCodingLength or codingLength + stopLength > limitSpan:
+                        continue
+                    stopKey = end % length if isCircular else end
+                    key = (start, stopKey, hasStop) if includeNested else (stopKey, hasStop)
+                    previous = selectedHits.get(key)
+                    if (
+                        previous is None
+                        or codingLength > previous[1]
+                        or (codingLength == previous[1] and start < previous[0])
+                    ):
+                        selectedHits[key] = start, codingLength, (offset + 1) * strand, codon
+        if isCircular and includeNoStop and length >= 3:
+            circularCodingLength = (length // 3) * 3
+            if circularCodingLength >= minimumCodingLength:
+                if length % 3 == 0:
+                    for offset in range(3):
+                        if hasStopInCircle[offset]:
+                            continue
+                        for startPos, codon in byFrame[offset]:
+                            if startPos >= length or codon not in startSet:
+                                continue
+                            key = (
+                                (startPos, -1, False)
+                                if includeNested
+                                else (-(offset + 1), False)
+                            )
+                            if key not in selectedHits:
+                                selectedHits[key] = (
+                                    startPos, circularCodingLength, (offset + 1) * strand, codon,
+                                )
+                elif not any(hasStopInCircle):
+                    for frameList in byFrame:
+                        for startPos, codon in frameList:
+                            if startPos >= length or codon not in startSet:
+                                continue
+                            key = (startPos, -1, False) if includeNested else (-1, False)
+                            if key not in selectedHits:
+                                selectedHits[key] = (
+                                    startPos, circularCodingLength, ((startPos % 3) + 1) * strand, codon,
+                                )
+    else:
+        for offset in range(3):
+            if isCanceled():
+                raise InterruptedError("ORF search was canceled.")
+            end = len(scan) - (len(scan) - offset) % 3
+            hasStop = False
+            hasEndpoint = includeNoStop and not isCircular
+            cancelCountdown = 2048
+            # Walk backwards so each start can use the next stop in constant time.
+            for start in range(end - 3, offset - 1, -3):
+                cancelCountdown -= 1
+                if cancelCountdown == 0:
+                    cancelCountdown = 2048
+                    if isCanceled():
+                        raise InterruptedError("ORF search was canceled.")
+                codon = scan[start:start + 3]
+                if codon in stopSet:
+                    end, hasStop, hasEndpoint = start, True, True
+                elif codon not in validSet:
+                    hasEndpoint = False
+                elif codon in startSet and start < length and hasEndpoint:
+                    codingLength = end - start
+                    stopLength = 3 if hasStop else 0
+                    limitSpan = maxStopSpan if hasStop else length
+                    if codingLength < minimumCodingLength or codingLength + stopLength > limitSpan:
+                        continue
+                    # Distinct passes through a circular stop refer to the same physical endpoint.
+                    stopKey = end % length if isCircular else end
+                    key = (start, stopKey, hasStop) if includeNested else (stopKey, hasStop)
+                    previous = selectedHits.get(key)
+                    if (
+                        previous is None
+                        or codingLength > previous[1]
+                        or (codingLength == previous[1] and start < previous[0])
+                    ):
+                        selectedHits[key] = start, codingLength, (offset + 1) * strand, codon
+        if isCircular and includeNoStop and length >= 3:
+            circularCodingLength = (length // 3) * 3
+            if circularCodingLength >= minimumCodingLength:
+                if length % 3 == 0:
+                    for offset in range(3):
+                        if isCanceled():
+                            raise InterruptedError("ORF search was canceled.")
+                        frameClean = True
+                        frameStarts: list[tuple[int, str]] = []
+                        for pos in range(offset, length, 3):
+                            codon = scan[pos:pos + 3]
+                            if codon not in validSet or codon in stopSet:
+                                frameClean = False
+                                break
+                            if codon in startSet:
+                                frameStarts.append((pos, codon))
+                        if frameClean:
+                            for startPos, codon in frameStarts:
+                                key = (
+                                    (startPos, -1, False)
+                                    if includeNested
+                                    else (-(offset + 1), False)
+                                )
+                                if key not in selectedHits:
+                                    selectedHits[key] = (
+                                        startPos, circularCodingLength, (offset + 1) * strand, codon,
+                                    )
+                else:
+                    if isCanceled():
+                        raise InterruptedError("ORF search was canceled.")
+                    cycleClean = True
+                    cycleStarts: list[tuple[int, str]] = []
+                    cancelCountdown = 2048
+                    for pos in range(length):
+                        cancelCountdown -= 1
+                        if cancelCountdown == 0:
+                            cancelCountdown = 2048
+                            if isCanceled():
+                                raise InterruptedError("ORF search was canceled.")
+                        codon = scan[pos:pos + 3]
+                        if codon not in validSet or codon in stopSet:
+                            cycleClean = False
+                            break
+                        if codon in startSet:
+                            cycleStarts.append((pos, codon))
+                    if cycleClean:
+                        for startPos, codon in cycleStarts:
+                            key = (startPos, -1, False) if includeNested else (-1, False)
+                            if key not in selectedHits:
+                                selectedHits[key] = (
+                                    startPos, circularCodingLength, ((startPos % 3) + 1) * strand, codon,
+                                )
     return tuple(
         OrfCandidate(
             _candidateParts(start, start + codingLength + (3 if hasStop else 0), length, strand, lower),

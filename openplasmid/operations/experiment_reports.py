@@ -11,7 +11,7 @@ from openplasmid.domain.cds_annotations import PARTIAL_QUALIFIER
 from openplasmid.domain.coordinates import SelectionSegment
 from openplasmid.domain.geometry import FragmentEnd
 from openplasmid.domain.primers import (
-    PrimerBinding, PrimerEntry, PrimerRevision, isSupportedPrimerModification,
+    PrimerBinding, PrimerRevision, isSupportedPrimerModification,
 )
 from openplasmid.domain.provenance import DeclaredParent, IllustrationAttribution, OutputReference
 from openplasmid.domain.sequence import SequenceRevision
@@ -29,7 +29,7 @@ from openplasmid.operations.history import (
     GibsonPedigree, HistoryNode, RecordedHistory, formatAssemblyRoleLabel, formatFivePrimeStatus,
     formatFragmentEndText, isLinearAssemblyNode, sequenceUnit,
 )
-from openplasmid.operations.pcr import PcrRun, bindingMismatchPositions
+from openplasmid.operations.pcr import PcrRun, bindingMismatchPositions, effectiveRunPrimerSpecs
 from openplasmid.operations.primer_structures import (
     PrimerMeltingEstimate, PrimerStructureResult, assessPrimerStructures, estimateFullPrimerMelting,
     estimatePrimerMelting, structureEngineVersion,
@@ -334,7 +334,11 @@ def _estimateText(estimate: PrimerMeltingEstimate) -> str:
 
 def _primerRows(
     primer: PrimerRevision, role: str, annealing: PrimerMeltingEstimate, full: PrimerMeltingEstimate,
+    *, usesTemplateComplement: bool = False,
 ) -> ReportTable:
+    annealingLabel = (
+        "Annealing Tm · template complement" if usesTemplateComplement else "Annealing Tm · ideal complement"
+    )
     return ReportTable(f"{role} primer", ("Field", "Recorded value"), (
         ("Name", primer.name),
         ("Complete oligo (5′→3′)", _groupBases(primer.sequence)),
@@ -344,7 +348,7 @@ def _primerRows(
         ("5′ phosphate", "Declared" if any(map(isSupportedPrimerModification, primer.modifications)) else "Unspecified"),
         ("Modifications", ", ".join(primer.modifications) or "None declared"),
         ("Oligo GC (resolved composition)", _gc(primer.sequence)),
-        ("Annealing Tm · ideal complement", _estimateText(annealing)),
+        (annealingLabel, _estimateText(annealing)),
         ("Full-length Tm · ideal complement", _estimateText(full)),
     ), (1.2, 2.5), (1,))
 
@@ -456,15 +460,21 @@ def buildPcrReport(
         blocks.append(ReportFigure("Amplicon detail", ampliconSvg(run, selected), caption, maxHeight=325))
 
     blocks.append(ReportCard("Recorded search and thermal settings", details))
-    entries = (
-        PrimerEntry.fromRevision("Forward", run.forwardPrimer), PrimerEntry.fromRevision("Reverse", run.reversePrimer),
+    specs = effectiveRunPrimerSpecs(run)
+    ((fwdEntry, fwdComp), (revEntry, revComp)) = specs
+    entries = (fwdEntry, revEntry)
+    annealing = tuple(
+        estimatePrimerMelting(entry, chemistry, templateComplement=comp)
+        for entry, comp in specs
     )
-    annealing = tuple(estimatePrimerMelting(entry, chemistry) for entry in entries)
     full = tuple(estimateFullPrimerMelting(entry, chemistry) for entry in entries)
     blocks.extend(
-        _primerRows(primer, entry.role, estimate, fullEstimate)
-        for primer, entry, estimate, fullEstimate in zip(
-            (run.forwardPrimer, run.reversePrimer), entries, annealing, full, strict=True,
+        _primerRows(
+            primer, entry.role, estimate, fullEstimate,
+            usesTemplateComplement=comp is not None,
+        )
+        for primer, (entry, comp), estimate, fullEstimate in zip(
+            (run.forwardPrimer, run.reversePrimer), specs, annealing, full, strict=True,
         )
     )
 
@@ -480,7 +490,11 @@ def buildPcrReport(
     if forwardTm is not None and reverseTm is not None:
         delta = abs(forwardTm - reverseTm)
         comparison = " (above 5 °C)" if delta > 5 else ""
-        notes.append(f"Annealing-segment ΔTm {delta:.1f} °C{comparison}. Estimate uses ideal complements.")
+        basis = (
+            "Estimate accounts for template mismatches."
+            if (fwdComp or revComp) else "Estimate uses ideal complements."
+        )
+        notes.append(f"Annealing-segment ΔTm {delta:.1f} °C{comparison}. {basis}")
     else:
         notes.append("A single annealing-segment ΔTm estimate is unavailable.")
     if len(run.products) > 1:

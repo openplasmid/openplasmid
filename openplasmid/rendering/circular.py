@@ -279,7 +279,8 @@ def annularArrowPolygon(
         bodyEnd = startRad + sweep
         tipAngle = None
 
-    steps = max(4, min(64, ceil(abs(bodyEnd - bodyStart) / radians(5.0))))
+    arcPixels = abs(bodyEnd - bodyStart) * max(1.0, midRadius)
+    steps = max(4, min(64, ceil(min(abs(bodyEnd - bodyStart) / radians(5.0), max(4.0, arcPixels / 4.0)))))
     outerPts: list[tuple[float, float]] = []
     innerPts: list[tuple[float, float]] = []
     for index in range(steps + 1):
@@ -406,12 +407,13 @@ def _normalizeArc(start: int, end: int, sequenceLength: int, originRad: float) -
     return startRad, sweepRad
 
 
-def _laneEdges(budget: float, count: int, maxPitch: float) -> list[float]:
+def _laneEdges(budget: float, count: int, maxPitch: float, minPitch: float = 4.0) -> list[float]:
     """Give the longest features a readable first lane, then share the remaining space."""
     if not count:
         return [0.0]
     average = budget / count
-    first = min(maxPitch, average * 2.5, budget - (count - 1) * min(4.0, average))
+    reserve = min(minPitch, average)
+    first = min(maxPitch, average * 2.5, budget - (count - 1) * reserve)
     rest = min(maxPitch, (budget - first) / max(1, count - 1))
     return list(accumulate([first] + [rest] * (count - 1), initial=0.0))
 
@@ -763,18 +765,24 @@ def _resolveCircularTrackBudgets(
     """Pack feature lanes and allocate concentric radial budgets within the ring."""
     outerLanes = _packCircularLanes([item[2] for item in outerEntries])
     innerLanes = _packCircularLanes([item[2] for item in innerEntries])
-    outerTrackCount = max(outerLanes, default=-1) + 1 + int(
-        any(feature.strand != -1 for _, feature in primerEntries)
-    )
-    innerTrackCount = max(innerLanes, default=-1) + 1 + int(
-        any(feature.strand == -1 for _, feature in primerEntries)
-    )
-    # Dense overlaps must fit the radial budget rather than invert inner rings or
-    # push outer tracks beyond the map. Individual labels remain available on zoom.
+    # Dense overlaps must fit the radial budget with a minimum lane pitch floor so
+    # bands and arrowheads remain legible; zooming unpacks overflow lanes smoothly.
     trackGap = min(7.0, backboneRadius * 0.04)
+    minPitch = 3.5 if backboneRadius < 80.0 else 5.5
     maxPitch = min(20.0, backboneRadius * 0.13)
-    outerEdges = _laneEdges(maxRingRadius - backboneRadius - trackGap, outerTrackCount, maxPitch)
-    innerEdges = _laneEdges(backboneRadius - trackGap - 18.0, innerTrackCount, maxPitch)
+    outerBudget = max(minPitch, maxRingRadius - backboneRadius - trackGap)
+    innerCoreFloor = 64.0 if backboneRadius >= 120.0 else 18.0
+    innerBudget = max(minPitch, backboneRadius - trackGap - innerCoreFloor)
+    hasOuterPrimer = any(feature.strand != -1 for _, feature in primerEntries)
+    hasInnerPrimer = any(feature.strand == -1 for _, feature in primerEntries)
+    maxOuterFeatureLanes = max(1, int(outerBudget // minPitch) - int(hasOuterPrimer))
+    maxInnerFeatureLanes = max(1, int(innerBudget // minPitch) - int(hasInnerPrimer))
+    outerLanes = [min(lane, maxOuterFeatureLanes - 1) for lane in outerLanes]
+    innerLanes = [min(lane, maxInnerFeatureLanes - 1) for lane in innerLanes]
+    outerTrackCount = max(outerLanes, default=-1) + 1 + int(hasOuterPrimer)
+    innerTrackCount = max(innerLanes, default=-1) + 1 + int(hasInnerPrimer)
+    outerEdges = _laneEdges(outerBudget, outerTrackCount, maxPitch, minPitch)
+    innerEdges = _laneEdges(innerBudget, innerTrackCount, maxPitch, minPitch)
     tickRingRadius = max(18.0, backboneRadius - trackGap - innerEdges[-1] - 2.0)
     return outerLanes, innerLanes, outerEdges, innerEdges, trackGap, tickRingRadius
 

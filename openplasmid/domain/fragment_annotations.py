@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Sequence
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import groupby, pairwise
 from typing import TYPE_CHECKING
 
@@ -10,9 +10,9 @@ from Bio.SeqFeature import CompoundLocation, SeqFeature, SimpleLocation
 from Bio.SeqRecord import SeqRecord
 
 from openplasmid.domain.cds_annotations import (
-    AnnotationPlacement, CDS_EXCEPTION_MAP, CdsProjection, PARTIAL_QUALIFIER,
-    appendQualifierValues, exactLocalParts, hasSourceMetadata, partialOperations,
-    protectProductException, retireProteinIdentity, shouldReverseUnstrandedJoin,
+    AnnotationPlacement, CDS_ENDS, CDS_EXCEPTION_MAP, CDS_REVIEW, CdsProjection,
+    PARTIAL_QUALIFIER, appendQualifierValues, exactLocalParts, hasSourceMetadata,
+    partialOperations, protectProductException, retireProteinIdentity, shouldReverseUnstrandedJoin,
 )
 from openplasmid.domain.validation import isValidIdentity
 
@@ -23,6 +23,14 @@ if TYPE_CHECKING:
 
 _DIGEST_PARTIAL = "digest"
 _ASSEMBLY_PARTIAL = "assembly"
+_MERGE_IGNORED_QUALIFIERS = frozenset({
+    PARTIAL_QUALIFIER,
+    CDS_ENDS,
+    "codon_start",
+    "translation",
+    "vibegene_retired_protein_id",
+})
+_VALID_CODON_STARTS = frozenset({"1", "2", "3"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -462,17 +470,79 @@ def _mapAssemblyPart(
     return [lowPiece, highPiece] if productStrand == -1 else [highPiece, lowPiece]
 
 
+def _canCoalesceAssemblyPlacements(
+    previous: AnnotationPlacement,
+    current: AnnotationPlacement,
+    previousLocation: SimpleLocation,
+    orientation: int,
+    circularSourceLength: int | None,
+    unverifiedTraversal: bool,
+) -> bool:
+    strand = previousLocation.strand
+    currLoc = current.location
+    if strand not in (1, -1) or currLoc.strand != strand:
+        return False
+    if strand == 1:
+        if int(previousLocation.end) != int(currLoc.start) or int(previousLocation.end) == 0:
+            return False
+    elif int(currLoc.end) != int(previousLocation.start) or int(currLoc.end) == 0:
+        return False
+    sourceDirection = strand * orientation
+    if sourceDirection == 1:
+        if previous.sourceEnd == current.sourceStart:
+            return True
+        return (
+            not unverifiedTraversal
+            and circularSourceLength is not None
+            and previous.sourceEnd == circularSourceLength
+            and current.sourceStart == 0
+        )
+    if current.sourceEnd == previous.sourceStart:
+        return True
+    return (
+        not unverifiedTraversal
+        and circularSourceLength is not None
+        and current.sourceEnd == circularSourceLength
+        and previous.sourceStart == 0
+    )
+
+
+def _coalesceAssemblyJoinLocations(
+    placements: list[AnnotationPlacement],
+    orientation: int,
+    circularSourceLength: int | None,
+    unverifiedTraversal: bool,
+) -> list[SimpleLocation]:
+    coalesced: list[SimpleLocation] = [placements[0].location]
+    lastPlacement = placements[0]
+    for current in placements[1:]:
+        prevLoc = coalesced[-1]
+        if _canCoalesceAssemblyPlacements(
+            lastPlacement, current, prevLoc, orientation, circularSourceLength, unverifiedTraversal,
+        ):
+            strand = int(prevLoc.strand)
+            if strand == 1:
+                coalesced[-1] = SimpleLocation(int(prevLoc.start), int(current.location.end), strand=1)
+            else:
+                coalesced[-1] = SimpleLocation(int(current.location.start), int(prevLoc.end), strand=-1)
+        else:
+            coalesced.append(current.location)
+        lastPlacement = current
+    return coalesced
+
+
 def _projectAssemblyFeature(
     feature: SeqFeature, label: str, geometry: "DuplexGeometry", orientation: int,
     unrotatedOffset: int, originOffset: int, productLength: int, *,
     unverifiedTraversal: bool, preserveCdsEvidence: bool, circular: bool = True,
-) -> tuple[SeqFeature | None, bool, tuple[str, ...]]:
+    circularSourceLength: int | None = None,
+) -> tuple[SeqFeature | None, bool, tuple[str, ...], tuple[AnnotationPlacement, ...]]:
     location = feature.location
     parts = exactLocalParts(location)
     if parts is None:
         return None, False, (
             f"Feature {label!r} has an unsupported location. Inspect it on the source revision.",
-        )
+        ), ()
 
     perPart = [
         _mapAssemblyPart(
@@ -486,7 +556,7 @@ def _projectAssemblyFeature(
         perPart.reverse()
     placements = [item for group in perPart for item in group]
     if not placements:
-        return None, False, ()
+        return None, False, (), ()
 
     retainedLength = sum(len(item.location) for item in placements)
     clipped = retainedLength != sum(map(len, parts))
@@ -509,7 +579,271 @@ def _projectAssemblyFeature(
         warnings.extend(coding.apply(
             child, partial=partial, unverifiedTraversal=unverifiedTraversal, label=label,
         ))
-    return child, partial, tuple(dict.fromkeys(warnings))
+    if operator == "join" and len(locations) > 1:
+        coalesced = _coalesceAssemblyJoinLocations(
+            placements, orientation, circularSourceLength, unverifiedTraversal,
+        )
+        child.location = (
+            coalesced[0] if len(coalesced) == 1 else CompoundLocation(coalesced, operator=operator)
+        )
+    return child, partial, tuple(dict.fromkeys(warnings)), tuple(placements)
+
+
+@dataclass(slots=True)
+class _ProjectedAssemblyEntry:
+    feature: SeqFeature
+    mapping: AssemblyFeatureMapping
+    occurrenceIndex: int
+    geometry: "DuplexGeometry"
+    placements: tuple[AnnotationPlacement, ...]
+    sourceStrand: int | None
+
+
+def _qualifierTexts(value: object) -> list[str]:
+    return [str(item) for item in (value if isinstance(value, (list, tuple)) else [value])]
+
+
+def _compatibleQualifiers(left: dict[str, object], right: dict[str, object]) -> bool:
+    leftFiltered = {k: v for k, v in left.items() if k not in _MERGE_IGNORED_QUALIFIERS}
+    rightFiltered = {k: v for k, v in right.items() if k not in _MERGE_IGNORED_QUALIFIERS}
+    return leftFiltered == rightFiltered
+
+
+def _codonStartPhase(feature: SeqFeature) -> int | None:
+    values = _qualifierTexts(feature.qualifiers.get("codon_start", ["1"]))
+    if len(values) == 1 and values[0] in _VALID_CODON_STARTS:
+        return int(values[0])
+    return None
+
+
+def _canMergeCutSplitPair(
+    left: _ProjectedAssemblyEntry,
+    right: _ProjectedAssemblyEntry,
+    *,
+    occurrenceCount: int,
+    productLength: int,
+    circular: bool,
+) -> bool:
+    if left is right:
+        return False
+    leftPartial = partialOperations(left.feature.qualifiers)
+    rightPartial = partialOperations(right.feature.qualifiers)
+    if _DIGEST_PARTIAL not in leftPartial or _DIGEST_PARTIAL not in rightPartial:
+        return False
+    if _ASSEMBLY_PARTIAL in leftPartial or _ASSEMBLY_PARTIAL in rightPartial:
+        return False
+    if CDS_REVIEW in left.feature.qualifiers or CDS_REVIEW in right.feature.qualifiers:
+        return False
+    if left.feature.type != right.feature.type or left.feature.id != right.feature.id:
+        return False
+    strand = left.feature.location.strand
+    if strand not in (1, -1) or right.feature.location.strand != strand:
+        return False
+    if left.sourceStrand not in (1, -1) or right.sourceStrand not in (1, -1):
+        return False
+    if not _compatibleQualifiers(left.feature.qualifiers, right.feature.qualifiers):
+        return False
+
+    if circular:
+        if occurrenceCount > 1:
+            expectedOcc = (left.occurrenceIndex + (1 if strand == 1 else -1)) % occurrenceCount
+            if right.occurrenceIndex != expectedOcc:
+                return False
+        elif left.occurrenceIndex != 0 or right.occurrenceIndex != 0:
+            return False
+    else:
+        expectedOcc = left.occurrenceIndex + (1 if strand == 1 else -1)
+        if right.occurrenceIndex != expectedOcc:
+            return False
+
+    # Verify both halves touch the physical cut ends of their digested fragments.
+    occLeft = left.geometry.forwardSpan if left.sourceStrand == 1 else left.geometry.reverseSpan
+    leftLast = left.placements[-1]
+    leftTouchedCut = (
+        (leftLast.sourceEnd == occLeft.end) if left.sourceStrand == 1 else (leftLast.sourceStart == occLeft.start)
+    )
+    occRight = right.geometry.forwardSpan if right.sourceStrand == 1 else right.geometry.reverseSpan
+    rightFirst = right.placements[0]
+    rightTouchedCut = (
+        (rightFirst.sourceStart == occRight.start) if right.sourceStrand == 1 else (rightFirst.sourceEnd == occRight.end)
+    )
+    if not (leftTouchedCut and rightTouchedCut):
+        return False
+
+    leftParts = list(left.feature.location.parts)
+    rightParts = list(right.feature.location.parts)
+    if strand == 1:
+        bioEnd = int(leftParts[-1].end)
+        bioStart = int(rightParts[0].start)
+        abuts = bioEnd == bioStart or (circular and bioEnd == productLength and bioStart == 0)
+    else:
+        bioEnd = int(leftParts[-1].start)
+        bioStart = int(rightParts[0].end)
+        abuts = bioEnd == bioStart or (circular and bioEnd == 0 and bioStart == productLength)
+    if not abuts:
+        return False
+
+    if left.feature.type == "CDS":
+        endsL = set(_qualifierTexts(left.feature.qualifiers.get(CDS_ENDS, [])))
+        endsR = set(_qualifierTexts(right.feature.qualifiers.get(CDS_ENDS, [])))
+        if "3prime" not in endsL or "5prime" not in endsR:
+            return False
+        phaseL = _codonStartPhase(left.feature)
+        phaseR = _codonStartPhase(right.feature)
+        if phaseL is None or phaseR is None:
+            return False
+        if phaseR != 1 + (phaseL - 1 - len(left.feature)) % 3:
+            return False
+    return True
+
+
+def _coalesceParts(parts: list[SimpleLocation], strand: int) -> list[SimpleLocation]:
+    if not parts:
+        return []
+    coalesced: list[SimpleLocation] = [
+        SimpleLocation(int(parts[0].start), int(parts[0].end), strand=strand),
+    ]
+    for part in parts[1:]:
+        prev = coalesced[-1]
+        if strand == 1 and int(prev.end) == int(part.start):
+            coalesced[-1] = SimpleLocation(int(prev.start), int(part.end), strand=1)
+        elif strand == -1 and int(prev.start) == int(part.end):
+            coalesced[-1] = SimpleLocation(int(part.start), int(prev.end), strand=-1)
+        else:
+            coalesced.append(SimpleLocation(int(part.start), int(part.end), strand=strand))
+    return coalesced
+
+
+def _mergeCutSplitChain(chain: list[_ProjectedAssemblyEntry]) -> tuple[SeqFeature, AssemblyFeatureMapping]:
+    head = chain[0]
+    tail = chain[-1]
+    strand = int(head.feature.location.strand)
+    allParts = [part for entry in chain for part in entry.feature.location.parts]
+    coalesced = _coalesceParts(allParts, strand)
+    operator = head.feature.location.operator if isinstance(head.feature.location, CompoundLocation) else "join"
+    mergedLocation = coalesced[0] if len(coalesced) == 1 else CompoundLocation(coalesced, operator=operator)
+
+    qualifiers = deepcopy(head.feature.qualifiers)
+    nonDigestPartial = list(dict.fromkeys(
+        op
+        for entry in chain
+        for op in partialOperations(entry.feature.qualifiers)
+        if op != _DIGEST_PARTIAL
+    ))
+    if head.feature.type == "CDS":
+        endsHead = set(_qualifierTexts(head.feature.qualifiers.get(CDS_ENDS, [])))
+        endsTail = set(_qualifierTexts(tail.feature.qualifiers.get(CDS_ENDS, [])))
+        remainingEnds = [
+            endTag
+            for endTag in ("5prime", "3prime")
+            if (endTag == "5prime" and "5prime" in endsHead) or (endTag == "3prime" and "3prime" in endsTail)
+        ]
+        if remainingEnds:
+            qualifiers[CDS_ENDS] = remainingEnds
+            qualifiers[PARTIAL_QUALIFIER] = (
+                list(dict.fromkeys([*nonDigestPartial, _DIGEST_PARTIAL]))
+                if nonDigestPartial
+                else [_DIGEST_PARTIAL]
+            )
+        else:
+            qualifiers.pop(CDS_ENDS, None)
+            if nonDigestPartial:
+                qualifiers[PARTIAL_QUALIFIER] = nonDigestPartial
+            else:
+                qualifiers.pop(PARTIAL_QUALIFIER, None)
+                if "codon_start" not in qualifiers:
+                    qualifiers["codon_start"] = ["1"]
+    else:
+        if nonDigestPartial:
+            qualifiers[PARTIAL_QUALIFIER] = nonDigestPartial
+        else:
+            qualifiers.pop(PARTIAL_QUALIFIER, None)
+
+    partialFlag = bool(qualifiers.get(PARTIAL_QUALIFIER)) or bool(qualifiers.get(CDS_ENDS))
+    mergedFeature = SeqFeature(
+        mergedLocation, type=head.feature.type, id=head.feature.id, qualifiers=qualifiers,
+    )
+    mergedMapping = replace(head.mapping, partial=partialFlag)
+    return mergedFeature, mergedMapping
+
+
+def _rejoinCutSplitEntries(
+    entries: list[_ProjectedAssemblyEntry],
+    *,
+    occurrenceCount: int,
+    productLength: int,
+    circular: bool,
+) -> tuple[list[SeqFeature], list[AssemblyFeatureMapping]]:
+    count = len(entries)
+    if count < 2:
+        return [e.feature for e in entries], [e.mapping for e in entries]
+
+    nextEdge: dict[int, int] = {}
+    prevEdge: dict[int, int] = {}
+    ambiguousPrev: set[int] = set()
+    for i in range(count):
+        candidates = [
+            j
+            for j in range(count)
+            if j != i
+            and _canMergeCutSplitPair(
+                entries[i],
+                entries[j],
+                occurrenceCount=occurrenceCount,
+                productLength=productLength,
+                circular=circular,
+            )
+        ]
+        if len(candidates) == 1:
+            j = candidates[0]
+            if j in prevEdge:
+                ambiguousPrev.add(j)
+            else:
+                nextEdge[i] = j
+                prevEdge[j] = i
+
+    for j in ambiguousPrev:
+        i = prevEdge.pop(j)
+        nextEdge.pop(i, None)
+
+    consumed: set[int] = set()
+    mergedFeatures: list[SeqFeature] = []
+    mergedMappings: list[AssemblyFeatureMapping] = []
+    for idx in range(count):
+        if idx in consumed or idx in prevEdge:
+            continue
+        chainIndices = [idx]
+        consumed.add(idx)
+        cursor = idx
+        while cursor in nextEdge and nextEdge[cursor] not in consumed:
+            nxt = nextEdge[cursor]
+            chainIndices.append(nxt)
+            consumed.add(nxt)
+            cursor = nxt
+        if len(chainIndices) == 1:
+            mergedFeatures.append(entries[idx].feature)
+            mergedMappings.append(entries[idx].mapping)
+        else:
+            feat, mapping = _mergeCutSplitChain([entries[i] for i in chainIndices])
+            mergedFeatures.append(feat)
+            mergedMappings.append(mapping)
+
+    # Handle any closed cycle cleanly by breaking at its lowest index.
+    for idx in range(count):
+        if idx in consumed:
+            continue
+        chainIndices = [idx]
+        consumed.add(idx)
+        cursor = idx
+        while cursor in nextEdge and nextEdge[cursor] not in consumed:
+            nxt = nextEdge[cursor]
+            chainIndices.append(nxt)
+            consumed.add(nxt)
+            cursor = nxt
+        feat, mapping = _mergeCutSplitChain([entries[i] for i in chainIndices])
+        mergedFeatures.append(feat)
+        mergedMappings.append(mapping)
+    return mergedFeatures, mergedMappings
 
 
 def mapAssemblyAnnotations(
@@ -521,6 +855,7 @@ def mapAssemblyAnnotations(
     makeFeatureId: Callable[[str, str, int], str],
     preserveCdsEvidence: bool = True,
     circular: bool = True,
+    rejoinCutSplitFeatures: bool = False,
 ) -> tuple[tuple[AssemblyFeatureMapping, ...], tuple[str, ...]]:
     """Project annotations from ordered circular or linear assembly occurrences onto the product.
 
@@ -529,17 +864,18 @@ def mapAssemblyAnnotations(
     features that cross the rotated origin are represented as ordered compound
     joins without marking them partial. Features clipped at a physical strand
     boundary receive ``vibegene_partial="assembly"`` and retire stale CDS evidence.
+    When ``rejoinCutSplitFeatures`` is enabled, contiguous digest-split halves of
+    the same feature rejoined across an assembly junction are coalesced seamlessly.
     """
     if circular:
         if productLength <= 0 or not 0 <= originOffset < productLength:
             raise ValueError("Assembly annotation projection requires valid circular bounds.")
     elif productLength <= 0 or originOffset != 0:
         raise ValueError("Assembly annotation projection requires valid linear bounds.")
-    outputFeatures: list[SeqFeature] = []
-    mappings: list[AssemblyFeatureMapping] = []
+    projectedEntries: list[_ProjectedAssemblyEntry] = []
     warnings: list[str] = []
     metadataWarned = False
-    for placement in placements:
+    for occIndex, placement in enumerate(placements):
         revision = placement.inputRevision
         geometry = revision.duplexGeometry
         if geometry is None:
@@ -559,23 +895,41 @@ def mapAssemblyAnnotations(
                 if preserveCdsEvidence and revision.outputReference is not None
                 else sourceFeature
             )
-            child, partial, featureWarnings = _projectAssemblyFeature(
+            child, partial, featureWarnings, featurePlacements = _projectAssemblyFeature(
                 original, projection.label, geometry, placement.orientation,
                 placement.unrotatedOffset, originOffset, productLength,
                 unverifiedTraversal=revision.hasUnverifiedFeatureTraversal(projection),
                 preserveCdsEvidence=preserveCdsEvidence,
                 circular=circular,
+                circularSourceLength=len(revision) if revision.topology == "circular" else None,
             )
             warnings.extend(featureWarnings)
             if child is None:
                 continue
-            outputFeatures.append(child)
-            mappings.append(AssemblyFeatureMapping(
+            mapping = AssemblyFeatureMapping(
                 makeFeatureId(placement.occurrenceId, projection.featureId, 0),
                 placement.occurrenceId,
                 revision.revisionId,
                 projection.featureId,
                 partial,
+            )
+            projectedEntries.append(_ProjectedAssemblyEntry(
+                feature=child,
+                mapping=mapping,
+                occurrenceIndex=occIndex,
+                geometry=geometry,
+                placements=featurePlacements,
+                sourceStrand=original.location.strand,
             ))
+    if rejoinCutSplitFeatures:
+        outputFeatures, mappings = _rejoinCutSplitEntries(
+            projectedEntries,
+            occurrenceCount=len(placements),
+            productLength=productLength,
+            circular=circular,
+        )
+    else:
+        outputFeatures = [entry.feature for entry in projectedEntries]
+        mappings = [entry.mapping for entry in projectedEntries]
     output.features = outputFeatures
     return tuple(mappings), tuple(dict.fromkeys(warnings))

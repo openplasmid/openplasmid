@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from hashlib import sha256
 import json
 from uuid import uuid4
@@ -31,9 +32,8 @@ from openplasmid.operations.conversion import (
     GeneticCodePreference,
     geneticCodeProblem,
     translateAllCds,
-    translateCodon,
 )
-from openplasmid.operations.orfs import OrfOptions, scanOrfs
+from openplasmid.operations.orfs import OrfCandidate, OrfOptions, scanOrfs
 from openplasmid.operations.pcr import PcrSettings, previewPrimerBindings
 from openplasmid.operations.search import MAX_SEARCH_HITS, iterExactDnaHits
 
@@ -66,27 +66,79 @@ class OfflineMotifReview:
     truncatedMotifs: tuple[str, ...] = ()
 
 
+_COMPLEMENT_TABLE = str.maketrans("ACGTURYSWKMBDHVN", "TGCAAYRWSMKVHDBN")
+_DEFINITE_DNA_LETTERS = frozenset("ACGT")
+
 # Ordered longest/most-specific first so shorter embedded tags are subsumed cleanly.
-_PEPTIDE_TAGS: tuple[tuple[str, str], ...] = (
-    ("3xFLAG", "DYKDHDGDYKDHDIDYKDDDDK"),
-    ("E2A", "QCTNYALLKLAGDVESNPGP"),
-    ("F2A", "VKQTLNFDLLKLAGDVESNPGP"),
-    ("P2A", "ATNFSLLKQAGDVEENPGP"),
-    ("T2A", "EGRGSLLTCGDVEENPGP"),
-    ("V5", "GKPIPNPLLGLDST"),
-    ("Myc", "EQKLISEEDL"),
-    ("HA", "YPYDVPDYA"),
-    ("8xHis", "HHHHHHHH"),
-    ("6xHis", "HHHHHH"),
-    ("FLAG", "DYKDDDDK"),
-    ("Strep-II", "WSHPQFEK"),
-    ("HRV 3C site", "LEVLFQGP"),
-    ("TEV site", "ENLYFQG"),
-    ("TEV site", "ENLYFQS"),
-    ("SV40 NLS", "PKKKRKV"),
-    ("Thrombin site", "LVPRGS"),
-    ("Sortase A tag", "LPETGG"),
+_PEPTIDE_MOTIF_SPECS: tuple[tuple[str, str, str, str], ...] = (
+    ("SBP-tag", "MDEKTTGWRGGHVVEGLAGELEQLRARLEHHPQGQREP", "misc_feature", "any"),
+    ("3xHA", "YPYDVPDYAGYPYDVPDYAGSYPYDVPDYA", "misc_feature", "any"),
+    ("Twin-Strep-tag", "SAWSHPQFEKGGGSGGGSGGSAWSHPQFEK", "misc_feature", "any"),
+    ("Twin-Strep-tag", "WSHPQFEKGGGSGGGSGGSAWSHPQFEK", "misc_feature", "any"),
+    ("3xHA", "YPYDVPDYAYPYDVPDYAYPYDVPDYA", "misc_feature", "any"),
+    ("CBP-tag", "KRRWKKNFIAVSAANRFKKISSSGAL", "misc_feature", "any"),
+    ("F2A", "GSGVKQTLNFDLLKLAGDVESNPGP", "misc_feature", "any"),
+    ("3xFLAG", "DYKDDDDKDYKDDDDKDYKDDDDK", "misc_feature", "any"),
+    ("E2A", "GSGQCTNYALLKLAGDVESNPGP", "misc_feature", "any"),
+    ("tPA signal", "MDAMKRGLCCVLLLCGAVFVSPS", "sig_peptide", "nterm"),
+    ("3xFLAG", "DYKDHDGDYKDHDIDYKDDDDK", "misc_feature", "any"),
+    ("F2A", "VKQTLNFDLLKLAGDVESNPGP", "misc_feature", "any"),
+    ("P2A", "GSGATNFSLLKQAGDVEENPGP", "misc_feature", "any"),
+    ("PelB signal", "MKYLLPTAAAGLLLLAAQPAMA", "sig_peptide", "nterm"),
+    ("IgK leader", "METDTLLLWVLLLWVPGSTGD", "sig_peptide", "nterm"),
+    ("OmpA signal", "MKKTAIAIAVALAGFATVAQA", "sig_peptide", "nterm"),
+    ("T2A", "GSGEGRGSLLTCGDVEENPGP", "misc_feature", "any"),
+    ("E2A", "QCTNYALLKLAGDVESNPGP", "misc_feature", "any"),
+    ("IL-2 signal", "MYRMQLLSCIALSLALVTNS", "sig_peptide", "nterm"),
+    ("gp67 signal", "MVSAIVLYVLLAAAAHSAFA", "sig_peptide", "nterm"),
+    ("DsbA signal", "MKKIWLALAGLVLAFSASA", "sig_peptide", "nterm"),
+    ("P2A", "ATNFSLLKQAGDVEENPGP", "misc_feature", "any"),
+    ("T2A", "EGRGSLLTCGDVEENPGP", "misc_feature", "any"),
+    ("Nucleoplasmin bipartite NLS", "KRPAATKKAGQAKKKK", "misc_feature", "any"),
+    ("SpyTag003", "RGVPHIVMVDAYKRYK", "misc_feature", "any"),
+    ("AviTag", "GLNDIFEAQKIEWHE", "misc_feature", "any"),
+    ("S-tag", "KETAAAKFERQHMDS", "misc_feature", "any"),
+    ("KRAS4B CAAX", "KKKKKKSKTKCVIM", "misc_feature", "cterm"),
+    ("OLLAS", "SGFANELGPRLMGK", "misc_feature", "any"),
+    ("V5", "GKPIPNPLLGLDST", "misc_feature", "any"),
+    ("ALFA-tag", "SRLEEELRRRLTE", "misc_feature", "any"),
+    ("E-tag", "GAPVPYPDPLEPR", "misc_feature", "any"),
+    ("SpyTag", "AHIVMVDAYKPTK", "misc_feature", "any"),
+    ("Spot-tag", "PDRVRAVSHWSS", "misc_feature", "any"),
+    ("HiBiT", "VSGWRLFKKIS", "misc_feature", "any"),
+    ("10xHis", "HHHHHHHHHH", "misc_feature", "any"),
+    ("Myc", "EQKLISEEDL", "misc_feature", "any"),
+    ("HA", "YPYDVPDYA", "misc_feature", "any"),
+    ("HIV-1 Rev NES", "LPPLERLTL", "misc_feature", "any"),
+    ("c-Myc NLS", "PAAKRVKLD", "misc_feature", "any"),
+    ("8xHis", "HHHHHHHH", "misc_feature", "any"),
+    ("FLAG", "DYKDDDDK", "misc_feature", "any"),
+    ("HRV 3C site", "LEVLFQGP", "misc_feature", "any"),
+    ("Strep-II", "WSHPQFEK", "misc_feature", "any"),
+    ("SV40 NLS", "PKKKRKV", "misc_feature", "any"),
+    ("TEV site", "ENLYFQA", "misc_feature", "any"),
+    ("TEV site", "ENLYFQG", "misc_feature", "any"),
+    ("TEV site", "ENLYFQM", "misc_feature", "any"),
+    ("TEV site", "ENLYFQS", "misc_feature", "any"),
+    ("6xHis", "HHHHHH", "misc_feature", "any"),
+    ("Factor Xa site", "LGIEGR", "misc_feature", "any"),
+    ("Sortase A tag", "LPETGG", "misc_feature", "any"),
+    ("Thrombin site", "LVPRGS", "misc_feature", "any"),
+    ("Enterokinase site", "DDDDK", "misc_feature", "any"),
+    ("Factor Xa site", "IEGRG", "misc_feature", "any"),
+    ("Factor Xa site", "IEGR", "misc_feature", "factor_xa"),
+    ("HDEL", "HDEL", "misc_feature", "cterm"),
+    ("KDEL", "KDEL", "misc_feature", "cterm"),
 )
+
+_PEPTIDE_TAGS: tuple[tuple[str, str], ...] = tuple(
+    (label, peptide) for label, peptide, _ftype, _rule in _PEPTIDE_MOTIF_SPECS
+)
+
+_PEPTIDE_MOTIF_RULES: dict[tuple[str, str], tuple[str, str]] = {
+    (label, peptide): (ftype, rule)
+    for label, peptide, ftype, rule in _PEPTIDE_MOTIF_SPECS
+}
 
 _DNA_MOTIFS: tuple[tuple[str, str, str, tuple[tuple[str, tuple[str, ...]], ...]], ...] = (
     ("loxP", "ATAACTTCGTATAGCATACATTATACGAAGTTAT", "misc_recomb", ()),
@@ -165,25 +217,84 @@ def _existingAnnotationContext(
     return sameLocus, tuple(dict.fromkeys(overlaps))
 
 
+def _mapOrfSliceToParts(
+    parts: tuple[SelectionSegment, ...],
+    strand: int,
+    ntStart: int,
+    ntEnd: int,
+) -> tuple[SelectionSegment, ...]:
+    """Map coding-order nucleotide range [ntStart, ntEnd) onto physical SelectionSegments lazily."""
+    mapped: list[SelectionSegment] = []
+    cursor = 0
+    for partStart, partEnd in parts:
+        partLen = partEnd - partStart
+        segEnd = cursor + partLen
+        ovStart = max(ntStart, cursor)
+        ovEnd = min(ntEnd, segEnd)
+        if ovStart < ovEnd:
+            localStart = ovStart - cursor
+            localEnd = ovEnd - cursor
+            if strand == 1:
+                mapped.append((partStart + localStart, partStart + localEnd))
+            else:
+                mapped.append((partEnd - localEnd, partEnd - localStart))
+        cursor = segEnd
+    return tuple(mapped)
+
+
+def _passesPeptidePositionRule(
+    positionRule: str,
+    foundAt: int,
+    matchEnd: int,
+    proteinCodingLen: int,
+    streamIntervals: Sequence[tuple[int, int]],
+) -> bool:
+    if positionRule == "any":
+        return True
+    if positionRule == "nterm":
+        return foundAt <= 5
+    if positionRule == "cterm":
+        return matchEnd == proteinCodingLen
+    if positionRule == "factor_xa":
+        if foundAt <= 35:
+            return True
+        return any(max(0, tStart - matchEnd, foundAt - tEnd) <= 35 for tStart, tEnd in streamIntervals)
+    return True
+
+
 def _scanTagInStream(
     revision: SequenceRevision,
     tagLabel: str,
     peptide: str,
     protein: str,
-    codons: Sequence[CodonPlacement],
+    proteinCodingLen: int,
+    codons: Sequence[CodonPlacement] | None,
+    orfParts: tuple[SelectionSegment, ...] | None,
     strand: int,
     sourceName: str,
     hits: list[OfflineMotifHit],
     seenKeys: set[tuple[tuple[SelectionSegment, ...], int, str]],
     coveredByLongerTag: dict[int, list[set[int]]],
+    streamIntervals: list[tuple[int, int]],
 ) -> None:
+    featureType, positionRule = _PEPTIDE_MOTIF_RULES.get((tagLabel, peptide), ("misc_feature", "any"))
+    peptideLen = len(peptide)
     startIdx = 0
     while (foundAt := protein.find(peptide, startIdx)) != -1:
         startIdx = foundAt + 1
-        matchedCodons = codons[foundAt:foundAt + len(peptide)]
-        parts = _codonsToParts(matchedCodons, strand)
+        matchEnd = foundAt + peptideLen
+        if not _passesPeptidePositionRule(positionRule, foundAt, matchEnd, proteinCodingLen, streamIntervals):
+            continue
+        if codons is not None:
+            parts = _codonsToParts(codons[foundAt:matchEnd], strand)
+        elif orfParts is not None:
+            parts = _mapOrfSliceToParts(orfParts, strand, foundAt * 3, matchEnd * 3)
+        else:
+            continue
         if not parts or not revision.containsStrandParts(parts, strand):
             continue
+        if peptideLen > 4:
+            streamIntervals.append((foundAt, matchEnd))
         key = (parts, strand, tagLabel)
         if key in seenKeys:
             continue
@@ -195,9 +306,9 @@ def _scanTagInStream(
         coveredByLongerTag.setdefault(strand, []).append(baseSet)
         already, overlaps = _existingAnnotationContext(revision, parts, strand, tagLabel)
         hits.append(OfflineMotifHit(
-            hitId=_hitId(tagLabel, "misc_feature", "peptide_tag", parts, strand),
+            hitId=_hitId(tagLabel, featureType, "peptide_tag", parts, strand),
             label=tagLabel,
-            featureType="misc_feature",
+            featureType=featureType,
             category="peptide_tag",
             parts=parts,
             strand=strand,
@@ -218,33 +329,47 @@ def _scanCodingStream(
     seenKeys: set[tuple[tuple[SelectionSegment, ...], int, str]],
     coveredByLongerTag: dict[int, list[set[int]]],
 ) -> None:
+    proteinCodingLen = len(protein.rstrip("*"))
+    streamIntervals: list[tuple[int, int]] = []
     for tagLabel, peptide in _PEPTIDE_TAGS:
         _scanTagInStream(
-            revision, tagLabel, peptide, protein, codons, strand,
-            sourceName, hits, seenKeys, coveredByLongerTag,
+            revision, tagLabel, peptide, protein, proteinCodingLen, codons, None, strand,
+            sourceName, hits, seenKeys, coveredByLongerTag, streamIntervals,
         )
 
 
-def _translateCandidateCodons(
+@lru_cache(maxsize=8)
+def _dicodonTable(tableId: int) -> tuple[dict[str, str], dict[str, str]]:
+    table = CodonTable.unambiguous_dna_by_id[tableId]
+    codons = {f"{a}{b}{c}": table.forward_table.get(f"{a}{b}{c}", "*") for a in "ACGT" for b in "ACGT" for c in "ACGT"}
+    dicodons = {c1 + c2: aa1 + aa2 for c1, aa1 in codons.items() for c2, aa2 in codons.items()}
+    return dicodons, codons
+
+
+def _translateOrfFast(
     forwardLetters: str,
     reverseLetters: str,
     parts: tuple[SelectionSegment, ...],
     strand: int,
-    table: CodonTable.CodonTable,
     tableId: int,
-) -> tuple[str, tuple[CodonPlacement, ...]]:
-    positions = [
-        pos
+    codonMap: dict[str, str],
+) -> str:
+    codingDna = "".join(
+        forwardLetters[start:end] if strand == 1 else reverseLetters[start:end][::-1]
         for start, end in parts
-        for pos in (range(start, end) if strand == 1 else range(end - 1, start - 1, -1))
-    ]
-    letters = forwardLetters if strand == 1 else reverseLetters
-    codons: list[CodonPlacement] = []
-    for index, offset in enumerate(range(0, len(positions) - len(positions) % 3, 3)):
-        first, center, last = positions[offset:offset + 3]
-        aa = translateCodon(letters[first] + letters[center] + letters[last], table, tableId)
-        codons.append(CodonPlacement(index, aa, (first, center, last), center, strand))
-    return "".join(codon.aminoAcid for codon in codons), tuple(codons)
+    )
+    limit = len(codingDna) - len(codingDna) % 3
+    if limit <= 0:
+        return ""
+    if set(codingDna[:limit]) <= _DEFINITE_DNA_LETTERS:
+        dicodons, singleCodons = _dicodonTable(tableId)
+        limit6 = limit - (limit % 6)
+        seq6 = codingDna[:limit6]
+        res = "".join(dicodons[seq6[i:i + 6]] for i in range(0, limit6, 6))
+        if limit > limit6:
+            res += singleCodons[codingDna[limit6:limit]]
+        return res
+    return "".join(codonMap.get(codingDna[i:i + 3], "X") for i in range(0, limit, 3))
 
 
 def scanPeptideTags(
@@ -252,6 +377,7 @@ def scanPeptideTags(
     *,
     tableId: int = 1,
     includeOrfs: bool = True,
+    precomputedOrfs: Sequence[OrfCandidate] | None = None,
     isCanceled: Callable[[], bool] = lambda: False,
 ) -> tuple[OfflineMotifHit, ...]:
     """Scan translated CDS features and complete ORFs for canonical epitope/cleavage/2A tags."""
@@ -264,44 +390,71 @@ def scanPeptideTags(
     coveredByLongerTag: dict[int, list[set[int]]] = {}
 
     preference = GeneticCodePreference(tableId=tableId)
-    streams: list[tuple[str, Sequence[CodonPlacement], int, str]] = []
+    # Each stream: (protein, codingLen, codonsOrNone, orfPartsOrNone, strand, sourceName, intervals)
+    streams: list[tuple[
+        str, int, Sequence[CodonPlacement] | None, tuple[SelectionSegment, ...] | None,
+        int, str, list[tuple[int, int]],
+    ]] = []
     for cds in translateAllCds(revision, preference):
         if isCanceled():
             raise InterruptedError("Motif scan was canceled.")
         if not cds.isValid or cds.strand not in (1, -1):
             continue
-        streams.append((cds.proteinSequence, cds.codons, cds.strand, f"CDS {cds.label}"))
+        streams.append((
+            cds.proteinSequence,
+            len(cds.proteinSequence.rstrip("*")),
+            cds.codons,
+            None,
+            cds.strand,
+            f"CDS {cds.label}",
+            [],
+        ))
 
     if includeOrfs:
-        orfReview = scanOrfs(
-            revision, tableId=tableId,
-            options=OrfOptions(minimumAa=20, includeNoStop=False),
-            isCanceled=isCanceled,
-        )
+        if precomputedOrfs is not None:
+            orfCandidates = tuple(c for c in precomputedOrfs if c.hasStop)
+        else:
+            orfCandidates = scanOrfs(
+                revision, tableId=tableId,
+                options=OrfOptions(minimumAa=20, includeNoStop=False),
+                isCanceled=isCanceled,
+            ).candidates
         forwardLetters = revision.sequence.upper()
-        reverseLetters = forwardLetters.translate(str.maketrans("ACGTURYSWKMBDHVN", "TGCAAYRWSMKVHDBN"))
+        reverseLetters = forwardLetters.translate(_COMPLEMENT_TABLE)
         table = CodonTable.unambiguous_dna_by_id[tableId]
-        for candidate in orfReview.candidates:
+        codonMap = {**table.forward_table, **{stop: "*" for stop in table.stop_codons}}
+        for candidate in orfCandidates:
             if isCanceled():
                 raise InterruptedError("Motif scan was canceled.")
-            protein, codons = _translateCandidateCodons(
-                forwardLetters, reverseLetters, candidate.parts, candidate.strand, table, tableId,
+            protein = _translateOrfFast(
+                forwardLetters, reverseLetters, candidate.parts, candidate.strand, tableId, codonMap,
             )
             streams.append((
                 protein,
-                codons,
+                len(protein.rstrip("*")),
+                None,
+                candidate.parts,
                 candidate.strand,
                 f"ORF ({candidate.lengthAa:,} aa, frame {candidate.frame:+d})",
+                [],
             ))
 
+    if not streams:
+        return tuple(hits)
+
+    joinedProteins = "|".join(stream[0] for stream in streams)
     # Scan longest/most-specific tags first across all streams so longer ORF tags subsume shorter CDS tags.
     for tagLabel, peptide in _PEPTIDE_TAGS:
         if isCanceled():
             raise InterruptedError("Motif scan was canceled.")
-        for protein, codons, strand, sourceName in streams:
+        if peptide not in joinedProteins:
+            continue
+        for protein, proteinCodingLen, codons, orfParts, strand, sourceName, streamIntervals in streams:
+            if peptide not in protein:
+                continue
             _scanTagInStream(
-                revision, tagLabel, peptide, protein, codons, strand,
-                sourceName, hits, seenKeys, coveredByLongerTag,
+                revision, tagLabel, peptide, protein, proteinCodingLen, codons, orfParts,
+                strand, sourceName, hits, seenKeys, coveredByLongerTag, streamIntervals,
             )
     return tuple(hits)
 
@@ -420,6 +573,7 @@ def scanOfflineMotifs(
     includeDnaMotifs: bool = True,
     includePolyA: bool = False,
     savedPrimerPairs: Sequence[SavedPrimerPair] = (),
+    precomputedOrfs: Sequence[OrfCandidate] | None = None,
     isCanceled: Callable[[], bool] = lambda: False,
 ) -> OfflineMotifReview:
     """Run selected offline sequence-level peptide tag, DNA motif and saved-primer scans."""
@@ -428,7 +582,9 @@ def scanOfflineMotifs(
     hits: list[OfflineMotifHit] = []
     truncated: list[str] = []
     if includePeptideTags:
-        hits.extend(scanPeptideTags(revision, tableId=tableId, isCanceled=isCanceled))
+        hits.extend(scanPeptideTags(
+            revision, tableId=tableId, precomputedOrfs=precomputedOrfs, isCanceled=isCanceled,
+        ))
     if includeDnaMotifs or includePolyA:
         hits.extend(scanCanonicalMotifs(
             revision, includeCanonical=includeDnaMotifs, includePolyA=includePolyA,

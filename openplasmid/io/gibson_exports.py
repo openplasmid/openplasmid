@@ -292,7 +292,7 @@ def writeGibsonSequencingReference(
     checkExportDestination(resolved, protected)
     approvedVersion = captureExportDestinationVersion(resolved, expectedVersion)
     exportRevision = (
-        coerceGenbankCompatibleRevision(product, "Gibson_construct", maxLength=64)
+        coerceGenbankCompatibleRevision(product, "Gibson_construct")
         if formatName == "genbank"
         else product
     )

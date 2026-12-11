@@ -12,8 +12,10 @@ from openplasmid.domain.primers import (
 from openplasmid.domain.sequence import SequenceRevision
 from openplasmid.domain.validation import DEFINITE_DNA_BASES
 from openplasmid.operations.conversion import reverseComplementBases
-from openplasmid.operations.pcr import PcrSettings, previewPrimerBindings
-from openplasmid.operations.primer_structures import estimatePrimerMelting
+from openplasmid.operations.pcr import PcrSettings, findNearMatchOffTargetSites, previewPrimerBindings
+from openplasmid.operations.primer_structures import (
+    assessHeterodimer, assessSinglePrimerStructures, estimatePrimerMelting,
+)
 
 
 MutagenesisMode = Literal["q5_back_to_back", "quikchange_overlapping"]
@@ -62,6 +64,60 @@ def _growFlankToTm(
         if est.tmC >= targetTmC:
             break
     return bestSeq, bestTm
+
+
+def _appendCandidateQcWarnings(
+    warnings: list[str],
+    template: SequenceRevision,
+    forward: PrimerRevision,
+    reverse: PrimerRevision,
+    fwdTm: float,
+    revTm: float,
+    targetTmC: float,
+    conditions: PrimerChemistry,
+    checkSettings: PcrSettings,
+    *,
+    checkHeterodimer: bool,
+    nearMatchProbes: tuple[tuple[str, PrimerRevision], ...],
+) -> None:
+    """Append flank Tm saturation, secondary structure, and near-match off-target QC warnings."""
+    if fwdTm < targetTmC - 0.5:
+        warnings.append(
+            f"Forward annealing flank saturated at {fwdTm:.1f} °C below target {targetTmC:.1f} °C."
+        )
+    if revTm < targetTmC - 0.5:
+        warnings.append(
+            f"Reverse annealing flank saturated at {revTm:.1f} °C below target {targetTmC:.1f} °C."
+        )
+    fwdEntry = PrimerEntry.fromRevision("Forward", forward)
+    revEntry = PrimerEntry.fromRevision("Reverse", reverse)
+    structures = [
+        *assessSinglePrimerStructures(fwdEntry, conditions),
+        *assessSinglePrimerStructures(revEntry, conditions),
+    ]
+    if checkHeterodimer:
+        het = assessHeterodimer(fwdEntry, revEntry, conditions)
+        if het is not None:
+            structures.append(het)
+    for item in structures:
+        if item.predicted:
+            ext = " (3′-extendable)" if item.threePrimeExtendable else ""
+            tmText = f" (Tm {item.tmC:.1f} °C" if item.tmC is not None else ""
+            dgText = (
+                f", ΔG°37 {item.dg37:.1f} kcal/mol)"
+                if item.dg37 is not None and tmText
+                else (")" if tmText else "")
+            )
+            warnings.append(f"Predicted {item.name.lower()}{ext}{tmText}{dgText}.")
+    for role, probe in nearMatchProbes:
+        nearSites = findNearMatchOffTargetSites(
+            template, probe, checkSettings, maxMismatches=2, minSeedBp=10,
+        )
+        if nearSites:
+            warnings.append(
+                f"{role} has {len(nearSites)} near-match off-target site(s) on the wild-type template "
+                f"(1–2 mismatches)."
+            )
 
 
 def designSiteDirectedMutagenesis(
@@ -131,6 +187,11 @@ def designSiteDirectedMutagenesis(
             sites = previewPrimerBindings(template, primer, checkSettings).sites
             if len(sites) != 1:
                 warnings.append(f"{role} primer has {len(sites)} exact binding sites on the wild-type template.")
+        _appendCandidateQcWarnings(
+            warnings, template, forward, reverse, fwdTm, revTm, targetTmC, conditions, checkSettings,
+            checkHeterodimer=True,
+            nearMatchProbes=(("Forward primer", forward), ("Reverse primer", reverse)),
+        )
         taC = recommendedAnnealingC(fwdTm, revTm, conditions)
         return MutagenesisDesign(
             forward=forward, reverse=reverse, mode=mode,
@@ -162,26 +223,44 @@ def designSiteDirectedMutagenesis(
         forward = PrimerRevision(forwardName, fwdSeq, tailLength=0)
         reverse = PrimerRevision(reverseName, revSeq, tailLength=0)
         checkSettings = PcrSettings(chemistry=conditions)
-        for role, armName, armSeq in (
-            ("Forward", forwardName, rightArm),
-            ("Reverse", reverseName, leftArmRc),
+        rightArmRev = PrimerRevision(forwardName, rightArm, tailLength=0)
+        leftArmRev = PrimerRevision(reverseName, leftArmRc, tailLength=0)
+        for role, armPrimer in (
+            ("Forward", rightArmRev),
+            ("Reverse", leftArmRev),
         ):
-            sites = previewPrimerBindings(
-                template, PrimerRevision(armName, armSeq, tailLength=0), checkSettings,
-            ).sites
+            sites = previewPrimerBindings(template, armPrimer, checkSettings).sites
             if len(sites) != 1:
                 warnings.append(
                     f"{role} 3′ flanking arm has {len(sites)} exact binding sites on the wild-type template."
                 )
+        origSegment = _circularSlice(seq, start, editedLen) if editedLen > 0 else ""
+        mismatchCount = sum(1 for a, b in zip(origSegment, rep) if a != b) + abs(len(rep) - editedLen)
+        pctGc = 100.0 * (fwdSeq.count("G") + fwdSeq.count("C")) / len(fwdSeq)
+        pctMismatch = 100.0 * mismatchCount / len(fwdSeq)
+        agilentTmC = 81.5 + 0.41 * pctGc - 675.0 / len(fwdSeq) - pctMismatch
+        if agilentTmC < 78.0:
+            warnings.append(
+                f"QuikChange mutagenic duplex Tm ({agilentTmC:.1f} °C) is below the 78.0 °C Agilent target."
+            )
+        if fwdSeq[-1] not in ("G", "C") or revSeq[-1] not in ("G", "C"):
+            warnings.append(
+                "QuikChange overlapping primer lacks a 3′ G/C clamp (Agilent recommends G/C termination on both ends)."
+            )
         if len(rep) != editedLen:
             warnings.append(
-                "Overlapping SDM primers span an insertion/deletion bulge; gapless PCR mismatch simulation "
-                "cannot bind both arms simultaneously — consider Q5 back-to-back primers for indels."
+                "Overlapping SDM primers span an insertion/deletion bulge; enable mismatch-tolerant "
+                "PCR with overlapping products to simulate binding, or consider Q5 back-to-back primers for indels."
             )
         if len(rep) > 12:
             warnings.append(
                 "Large edits (> 12 bp) are usually higher-efficiency with Q5 back-to-back primers."
             )
+        _appendCandidateQcWarnings(
+            warnings, template, forward, reverse, fwdTm, revTm, targetTmC, conditions, checkSettings,
+            checkHeterodimer=False,
+            nearMatchProbes=(("Forward 3′ flanking arm", rightArmRev), ("Reverse 3′ flanking arm", leftArmRev)),
+        )
         taC = recommendedAnnealingC(fwdTm, revTm, conditions)
         return MutagenesisDesign(
             forward=forward, reverse=reverse, mode=mode,

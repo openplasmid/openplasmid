@@ -4,7 +4,17 @@ from openplasmid.domain.features import SequenceFeature
 from openplasmid.domain.sequence import SequenceRevision
 
 
-LANDMARK_TYPES = frozenset({"gene", "CDS", "promoter", "rep_origin", "terminator"})
+LANDMARK_TYPES = frozenset({
+    "gene",
+    "CDS",
+    "promoter",
+    "rep_origin",
+    "terminator",
+    "enhancer",
+    "polyA_signal",
+    "LTR",
+    "oriT",
+})
 
 
 def mapFeatureType(feature: SequenceFeature) -> str:

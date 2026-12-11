@@ -30,6 +30,7 @@ from openplasmid.domain.fragments import DuplexGeometry, FragmentEnd, FragmentSp
 from openplasmid.domain.primers import (
     PrimerBinding,
     PrimerChemistry,
+    PrimerEntry,
     PrimerRevision,
     PrimerStrand,
     isSupportedPrimerModification,
@@ -37,7 +38,11 @@ from openplasmid.domain.primers import (
 from openplasmid.domain.provenance import OutputReference
 from openplasmid.domain.sequence import SequenceRevision, UNMETHYLATED_DNA
 from openplasmid.domain.validation import DEFINITE_DNA_BASES, isValidIdentity, isValidSpan
-from openplasmid.operations.conversion import extractSegmentsSequence, reverseComplementBases
+from openplasmid.operations.conversion import (
+    complementBases,
+    extractSegmentsSequence,
+    reverseComplementBases,
+)
 
 
 # Version 3 projects uncertain circular joins by physical adjacency and retains inherited partiality.
@@ -45,10 +50,14 @@ from openplasmid.operations.conversion import extractSegmentsSequence, reverseCo
 # Version 5 reverses unstranded join order on a reverse-oriented product.
 # Version 6 projects coding ends, phase, translation exceptions and protein identity.
 # Version 7 marks in vitro PCR products as unmethylated (Dam-/Dcm-/CpG-).
-PCR_ENGINE_VERSION = "7"
-_SUPPORTED_ENGINE_VERSIONS = ("1", "2", "3", "4", "5", "6", PCR_ENGINE_VERSION)
+# Version 8 detects off-target single-primer inverted-repeat amplicons (F×F and R×R).
+PCR_ENGINE_VERSION = "8"
+_SUPPORTED_ENGINE_VERSIONS = ("1", "2", "3", "4", "5", "6", "7", PCR_ENGINE_VERSION)
+_LEGACY_NO_SINGLE_PRIMER_VERSIONS = ("1", "2", "3", "4", "5", "6", "7")
 _MAX_TOTAL_PRODUCT_BP = 8_000_000
 _MAX_FEATURE_PROJECTIONS = 1_000_000
+_MAX_MUTAGENIC_INDEL_BP = 12
+_MIN_INDEL_UPSTREAM_ARM_BP = 8
 PCR_ASSUMPTIONS = (
     "Scope: one complete selected template; the target is recorded for context.",
     "Exact binding requires the complete 3′ annealing segment with unambiguous DNA bases.",
@@ -63,6 +72,9 @@ PCR_ASSUMPTIONS = (
 _SEARCH_CHUNK_BP = 16_384
 _AMBIGUOUS_TEMPLATE = (
     "Ambiguous template positions are excluded from exact binding and retained in product interiors."
+)
+_SINGLE_PRIMER_RUN_WARNING = (
+    "Single-primer inverted-repeat amplification detected (one primer binds both strands in inward orientation)."
 )
 
 PcrStatus = Literal[
@@ -228,6 +240,53 @@ class PcrRun:
         return "exact-match"
 
 
+def _effectivePrimerSpec(
+    role: str,
+    primer: PrimerRevision,
+    binding: PrimerBinding | None,
+    templateSequence: str,
+) -> tuple[PrimerEntry, str | None]:
+    """Resolve the active Cycle-1 PrimerEntry and mismatch template complement for one primer."""
+    if binding is None:
+        return PrimerEntry.fromRevision(role, primer), None
+    entry = PrimerEntry(
+        role,
+        binding.annealingSequence,
+        binding.tailSequence,
+        primer.modifications,
+        allowDegenerate=primer.allowDegenerate,
+    )
+    footprint = extractSegmentsSequence(templateSequence, binding.sourceSegments, strand=binding.strand).upper()
+    annealing = binding.annealingSequence.upper()
+    if (
+        binding.mismatches > 0
+        and len(footprint) == len(annealing)
+        and not (set(footprint) | set(annealing)) - DEFINITE_DNA_BASES
+    ):
+        return entry, complementBases(footprint, "DNA")
+    return entry, None
+
+
+def effectiveRunPrimerSpecs(
+    run: PcrRun,
+) -> tuple[tuple[PrimerEntry, str | None], tuple[PrimerEntry, str | None]]:
+    """Return active Cycle-1 (PrimerEntry, templateComplement) specs for forward and reverse primers."""
+    def resolveBinding(primer: PrimerRevision, productBinding: PrimerBinding | None) -> PrimerBinding | None:
+        if productBinding is not None:
+            return productBinding
+        matches = [binding for binding in run.bindings if binding.primerRevisionId == primer.revisionId]
+        return matches[0] if len(matches) == 1 else None
+
+    firstProduct = run.products[0] if run.products else None
+    fwdBinding = resolveBinding(run.forwardPrimer, firstProduct.forwardBinding if firstProduct is not None else None)
+    revBinding = resolveBinding(run.reversePrimer, firstProduct.reverseBinding if firstProduct is not None else None)
+    templateSequence = run.template.sequence
+    return (
+        _effectivePrimerSpec("Forward", run.forwardPrimer, fwdBinding, templateSequence),
+        _effectivePrimerSpec("Reverse", run.reversePrimer, revBinding, templateSequence),
+    )
+
+
 class _SearchStopped(Exception):
     def __init__(self, status: PcrStatus, message: str) -> None:
         super().__init__(message)
@@ -364,7 +423,8 @@ def _matchFromThreePrime(
             idx -= 1
             continue
         # Bridge an internal mismatch cluster (up to remainingBudget mismatches) only if
-        # at least 3 contiguous bases match immediately upstream.
+        # at least 3 contiguous bases match immediately upstream, or (when autoSplitTail=False)
+        # the remaining 5'-terminal bases fit within remainingBudget.
         remainingBudget = maxMismatches - mismatches
         if remainingBudget >= 1:
             clusterMismatches = 1
@@ -385,21 +445,221 @@ def _matchFromThreePrime(
                 matched += span
                 idx -= span
                 continue
+            if not autoSplitTail and cursor < 0 and clusterMismatches <= remainingBudget:
+                span = idx + 1
+                mismatches += clusterMismatches
+                matched += span
+                idx = -1
+                continue
         break
     if not autoSplitTail and matched < qLen:
         return None
     return matched, mismatches
 
 
+def _extendedTemplateWindow(
+    sequence: str, *, circular: bool, strand: PrimerStrand, threePrimePos: int, windowLen: int,
+) -> str:
+    """Extract a 3'-anchored template window oriented 5'->3' relative to the primer."""
+    length = len(sequence)
+    if strand == 1:
+        if circular:
+            return "".join(sequence[(threePrimePos - windowLen + k) % length] for k in range(windowLen))
+        return sequence[max(0, threePrimePos - windowLen) : threePrimePos]
+    if circular:
+        raw = "".join(sequence[(threePrimePos + k) % length] for k in range(windowLen))
+    else:
+        raw = sequence[threePrimePos : min(length, threePrimePos + windowLen)]
+    return reverseComplementBases(raw, "DNA")
+
+
+def _matchIndelFromThreePrime(
+    query: str, templateWindow: str, *, maxMismatches: int, minSeedBp: int,
+) -> tuple[int, int] | None:
+    """Evaluate bounded 3'-anchored hybridization with a single 1..12 bp insertion or deletion."""
+    qLen = len(query)
+    tLen = len(templateWindow)
+    maxRightLen = min(qLen - _MIN_INDEL_UPSTREAM_ARM_BP, tLen - _MIN_INDEL_UPSTREAM_ARM_BP)
+    if minSeedBp < 1 or maxRightLen < minSeedBp:
+        return None
+    for offset in range(1, minSeedBp + 1):
+        if not _primerBaseMatchesTemplate(query[qLen - offset], templateWindow[tLen - offset]):
+            return None
+
+    cumRightMm = 0
+    validRightArms: list[tuple[int, int]] = []
+    for k in range(maxRightLen):
+        matched = _primerBaseMatchesTemplate(query[qLen - 1 - k], templateWindow[tLen - 1 - k])
+        if not matched:
+            cumRightMm += 1
+            if cumRightMm > maxMismatches:
+                break
+        rightLen = k + 1
+        if rightLen >= minSeedBp and matched:
+            validRightArms.append((rightLen, cumRightMm))
+
+    if not validRightArms:
+        return None
+
+    def scoreUpstreamArm(qEnd: int, tEnd: int, armLen: int) -> tuple[int, int] | None:
+        if not _primerBaseMatchesTemplate(query[qEnd - 1], templateWindow[tEnd - 1]):
+            return None
+        leftMm = 0
+        run = 0
+        longestRun = 0
+        qStart = qEnd - armLen
+        tStart = tEnd - armLen
+        for offset in range(armLen):
+            if _primerBaseMatchesTemplate(query[qStart + offset], templateWindow[tStart + offset]):
+                run += 1
+                if run > longestRun:
+                    longestRun = run
+            else:
+                leftMm += 1
+                run = 0
+        return leftMm, longestRun
+
+    bestKey: tuple[int, int, int] | None = None
+    bestHit: tuple[int, int] | None = None
+    for rightLen, rightMm in validRightArms:
+        for gapLen in range(1, _MAX_MUTAGENIC_INDEL_BP + 1):
+            # 1. Primer insertion: extra gapLen bases in query relative to templateWindow.
+            insLeftLen = qLen - rightLen - gapLen
+            if insLeftLen >= _MIN_INDEL_UPSTREAM_ARM_BP and tLen >= rightLen + insLeftLen:
+                scored = scoreUpstreamArm(insLeftLen, tLen - rightLen, insLeftLen)
+                if scored is not None:
+                    leftMm, longestRun = scored
+                    totalMm = rightMm + leftMm
+                    if totalMm <= maxMismatches and longestRun >= 3:
+                        key = (totalMm, gapLen, -rightLen)
+                        if bestKey is None or key < bestKey:
+                            bestKey = key
+                            bestHit = (rightLen, rightMm)
+
+            # 2. Template deletion: gapLen bases in templateWindow skipped by query.
+            delLeftLen = qLen - rightLen
+            if delLeftLen >= _MIN_INDEL_UPSTREAM_ARM_BP and tLen >= rightLen + gapLen + delLeftLen:
+                scored = scoreUpstreamArm(delLeftLen, tLen - rightLen - gapLen, delLeftLen)
+                if scored is not None:
+                    leftMm, longestRun = scored
+                    totalMm = rightMm + leftMm
+                    if totalMm <= maxMismatches and longestRun >= 3:
+                        key = (totalMm, gapLen, -rightLen)
+                        if bestKey is None or key < bestKey:
+                            bestKey = key
+                            bestHit = (rightLen, rightMm)
+    return bestHit
+
+
+def _hasVerifiedIndelBinding(
+    template: SequenceRevision,
+    primer: PrimerRevision,
+    binding: PrimerBinding,
+    settings: PcrSettings,
+) -> bool:
+    """Confirm a recorded 3'-anchored gapped indel binding reproduces at its exact footprint."""
+    query = primer.annealingSequence
+    qLen = len(query)
+    seedLen = min(settings.minSeedBp, qLen)
+    sequence = template.sequence.upper()
+    length = len(sequence)
+    circular = template.topology == "circular"
+    bindingLength = len(binding.annealingSequence)
+    if seedLen < 1 or bindingLength < seedLen or bindingLength >= qLen:
+        return False
+    if circular and qLen > length:
+        return False
+    if binding.strand == 1:
+        threePrimePos = binding.referenceStart + bindingLength
+        if circular:
+            threePrimePos %= length
+        elif threePrimePos < qLen or threePrimePos > length:
+            return False
+        extLen = (
+            min(qLen + _MAX_MUTAGENIC_INDEL_BP, length)
+            if circular
+            else min(qLen + _MAX_MUTAGENIC_INDEL_BP, threePrimePos)
+        )
+    else:
+        threePrimePos = binding.referenceStart
+        if not circular and length - threePrimePos < qLen:
+            return False
+        extLen = (
+            min(qLen + _MAX_MUTAGENIC_INDEL_BP, length)
+            if circular
+            else min(qLen + _MAX_MUTAGENIC_INDEL_BP, length - threePrimePos)
+        )
+
+    gaplessWindow = _extendedTemplateWindow(
+        sequence, circular=circular, strand=binding.strand, threePrimePos=threePrimePos, windowLen=qLen,
+    )
+    if _matchFromThreePrime(
+        query, gaplessWindow,
+        maxMismatches=settings.maxMismatches, minSeedBp=seedLen, autoSplitTail=False,
+    ) is not None:
+        return False
+    extWindow = _extendedTemplateWindow(
+        sequence, circular=circular, strand=binding.strand, threePrimePos=threePrimePos, windowLen=extLen,
+    )
+    return _matchIndelFromThreePrime(
+        query, extWindow,
+        maxMismatches=settings.maxMismatches, minSeedBp=seedLen,
+    ) == (bindingLength, binding.mismatches)
+
+
+def _segmentsOverlap(
+    first: tuple[SelectionSegment, ...], second: tuple[SelectionSegment, ...],
+) -> bool:
+    """Return whether two segment tuples share at least one reference position."""
+    return any(
+        aStart < bEnd and bStart < aEnd
+        for aStart, aEnd in first
+        for bStart, bEnd in second
+    )
+
+
 def _collectMismatchBindings(
     template: SequenceRevision, sequence: str, primers: tuple[PrimerRevision, ...],
     settings: PcrSettings, checkpoint: Callable[[], None],
+    *, onlyMismatches: bool = False, raiseOnCap: bool = True,
+    engineVersion: str = PCR_ENGINE_VERSION,
 ) -> tuple[PrimerBinding, ...]:
-    """Find 3'-seed-anchored primer bindings supporting internal mismatches and auto 5'-tail split."""
+    """Find 3'-seed-anchored primer bindings supporting internal mismatches, indels, and auto 5'-tail split."""
     bindings: list[PrimerBinding] = []
     circular = template.topology == "circular"
     length = len(sequence)
     seen: set[tuple[str, PrimerStrand, int, int]] = set()
+    allowIndel = (
+        not settings.autoSplitTail
+        and not onlyMismatches
+        and (settings.bindingMode == "mismatch" or settings.maxMismatches > 0)
+        and engineVersion not in _LEGACY_NO_SINGLE_PRIMER_VERSIONS
+    )
+
+    def recordBinding(
+        primer: PrimerRevision, strand: PrimerStrand, startPos: int, matchedLen: int, mmCount: int,
+        query: str, prefixTail: str,
+    ) -> bool:
+        qLen = len(query)
+        key = (primer.revisionId, strand, startPos, matchedLen)
+        if key in seen:
+            return False
+        seen.add(key)
+        if len(bindings) == settings.maxBindings:
+            if not raiseOnCap:
+                return True
+            raise _SearchStopped(
+                "capped", f"Binding site limit reached ({settings.maxBindings:,}).",
+            )
+        inferredTail = prefixTail + query[:qLen - matchedLen]
+        annealedBases = query[qLen - matchedLen:]
+        bindings.append(PrimerBinding(
+            template.revisionId, primer.revisionId, strand,
+            _segments(startPos, matchedLen, length, strand),
+            annealedBases, inferredTail, mismatches=mmCount,
+        ))
+        return False
+
     for primer in primers:
         query = primer.sequence if settings.autoSplitTail and primer.tailLength == 0 else primer.annealingSequence
         prefixTail = "" if settings.autoSplitTail and primer.tailLength == 0 else primer.tailSequence
@@ -412,6 +672,8 @@ def _collectMismatchBindings(
         seedPlus = query[-seedLen:]
         seedHasDegenerate = bool(set(seedPlus) - DEFINITE_DNA_BASES)
         for strand in (1, -1):
+            gaplessSegments: list[tuple[SelectionSegment, ...]] = []
+            indelCandidates: list[tuple[int, str]] = []
             if strand == 1:
                 searchSeq = sequence + sequence[:qLen - 1] if circular else sequence
                 if seedHasDegenerate:
@@ -445,24 +707,35 @@ def _collectMismatchBindings(
                         autoSplitTail=settings.autoSplitTail,
                     )
                     if hit is None:
+                        if allowIndel:
+                            indelCandidates.append((endPos, availQuery))
+                        continue
+                    matchedLen, mmCount = hit
+                    if onlyMismatches and mmCount == 0:
+                        continue
+                    annealStart = (endPos - matchedLen) % length if circular else (endPos - matchedLen)
+                    gaplessSegments.append(_segments(annealStart, matchedLen, length, 1))
+                    if recordBinding(primer, 1, annealStart, matchedLen, mmCount, query, prefixTail):
+                        return tuple(bindings)
+                for endPos, availQuery in indelCandidates:
+                    checkpoint()
+                    extLen = min(qLen + _MAX_MUTAGENIC_INDEL_BP, length) if circular else min(qLen + _MAX_MUTAGENIC_INDEL_BP, endPos)
+                    extWindow = _extendedTemplateWindow(
+                        sequence, circular=circular, strand=1, threePrimePos=endPos, windowLen=extLen,
+                    )
+                    hit = _matchIndelFromThreePrime(
+                        availQuery, extWindow,
+                        maxMismatches=settings.maxMismatches, minSeedBp=seedLen,
+                    )
+                    if hit is None:
                         continue
                     matchedLen, mmCount = hit
                     annealStart = (endPos - matchedLen) % length if circular else (endPos - matchedLen)
-                    key = (primer.revisionId, 1, annealStart, matchedLen)
-                    if key in seen:
+                    indelSegs = _segments(annealStart, matchedLen, length, 1)
+                    if any(_segmentsOverlap(indelSegs, existing) for existing in gaplessSegments):
                         continue
-                    seen.add(key)
-                    if len(bindings) == settings.maxBindings:
-                        raise _SearchStopped(
-                            "capped", f"Binding site limit reached ({settings.maxBindings:,}).",
-                        )
-                    inferredTail = prefixTail + query[:qLen - matchedLen]
-                    annealedBases = query[qLen - matchedLen:]
-                    bindings.append(PrimerBinding(
-                        template.revisionId, primer.revisionId, 1,
-                        _segments(annealStart, matchedLen, length, 1),
-                        annealedBases, inferredTail, mismatches=mmCount,
-                    ))
+                    if recordBinding(primer, 1, annealStart, matchedLen, mmCount, query, prefixTail):
+                        return tuple(bindings)
             else:
                 seedMinus = reverseComplementBases(seedPlus, "DNA") if not seedHasDegenerate else ""
                 if seedHasDegenerate:
@@ -491,23 +764,33 @@ def _collectMismatchBindings(
                         autoSplitTail=settings.autoSplitTail,
                     )
                     if hit is None:
+                        if allowIndel:
+                            indelCandidates.append((seedStart, availQuery))
                         continue
                     matchedLen, mmCount = hit
-                    key = (primer.revisionId, -1, seedStart, matchedLen)
-                    if key in seen:
+                    if onlyMismatches and mmCount == 0:
                         continue
-                    seen.add(key)
-                    if len(bindings) == settings.maxBindings:
-                        raise _SearchStopped(
-                            "capped", f"Binding site limit reached ({settings.maxBindings:,}).",
-                        )
-                    inferredTail = prefixTail + query[:qLen - matchedLen]
-                    annealedBases = query[qLen - matchedLen:]
-                    bindings.append(PrimerBinding(
-                        template.revisionId, primer.revisionId, -1,
-                        _segments(seedStart, matchedLen, length, -1),
-                        annealedBases, inferredTail, mismatches=mmCount,
-                    ))
+                    gaplessSegments.append(_segments(seedStart, matchedLen, length, -1))
+                    if recordBinding(primer, -1, seedStart, matchedLen, mmCount, query, prefixTail):
+                        return tuple(bindings)
+                for seedStart, availQuery in indelCandidates:
+                    checkpoint()
+                    extLen = min(qLen + _MAX_MUTAGENIC_INDEL_BP, length) if circular else min(qLen + _MAX_MUTAGENIC_INDEL_BP, length - seedStart)
+                    extWindow = _extendedTemplateWindow(
+                        sequence, circular=circular, strand=-1, threePrimePos=seedStart, windowLen=extLen,
+                    )
+                    hit = _matchIndelFromThreePrime(
+                        availQuery, extWindow,
+                        maxMismatches=settings.maxMismatches, minSeedBp=seedLen,
+                    )
+                    if hit is None:
+                        continue
+                    matchedLen, mmCount = hit
+                    indelSegs = _segments(seedStart, matchedLen, length, -1)
+                    if any(_segmentsOverlap(indelSegs, existing) for existing in gaplessSegments):
+                        continue
+                    if recordBinding(primer, -1, seedStart, matchedLen, mmCount, query, prefixTail):
+                        return tuple(bindings)
     return tuple(bindings)
 
 
@@ -536,12 +819,18 @@ def findNearMatchOffTargetSites(
             raise _SearchStopped("canceled", "Off-target scan canceled.")
 
     try:
-        allHits = _collectMismatchBindings(
+        hits = _collectMismatchBindings(
             template, template.sequence.upper(), (primer,), scanSettings, checkpoint,
+            onlyMismatches=True, raiseOnCap=False,
         )
-    except _SearchStopped:
-        return ()
-    return tuple(hit for hit in allHits if hit.mismatches > 0)
+    except _SearchStopped as error:
+        if error.status == "canceled":
+            return ()
+        raise
+    return tuple(sorted(
+        hits,
+        key=lambda hit: (hit.mismatches, -len(hit.annealingSequence), hit.referenceStart, -hit.strand),
+    ))
 
 
 def _filterStickyTemplateBindings(
@@ -592,6 +881,7 @@ def _pcrProductGeometry(
 def _collectBindings(
     template: SequenceRevision, sequence: str, primers: tuple[PrimerRevision, ...],
     settings: PcrSettings, checkpoint: Callable[[], None],
+    *, engineVersion: str = PCR_ENGINE_VERSION,
 ) -> tuple[PrimerBinding, ...]:
     if (
         settings.bindingMode == "mismatch"
@@ -599,7 +889,9 @@ def _collectBindings(
         or settings.autoSplitTail
         or any(set(primer.annealingSequence) - DEFINITE_DNA_BASES for primer in primers)
     ):
-        raw = _collectMismatchBindings(template, sequence, primers, settings, checkpoint)
+        raw = _collectMismatchBindings(
+            template, sequence, primers, settings, checkpoint, engineVersion=engineVersion,
+        )
         return _filterStickyTemplateBindings(template, raw) if settings.allowStickyTemplate else raw
     bindings = []
     circular = template.topology == "circular"
@@ -758,6 +1050,7 @@ def diagnoseZeroProducts(run: PcrRun) -> tuple[str, ...]:
 def _eligiblePairings(
     bindings: tuple[PrimerBinding, ...], template: SequenceRevision, forward: PrimerRevision,
     reverse: PrimerRevision, settings: PcrSettings, checkpoint: Callable[[], None],
+    *, engineVersion: str = PCR_ENGINE_VERSION,
 ) -> Iterator[_Pairing]:
     forwardSites = [site for site in bindings if site.primerRevisionId == forward.revisionId]
     reverseSites = {1: [], -1: []}
@@ -784,19 +1077,53 @@ def _eligiblePairings(
                 if settings.minProductBp <= size <= settings.maxProductBp:
                     yield first, second, segments
 
+    if engineVersion not in _LEGACY_NO_SINGLE_PRIMER_VERSIONS and not indistinguishable:
+        for primer in (forward, reverse):
+            plusSites = [
+                site for site in bindings
+                if site.primerRevisionId == primer.revisionId
+                and site.strand == 1
+                and len(site.annealingSequence) >= settings.minSeedBp
+            ]
+            minusSites = [
+                site for site in bindings
+                if site.primerRevisionId == primer.revisionId
+                and site.strand == -1
+                and len(site.annealingSequence) >= settings.minSeedBp
+            ]
+            if not plusSites or not minusSites:
+                continue
+            for first in plusSites:
+                for second in minusSites:
+                    checkpoint()
+                    checkedPairings += 1
+                    if checkedPairings > settings.maxPairings:
+                        raise _SearchStopped("capped", f"Binding pair limit reached ({settings.maxPairings:,}).")
+                    segments = _pairSegments(
+                        first, second, template, allowOverlapping=settings.allowOverlappingProducts,
+                    )
+                    if segments:
+                        tailLength = len(first.tailSequence) + len(second.tailSequence)
+                        size = sum(end - start for start, end in segments) + tailLength
+                        if settings.minProductBp <= size <= settings.maxProductBp:
+                            yield first, second, segments
+
 
 def _searchEvidence(
     template: SequenceRevision, sourceSequence: str, forward: PrimerRevision,
     reverse: PrimerRevision, settings: PcrSettings, checkpoint: Callable[[], None],
+    *, engineVersion: str = PCR_ENGINE_VERSION,
 ) -> tuple[tuple[PrimerBinding, ...], tuple[_Pairing, ...]]:
     primers = tuple(dict.fromkeys((forward, reverse)))
-    bindings = _collectBindings(template, sourceSequence.upper(), primers, settings, checkpoint)
+    bindings = _collectBindings(
+        template, sourceSequence.upper(), primers, settings, checkpoint, engineVersion=engineVersion,
+    )
     pairings = []
     totalProductBp = 0
     featureCount = len(template.features)
     extraBp = 2 if settings.endMode == "taq_3prime_a" else 0
     for first, second, segments in _eligiblePairings(
-        bindings, template, forward, reverse, settings, checkpoint,
+        bindings, template, forward, reverse, settings, checkpoint, engineVersion=engineVersion,
     ):
         if len(pairings) == settings.maxProducts:
             raise _SearchStopped("capped", f"Product count limit reached ({settings.maxProducts:,}).")
@@ -840,8 +1167,58 @@ def _sourceMappings(
     )
 
 
-def _outputKey(forward: PrimerBinding, reverse: PrimerBinding) -> str:
+def _resolvePairPrimers(
+    forward: PrimerRevision, reverse: PrimerRevision,
+    first: PrimerBinding, second: PrimerBinding,
+) -> tuple[PrimerRevision, PrimerRevision, bool]:
+    leftPrimer = forward if first.primerRevisionId == forward.revisionId else reverse
+    rightPrimer = forward if second.primerRevisionId == forward.revisionId else reverse
+    singlePrimer = (
+        forward.revisionId != reverse.revisionId
+        and first.primerRevisionId == second.primerRevisionId
+    )
+    return leftPrimer, rightPrimer, singlePrimer
+
+
+def _singlePrimerProductWarning(primer: PrimerRevision) -> str:
+    return (
+        f"Single-primer inverted-repeat off-target product from {primer.name!r} alone "
+        f"({primer.name} × {primer.name})."
+    )
+
+
+def _expectedRunWarnings(
+    sourceSequence: str,
+    forward: PrimerRevision,
+    reverse: PrimerRevision,
+    products: tuple[PcrProduct, ...],
+    engineVersion: str,
+) -> tuple[str, ...]:
+    out: list[str] = []
+    if set(sourceSequence.upper()) - DEFINITE_DNA_BASES:
+        out.append(_AMBIGUOUS_TEMPLATE)
+    if (
+        engineVersion not in _LEGACY_NO_SINGLE_PRIMER_VERSIONS
+        and forward.revisionId != reverse.revisionId
+        and any(p.forwardBinding.primerRevisionId == p.reverseBinding.primerRevisionId for p in products)
+    ):
+        out.append(_SINGLE_PRIMER_RUN_WARNING)
+    return tuple(out)
+
+
+def _outputKey(
+    forward: PrimerBinding, reverse: PrimerBinding, *,
+    forwardPrimer: PrimerRevision | None = None, reversePrimer: PrimerRevision | None = None,
+) -> str:
     orientation = "plus" if forward.strand == 1 else "minus"
+    if (
+        forwardPrimer is not None
+        and reversePrimer is not None
+        and forwardPrimer.revisionId != reversePrimer.revisionId
+        and forward.primerRevisionId == reverse.primerRevisionId
+    ):
+        prefix = "ff" if forward.primerRevisionId == forwardPrimer.revisionId else "rr"
+        return f"{prefix}-{orientation}-f{forward.referenceStart}-r{reverse.referenceStart}"
     return f"{orientation}-f{forward.referenceStart}-r{reverse.referenceStart}"
 
 
@@ -1075,7 +1452,7 @@ def _annotationGroups(
 
 def _productRecord(sequence: str, templateName: str, engineVersion: str = PCR_ENGINE_VERSION) -> SeqRecord:
     name = f"{templateName}_PCR"
-    identifier = re.sub(r"[^A-Za-z0-9_.-]", "_", name) if engineVersion in ("6", "7") else name
+    identifier = re.sub(r"[^A-Za-z0-9_.-]", "_", name) if engineVersion not in ("1", "2", "3", "4", "5") else name
     output = SeqRecord(Seq(sequence), id=identifier, name=name, description="Predicted PCR product")
     output.annotations.update({"molecule_type": "ds-DNA", "topology": "linear"})
     return output
@@ -1088,27 +1465,30 @@ def _buildProduct(
     *, annotatePrimers: bool = False, endMode: PcrEndMode = "unknown",
 ) -> PcrProduct:
     checkpoint()
+    leftPrimer, rightPrimer, singlePrimer = _resolvePairPrimers(forward, reverse, first, second)
     orientation = first.strand
     sequence = _matureSequence(
-        sourceSequence, forward, reverse, segments, orientation,
+        sourceSequence, leftPrimer, rightPrimer, segments, orientation,
         forwardAnnealingLen=len(first.annealingSequence),
         reverseAnnealingLen=len(second.annealingSequence),
     )
     extraA = 1 if endMode == "taq_3prime_a" else 0
     if extraA:
         sequence = "T" + sequence + "A"
-    outputKey = _outputKey(first, second)
+    outputKey = _outputKey(first, second, forwardPrimer=forward, reversePrimer=reverse)
     mappings = _sourceMappings(
-        template.revisionId, forward, reverse, segments, orientation,
+        template.revisionId, leftPrimer, rightPrimer, segments, orientation,
         forwardTailLen=len(first.tailSequence) + extraA,
         reverseTailLen=len(second.tailSequence) + extraA,
         extraA=extraA,
     )
     output = _productRecord(sequence, template.name)
     links, warnings = projectPcrAnnotations(source, template, output, mappings[:-2], checkpoint)
+    if singlePrimer:
+        warnings = (*warnings, _singlePrimerProductWarning(leftPrimer))
     if annotatePrimers:
-        _appendPrimerBindFeatures(output, forward, reverse, first, second, extraA=extraA)
-    geometry = _pcrProductGeometry(len(output), endMode, forward, reverse)
+        _appendPrimerBindFeatures(output, leftPrimer, rightPrimer, first, second, extraA=extraA)
+    geometry = _pcrProductGeometry(len(output), endMode, leftPrimer, rightPrimer)
     revision = SequenceRevision.fromSeqRecord(
         output, moleculeType="DNA",
         duplexGeometry=geometry,
@@ -1163,6 +1543,9 @@ def simulatePcr(
                 )
                 for first, second, segments in pairings
             )
+        warnings = _expectedRunWarnings(
+            sourceSequence, forwardPrimer, reversePrimer, products, PCR_ENGINE_VERSION,
+        )
         checkpoint()
     except _SearchStopped as error:
         status, bindings, products = error.status, (), ()
@@ -1227,10 +1610,6 @@ def validatePcrEvidence(
         if (
             binding.templateRevisionId != run.template.revisionId or primer is None
             or binding.tailSequence + binding.annealingSequence != primer.sequence
-            or (not run.settings.autoSplitTail and (
-                binding.annealingSequence != primer.annealingSequence
-                or binding.tailSequence != primer.tailSequence
-            ))
             or bindingLength > templateLength
             or (len(binding.sourceSegments) > 1 and run.template.topology != "circular")
             or binding.sourceSegments != _segments(
@@ -1238,6 +1617,17 @@ def validatePcrEvidence(
             )
         ):
             raise ValueError("A PCR binding does not match its recorded input revisions.")
+        if not run.settings.autoSplitTail and (
+            binding.annealingSequence != primer.annealingSequence
+            or binding.tailSequence != primer.tailSequence
+        ):
+            if (
+                run.engineVersion in _LEGACY_NO_SINGLE_PRIMER_VERSIONS
+                or not (run.settings.bindingMode == "mismatch" or run.settings.maxMismatches > 0)
+                or bindingLength < min(run.settings.minSeedBp, len(primer.annealingSequence))
+                or not _hasVerifiedIndelBinding(run.template, primer, binding, run.settings)
+            ):
+                raise ValueError("A PCR binding does not match its recorded input revisions.")
         footprint = extractSegmentsSequence(sourceSequence, binding.sourceSegments, strand=binding.strand)
         if run.settings.bindingMode == "exact" and run.settings.maxMismatches == 0 and not primer.allowDegenerate:
             if footprint.upper() != binding.annealingSequence:
@@ -1245,6 +1635,20 @@ def validatePcrEvidence(
         else:
             actualMismatches = len(bindingMismatchPositions(binding.annealingSequence, footprint))
             if actualMismatches != binding.mismatches or actualMismatches > run.settings.maxMismatches:
+                raise ValueError("The recorded template bases do not match the PCR binding mismatches.")
+            if (
+                not run.settings.autoSplitTail
+                and run.engineVersion not in _LEGACY_NO_SINGLE_PRIMER_VERSIONS
+                and binding.annealingSequence == primer.annealingSequence
+                and (run.settings.bindingMode == "mismatch" or run.settings.maxMismatches > 0)
+                and _matchFromThreePrime(
+                    binding.annealingSequence,
+                    footprint.upper(),
+                    maxMismatches=run.settings.maxMismatches,
+                    minSeedBp=min(run.settings.minSeedBp, bindingLength),
+                    autoSplitTail=False,
+                ) != (bindingLength, binding.mismatches)
+            ):
                 raise ValueError("The recorded template bases do not match the PCR binding mismatches.")
     keys = {product.outputKey for product in run.products}
     if len(keys) != len(run.products) or len(keys) > run.settings.maxProducts:
@@ -1289,7 +1693,7 @@ def _validateCompleteSearch(
     try:
         bindings, pairings = _searchEvidence(
             run.template, sourceSequence, run.forwardPrimer, run.reversePrimer, run.settings,
-            checkpoint,
+            checkpoint, engineVersion=run.engineVersion,
         )
     except _SearchStopped as error:
         raise ValueError("A complete PCR run exceeds the recorded search limits.") from error
@@ -1298,12 +1702,14 @@ def _validateCompleteSearch(
         for product in run.products
     ):
         raise ValueError("PCR run is missing expected bindings or products.")
-    if run.warnings != ((_AMBIGUOUS_TEMPLATE,) if set(sourceSequence.upper()) - DEFINITE_DNA_BASES else ()):
+    if run.warnings != _expectedRunWarnings(
+        sourceSequence, run.forwardPrimer, run.reversePrimer, run.products, run.engineVersion,
+    ):
         raise ValueError("PCR run warnings do not match its template.")
     if run.products:
         source = run.template.toSeqRecord(
             preserveTraversalEvidence=run.engineVersion != "1",
-            resolveSnapgeneDirection="recorded" if run.engineVersion in ("6", "7") else False,
+            resolveSnapgeneDirection="recorded" if run.engineVersion not in ("1", "2", "3", "4", "5") else False,
         )
         for product in run.products:
             checkpoint()
@@ -1325,11 +1731,17 @@ def _validateProductAnnotations(
         source, template, expected, product.sourceMappings[:-2], checkpoint,
         engineVersion=engineVersion,
     )
-    if annotatePrimers and forward is not None and reverse is not None:
-        _appendPrimerBindFeatures(
-            expected, forward, reverse, product.forwardBinding, product.reverseBinding,
-            extraA=1 if endMode == "taq_3prime_a" else 0,
+    if forward is not None and reverse is not None:
+        leftPrimer, rightPrimer, singlePrimer = _resolvePairPrimers(
+            forward, reverse, product.forwardBinding, product.reverseBinding,
         )
+        if engineVersion not in _LEGACY_NO_SINGLE_PRIMER_VERSIONS and singlePrimer:
+            warnings = (*warnings, _singlePrimerProductWarning(leftPrimer))
+        if annotatePrimers:
+            _appendPrimerBindFeatures(
+                expected, leftPrimer, rightPrimer, product.forwardBinding, product.reverseBinding,
+                extraA=1 if endMode == "taq_3prime_a" else 0,
+            )
     actual = product.revision.toSeqRecord()
     if (
         actual.features != expected.features or actual.annotations != expected.annotations
@@ -1351,22 +1763,32 @@ def _validateProduct(
 ) -> None:
     forward, reverse = run.forwardPrimer, run.reversePrimer
     first, second = product.forwardBinding, product.reverseBinding
+    validPair = (
+        first.primerRevisionId == forward.revisionId and second.primerRevisionId == reverse.revisionId
+    ) or (
+        run.engineVersion not in _LEGACY_NO_SINGLE_PRIMER_VERSIONS
+        and first.primerRevisionId == second.primerRevisionId
+        and first.primerRevisionId in (forward.revisionId, reverse.revisionId)
+        and first.strand == 1
+        and second.strand == -1
+    )
     if (
         first not in bindings or second not in bindings or first.strand == second.strand
-        or first.primerRevisionId != forward.revisionId or second.primerRevisionId != reverse.revisionId
+        or not validPair
         or type(product.orientation) is not int or product.orientation != first.strand
         or product.operationId != run.operationId
-        or product.outputKey != _outputKey(first, second)
+        or product.outputKey != _outputKey(first, second, forwardPrimer=forward, reversePrimer=reverse)
         or product.revision.outputReference != OutputReference(run.operationId, product.outputKey)
     ):
         raise ValueError("PCR product has an invalid input or output identity.")
+    leftPrimer, rightPrimer, _ = _resolvePairPrimers(forward, reverse, first, second)
     segments = _pairSegments(
         first, second, run.template, allowOverlapping=run.settings.allowOverlappingProducts,
     )
-    geometry = _pcrProductGeometry(len(product.revision), run.settings.endMode, forward, reverse)
+    geometry = _pcrProductGeometry(len(product.revision), run.settings.endMode, leftPrimer, rightPrimer)
     extraA = 1 if run.settings.endMode == "taq_3prime_a" else 0
     expectedSeq = _matureSequence(
-        sourceSequence, forward, reverse, segments, first.strand,
+        sourceSequence, leftPrimer, rightPrimer, segments, first.strand,
         forwardAnnealingLen=len(first.annealingSequence),
         reverseAnnealingLen=len(second.annealingSequence),
     )
@@ -1378,7 +1800,7 @@ def _validateProduct(
         or product.revision.methylation not in (None, UNMETHYLATED_DNA)
         or not run.settings.minProductBp <= (product.sizeBp - 2 * extraA) <= run.settings.maxProductBp
         or product.sourceMappings != _sourceMappings(
-            run.template.revisionId, forward, reverse, segments, first.strand,
+            run.template.revisionId, leftPrimer, rightPrimer, segments, first.strand,
             forwardTailLen=len(first.tailSequence) + extraA,
             reverseTailLen=len(second.tailSequence) + extraA,
             extraA=extraA,

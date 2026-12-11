@@ -125,9 +125,9 @@ HISTORICAL_PRIMER_CHEMISTRY = PrimerChemistry(50.0, 0.0, 0.0, 50.0)
 
 POLYMERASE_PRESETS: dict[PolymerasePreset, PrimerChemistry] = {
     "standard": PrimerChemistry(50.0, 1.5, 0.8, 500.0, "santalucia_von_ahsen", "standard"),
-    "neb_q5": PrimerChemistry(200.0, 2.0, 0.8, 500.0, "owczarzy_2008", "neb_q5"),
-    "phusion_hf": PrimerChemistry(100.0, 1.5, 0.8, 500.0, "owczarzy_2008", "phusion_hf"),
-    "taq": PrimerChemistry(50.0, 1.5, 0.8, 200.0, "santalucia_von_ahsen", "taq"),
+    "neb_q5": PrimerChemistry(150.0, 2.0, 0.8, 500.0, "owczarzy_2004", "neb_q5"),
+    "phusion_hf": PrimerChemistry(222.0, 1.5, 0.8, 500.0, "owczarzy_2004", "phusion_hf"),
+    "taq": PrimerChemistry(50.0, 1.5, 0.8, 200.0, "owczarzy_2004", "taq"),
     "primer3": PrimerChemistry(50.0, 1.5, 0.6, 50.0, "santalucia_von_ahsen", "primer3"),
 }
 
@@ -143,7 +143,7 @@ def recommendedAnnealingC(
     if preset == "phusion_hf":
         return min(lower + 3.0, 72.0)
     if preset == "taq":
-        return max(0.0, lower - 3.0)
+        return min(max(0.0, lower - 5.0), 68.0)
     if chemistry is not None and chemistry.saltModel in ("owczarzy_2004", "owczarzy_2008"):
         return min(lower + 1.0, 72.0)
     return max(0.0, lower - 2.0)

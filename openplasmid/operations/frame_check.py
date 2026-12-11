@@ -41,14 +41,28 @@ def extractCircularSlice(sequence: str, start: int, length: int) -> str:
     return first + sequence[: length - len(first)]
 
 
-def extractCodingBases(sequence: str, feat) -> str:
+def extractCodingBases(sequence: str, feat, *, defaultStrand: int | None = None) -> str:
     """Extract concatenated 5'->3' coding bases for a multi-part or origin-wrapping CDS."""
     chunks: list[str] = []
     for part in feat.parts:
         assert part.start is not None and part.end is not None
+        partStrand = (
+            part.strand
+            if part.strand in (1, -1)
+            else (feat.strand if feat.strand in (1, -1) else defaultStrand)
+        )
         sub = sequence[part.start : part.end]
-        chunks.append(reverseComplementBases(sub, "DNA") if part.strand == -1 else sub)
+        chunks.append(reverseComplementBases(sub, "DNA") if partStrand == -1 else sub)
     return "".join(chunks)
+
+
+def _resolvedCdsStrand(feat) -> int | None:
+    """Resolve one consistent coding strand across a CDS's parts with feature-level fallback."""
+    strands = {part.strand if part.strand in (1, -1) else feat.strand for part in feat.parts}
+    if len(strands) != 1:
+        return None
+    strand = next(iter(strands))
+    return strand if strand in (1, -1) else None
 
 
 def parseIntQualifier(feat, key: str, default: int, *, validValues: tuple[int, ...] | None = None) -> int:
@@ -70,12 +84,17 @@ def checkJunctionReadingFrame(
     junctionEnd: int,
     *,
     maxGapBp: int = 150,
-    maxJunctionDistBp: int = 45,
+    maxJunctionDistBp: int = 90,
 ) -> tuple[JunctionFrameStatus, str, tuple[str, ...]]:
     """Inspect whether two CDS annotations fuse across a junction in-frame, inverted, or with frameshift/stop."""
     cdsList = [
         feat for feat in product.features
-        if feat.type == "CDS" and feat.parts and all(part.isSelectable for part in feat.parts)
+        if (
+            feat.type == "CDS"
+            and feat.parts
+            and all(part.isSelectable for part in feat.parts)
+            and not product.hasUnverifiedFeatureTraversal(feat)
+        )
     ]
     if len(cdsList) < 2:
         return "none", "", ()
@@ -89,11 +108,40 @@ def checkJunctionReadingFrame(
         dist = abs(a - b)
         return min(dist, seqLen - dist) if isCircular else dist
 
-    invertedCandidate: tuple[JunctionFrameStatus, str, tuple[str, ...]] | None = None
+    def _pointInSpan(pt: int, spanStart: int, spanLen: int) -> bool:
+        if spanLen < 0:
+            return False
+        if isCircular:
+            return 0 <= ((pt - spanStart) % seqLen) <= spanLen
+        return spanStart <= pt <= spanStart + spanLen
+
+    def _seamPointDist(pt: int) -> int:
+        if isCircular:
+            seamLen = (junctionEnd - junctionStart) % seqLen
+            if seamLen > 0 and _pointInSpan(pt, junctionStart, seamLen):
+                return 0
+        else:
+            lo, hi = (junctionStart, junctionEnd) if junctionStart <= junctionEnd else (junctionEnd, junctionStart)
+            if lo <= pt <= hi:
+                return 0
+        return min(_circDist(pt, junctionStart), _circDist(pt, junctionEnd))
+
+    def _signedGap(leftThreePrime: int, rightFivePrime: int, strand: int) -> int | None:
+        direct = (rightFivePrime - leftThreePrime) if strand == 1 else (leftThreePrime - rightFivePrime)
+        candidates = [direct]
+        if isCircular:
+            candidates.extend((direct + seqLen, direct - seqLen))
+        valid = [g for g in candidates if -4 <= g <= maxGapBp]
+        if not valid:
+            return None
+        return min(valid, key=lambda g: (abs(g), 0 if g >= 0 else 1))
+
+    sameStrandCandidates: list[tuple[tuple[int, int, int], tuple[JunctionFrameStatus, str, tuple[str, ...]]]] = []
+    invertedCandidates: list[tuple[tuple[int, int], tuple[JunctionFrameStatus, str, tuple[str, ...]]]] = []
 
     for left in cdsList:
-        lStrand = left.parts[0].strand
-        if lStrand not in (1, -1) or any(p.strand != lStrand for p in left.parts):
+        lStrand = _resolvedCdsStrand(left)
+        if lStrand is None:
             continue
         lFirst, lLast = left.parts[0], left.parts[-1]
         if lFirst.start is None or lFirst.end is None or lLast.start is None or lLast.end is None:
@@ -102,11 +150,8 @@ def checkJunctionReadingFrame(
         for right in cdsList:
             if right.featureId == left.featureId:
                 continue
-            rStrands = {p.strand for p in right.parts}
-            if len(rStrands) != 1:
-                continue
-            rStrand = next(iter(rStrands))
-            if rStrand not in (1, -1):
+            rStrand = _resolvedCdsStrand(right)
+            if rStrand is None:
                 continue
             rFirst, rLast = right.parts[0], right.parts[-1]
             if rFirst.start is None or rFirst.end is None or rLast.start is None or rLast.end is None:
@@ -115,51 +160,49 @@ def checkJunctionReadingFrame(
             if rStrand != lStrand:
                 # Detect convergent or divergent opposite-strand CDS annotations near the seam.
                 rEndpoints = (rFirst.start, rFirst.end, rLast.start, rLast.end)
-                rightNear = any(
-                    _circDist(pt, junctionStart) <= maxJunctionDistBp
-                    or _circDist(pt, junctionEnd) <= maxJunctionDistBp
-                    for pt in rEndpoints
-                )
-                leftNear = (
-                    _circDist(leftThreePrime, junctionStart) <= maxJunctionDistBp
-                    or _circDist(leftThreePrime, junctionEnd) <= maxJunctionDistBp
-                )
-                if leftNear and rightNear and invertedCandidate is None:
+                rDists = [_seamPointDist(pt) for pt in rEndpoints]
+                minRDist = min(rDists)
+                lDist = _seamPointDist(leftThreePrime)
+                if lDist <= maxJunctionDistBp and minRDist <= maxJunctionDistBp:
                     lDir = "+" if lStrand == 1 else "-"
                     rDir = "+" if rStrand == 1 else "-"
-                    invertedCandidate = (
-                        "inverted",
-                        f"{left.displayLabel} ({lDir}) ↔ {right.displayLabel} ({rDir}): opposite strands",
+                    invertedCandidates.append((
+                        (lDist + minRDist, min(lDist, minRDist)),
                         (
-                            f"Adjacent CDSs {left.displayLabel} ({lDir}) and {right.displayLabel} ({rDir}) are on "
-                            "opposite strands across this junction — verify whether an insert needs flipping.",
+                            "inverted",
+                            f"{left.displayLabel} ({lDir}) ↔ {right.displayLabel} ({rDir}): opposite strands",
+                            (
+                                f"Adjacent CDSs {left.displayLabel} ({lDir}) and {right.displayLabel} ({rDir}) are on "
+                                "opposite strands across this junction — verify whether an insert needs flipping.",
+                            ),
                         ),
-                    )
+                    ))
                 continue
 
             rightFivePrime = rFirst.start if lStrand == 1 else rFirst.end
-            if lStrand == 1:
-                if leftThreePrime <= rightFivePrime:
-                    gap = rightFivePrime - leftThreePrime
-                else:
-                    gap = (rightFivePrime + seqLen - leftThreePrime) if isCircular else -1
-            else:
-                if rightFivePrime <= leftThreePrime:
-                    gap = leftThreePrime - rightFivePrime
-                else:
-                    gap = (leftThreePrime + seqLen - rightFivePrime) if isCircular else -1
-            nearJunction = (
-                _circDist(leftThreePrime, junctionStart) <= maxJunctionDistBp
-                or _circDist(leftThreePrime, junctionEnd) <= maxJunctionDistBp
-                or _circDist(rightFivePrime, junctionStart) <= maxJunctionDistBp
-                or _circDist(rightFivePrime, junctionEnd) <= maxJunctionDistBp
-            )
-            if not (nearJunction and 0 <= gap <= maxGapBp):
+            gap = _signedGap(leftThreePrime, rightFivePrime, lStrand)
+            if gap is None:
                 continue
+
+            if gap >= 0:
+                spanStart = leftThreePrime if lStrand == 1 else rightFivePrime
+                spanLen = gap
+            else:
+                spanStart = rightFivePrime if lStrand == 1 else leftThreePrime
+                spanLen = -gap
+            seamInSpan = _pointInSpan(junctionStart, spanStart, spanLen) or _pointInSpan(
+                junctionEnd, spanStart, spanLen,
+            )
+            dLeft = _seamPointDist(leftThreePrime)
+            dRight = _seamPointDist(rightFivePrime)
+            nearJunction = seamInSpan or dLeft <= maxJunctionDistBp or dRight <= maxJunctionDistBp
+            if not nearJunction:
+                continue
+
             leftCodonStart = parseIntQualifier(left, "codon_start", 1, validValues=(1, 2, 3))
             rightCodonStart = parseIntQualifier(right, "codon_start", 1, validValues=(1, 2, 3))
-            leftCoding = extractCodingBases(seqUpper, left)[leftCodonStart - 1 :]
-            rightFull = extractCodingBases(seqUpper, right)
+            leftCoding = extractCodingBases(seqUpper, left, defaultStrand=lStrand)[leftCodonStart - 1 :]
+            rightFull = extractCodingBases(seqUpper, right, defaultStrand=rStrand)
             rightPrefix = rightFull[: rightCodonStart - 1]
             rightCoding = rightFull[rightCodonStart - 1 :]
             totalOffset = len(leftCoding) + gap + (rightCodonStart - 1)
@@ -182,7 +225,13 @@ def checkJunctionReadingFrame(
                 intergenic = ""
             tailStart = max(0, len(leftCoding) - 12)
             tailStart -= tailStart % 3
-            aligned = leftCoding[tailStart:] + intergenic + rightPrefix + rightCoding[:12]
+            if gap < 0:
+                rightTailAfterOverlap = rightFull[-gap:]
+                aligned = leftCoding[tailStart:] + rightTailAfterOverlap[:12]
+                reachesRightEnd = len(rightTailAfterOverlap) <= 12 and len(rightCoding) % 3 == 0
+            else:
+                aligned = leftCoding[tailStart:] + intergenic + rightPrefix + rightCoding[:12]
+                reachesRightEnd = len(rightCoding) <= 12 and len(rightCoding) % 3 == 0
             aligned = aligned[: (len(aligned) // 3) * 3]
             translTable = parseIntQualifier(left, "transl_table", 1)
             if translTable == 1:
@@ -196,6 +245,10 @@ def checkJunctionReadingFrame(
                     aa = str(Seq(aligned).translate(table=1))
             else:
                 aa = ""
+
+            seamSpanDist = 0 if seamInSpan else min(dLeft, dRight)
+            rank = (seamSpanDist, dLeft + dRight, abs(gap))
+
             if len(leftCoding) >= 3 and len(leftCoding) % 3 == 0:
                 lastCodon = leftCoding[-3:]
                 try:
@@ -203,15 +256,19 @@ def checkJunctionReadingFrame(
                 except (TranslationError, KeyError, ValueError):
                     leftLastAa = str(Seq(lastCodon).translate(table=1))
                 if leftLastAa == "*":
-                    return (
-                        "internal_stop",
-                        f"{left.displayLabel} → {right.displayLabel}: {aa}",
+                    sameStrandCandidates.append((
+                        rank,
                         (
-                            f"Upstream CDS {left.displayLabel} retains its terminal stop codon (*) — "
-                            f"remove it if a translational fusion with {right.displayLabel} is intended "
-                            "(ignore for independent cistrons).",
+                            "internal_stop",
+                            f"{left.displayLabel} → {right.displayLabel}: {aa}",
+                            (
+                                f"Upstream CDS {left.displayLabel} retains its terminal stop codon (*) — "
+                                f"remove it if a translational fusion with {right.displayLabel} is intended "
+                                "(ignore for independent cistrons).",
+                            ),
                         ),
-                    )
+                    ))
+                    continue
             preRightPrefix = leftCoding[tailStart:] + intergenic
             preRightAligned = preRightPrefix[: (len(preRightPrefix) // 3) * 3]
             if len(preRightAligned) >= 3:
@@ -220,36 +277,54 @@ def checkJunctionReadingFrame(
                 except (TranslationError, KeyError, ValueError):
                     preRightAa = str(Seq(preRightAligned).translate(table=1))
                 if "*" in preRightAa:
-                    return (
+                    sameStrandCandidates.append((
+                        rank,
+                        (
+                            "internal_stop",
+                            f"{left.displayLabel} → {right.displayLabel}: {aa}",
+                            (
+                                f"Premature stop codon (*) across fusion seam between {left.displayLabel} "
+                                f"and {right.displayLabel}.",
+                            ),
+                        ),
+                    ))
+                    continue
+            if totalOffset % 3 != 0:
+                sameStrandCandidates.append((
+                    rank,
+                    (
+                        "frameshift",
+                        f"{left.displayLabel} → {right.displayLabel}: {aa} (offset +{totalOffset % 3} nt)",
+                        (
+                            f"CDS fusion frameshift between {left.displayLabel} and {right.displayLabel} "
+                            f"({gap} bp between annotations; net offset {totalOffset % 3} nt mod 3).",
+                        ),
+                    ),
+                ))
+                continue
+            internalAa = aa[:-1] if reachesRightEnd else aa
+            if "*" in internalAa:
+                sameStrandCandidates.append((
+                    rank,
+                    (
                         "internal_stop",
                         f"{left.displayLabel} → {right.displayLabel}: {aa}",
                         (
                             f"Premature stop codon (*) across fusion seam between {left.displayLabel} "
                             f"and {right.displayLabel}.",
                         ),
-                    )
-            if totalOffset % 3 != 0:
-                return (
-                    "frameshift",
-                    f"{left.displayLabel} → {right.displayLabel}: {aa} (offset +{totalOffset % 3} nt)",
-                    (
-                        f"CDS fusion frameshift between {left.displayLabel} and {right.displayLabel} "
-                        f"({gap} bp between annotations; net offset {totalOffset % 3} nt mod 3).",
                     ),
-                )
-            reachesRightEnd = len(rightCoding) <= 12 and len(rightCoding) % 3 == 0
-            internalAa = aa[:-1] if reachesRightEnd else aa
-            if "*" in internalAa:
-                return (
-                    "internal_stop",
-                    f"{left.displayLabel} → {right.displayLabel}: {aa}",
-                    (
-                        f"Premature stop codon (*) across fusion seam between {left.displayLabel} "
-                        f"and {right.displayLabel}.",
-                    ),
-                )
-            return "in_frame", f"{left.displayLabel} → {right.displayLabel}: {aa}", ()
+                ))
+                continue
+            sameStrandCandidates.append((
+                rank,
+                ("in_frame", f"{left.displayLabel} → {right.displayLabel}: {aa}", ()),
+            ))
 
-    if invertedCandidate is not None:
-        return invertedCandidate
+    if sameStrandCandidates:
+        sameStrandCandidates.sort(key=lambda item: item[0])
+        return sameStrandCandidates[0][1]
+    if invertedCandidates:
+        invertedCandidates.sort(key=lambda item: item[0])
+        return invertedCandidates[0][1]
     return "none", "", ()

@@ -3,6 +3,7 @@
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
+import errno
 from io import StringIO
 from pathlib import Path
 
@@ -39,6 +40,8 @@ from openplasmid.io.genbank import (
     validateStagedGenbank, writeGenbankRecord,
 )
 from openplasmid.io.snapgene import (
+    expectedSnapgeneFeatureSpans,
+    missingLiteralAngleBracketTokens,
     readSnapgene as readSnapgene,
     readSnapgeneRecord1,
     writeSnapgeneRecord,
@@ -50,18 +53,40 @@ from openplasmid.io.text_intake import (
 
 
 _FASTA_MOLECULE_HINTS: dict[str, MoleculeType] = {".faa": "protein", ".frn": "RNA"}
+_NONFATAL_DIR_SYNC_ERRNOS = frozenset((
+    errno.EACCES,
+    errno.EPERM,
+    errno.EROFS,
+    errno.EINVAL,
+    errno.EBADF,
+))
 
 # Test mock seam retained on openplasmid.io.formats.
 _readGenbankBytes = readGenbankBytes
 
 
-def _validateFastaStructure(text: str, maxRecords: int) -> tuple[str, ...]:
+def _validateFastaStructure(
+    text: str,
+    maxRecords: int,
+    *,
+    stripWhitespace: bool = False,
+    allowComments: bool = False,
+    stripGaps: bool = False,
+) -> tuple[tuple[str, ...], str, tuple[str, ...]]:
     """Check plain FASTA framing before a permissive parser can discard content."""
-    headers = []
+    headers: list[str] = []
+    normalizedLines: list[str] = []
     hasSequence = False
+    trimmedTrailing = False
+    strippedWhitespace = False
+    ignoredComments = False
+    strippedGaps = False
     for lineNumber, rawLine in enumerate(StringIO(text, newline=None), start=1):
         line = rawLine.removesuffix("\n")
         if not line.strip():
+            continue
+        if allowComments and line.lstrip(" \t").startswith(";"):
+            ignoredComments = True
             continue
         if line.startswith(">"):
             if headers and not hasSequence:
@@ -74,26 +99,52 @@ def _validateFastaStructure(text: str, maxRecords: int) -> tuple[str, ...]:
             if "\x00" in line:
                 raise ValueError(f"FASTA record {ordinal} header contains a NUL at line {lineNumber}.")
             headers.append(line[1:])
+            normalizedLines.append(line)
             hasSequence = False
         else:
             if not headers:
                 raise ValueError(f"Expected a FASTA header starting with > at line {lineNumber}.")
-            if any(character.isspace() for character in line):
-                raise ValueError(
-                    f"FASTA record {len(headers)} has whitespace inside sequence line {lineNumber}."
-                )
-            if not line.isascii() or not all(
-                character.isalpha() or character == "*" for character in line
+            cleaned = line.rstrip(" \t")
+            if len(cleaned) != len(line):
+                trimmedTrailing = True
+            if any(character.isspace() for character in cleaned):
+                if not stripWhitespace:
+                    raise ValueError(
+                        f"FASTA record {len(headers)} has whitespace inside sequence line {lineNumber}."
+                    )
+                cleaned = "".join(cleaned.split())
+                strippedWhitespace = True
+            if "-" in cleaned:
+                if not stripGaps:
+                    raise ValueError(
+                        f"FASTA record {len(headers)} has an invalid sequence line at line {lineNumber}."
+                    )
+                cleaned = cleaned.replace("-", "")
+                strippedGaps = True
+            if not cleaned.isascii() or not all(
+                character.isalpha() or character == "*" for character in cleaned
             ):
                 raise ValueError(
                     f"FASTA record {len(headers)} has an invalid sequence line at line {lineNumber}."
                 )
-            hasSequence = True
+            if cleaned:
+                normalizedLines.append(cleaned)
+                hasSequence = True
     if not headers:
         raise ValueError("The file contains no FASTA records.")
     if not hasSequence:
         raise ValueError(f"The final FASTA record {len(headers)} has no sequence.")
-    return tuple(headers)
+    warnings: list[str] = []
+    if trimmedTrailing:
+        warnings.append("Trimmed trailing whitespace from FASTA sequence line(s).")
+    if strippedWhitespace:
+        warnings.append("Stripped whitespace from FASTA sequence line(s).")
+    if ignoredComments:
+        warnings.append("Ignored ';' comment line(s) in FASTA input.")
+    if strippedGaps:
+        warnings.append("Stripped '-' alignment gap character(s) from FASTA sequence(s).")
+    normalizedText = "\n".join(normalizedLines) + "\n"
+    return tuple(headers), normalizedText, tuple(warnings)
 
 
 def _inferFastaMoleculeType(sequence: str) -> MoleculeType:
@@ -113,17 +164,27 @@ def _inferFastaMoleculeType(sequence: str) -> MoleculeType:
 def readFastaBytes(
     sourcePath: Path, resolvedPath: Path, raw: bytes, moleculeType: MoleculeType | None,
     maxRecords: int = MAX_RECORDS,
+    *,
+    stripWhitespace: bool = False,
+    allowComments: bool = False,
+    stripGaps: bool = False,
 ) -> SequenceImportResult:
     """Parse the already captured source bytes without reopening the file."""
     validateRecordLimit(maxRecords)
     text = decodeFormatText(raw, "plain FASTA")
-    headers = _validateFastaStructure(text, maxRecords)
+    headers, normalizedText, structureWarnings = _validateFastaStructure(
+        text,
+        maxRecords,
+        stripWhitespace=stripWhitespace,
+        allowComments=allowComments,
+        stripGaps=stripGaps,
+    )
     source = SourceArtifact.fromCapture(sourcePath.name, raw)
     suffix = sourcePath.suffix.lower()
     hintedType = _FASTA_MOLECULE_HINTS.get(suffix)
     records = []
     suspectProteinWarnings: list[str] = []
-    for index, record in enumerate(SeqIO.parse(StringIO(text, newline=None), "fasta")):
+    for index, record in enumerate(SeqIO.parse(StringIO(normalizedText, newline=None), "fasta")):
         if index >= len(headers):
             raise ValueError("The FASTA parser changed the validated record count.")
         # SeqIO trims trailing header whitespace; the captured header is authoritative here.
@@ -192,6 +253,7 @@ def readFastaBytes(
         warnings.append("Repeated external identifiers were kept as distinct internal records.")
     if suffix not in FASTA_EXTENSIONS:
         warnings.append("FASTA content was read from a nonstandard filename extension.")
+    warnings.extend(structureWarnings)
     interpretation = "automatic" if moleculeType is None else f"chosen:{moleculeType}"
     return SequenceImportResult(
         tuple(records), source, resolvedPath, tuple(warnings), Bio.__version__, "fasta", raw,
@@ -202,6 +264,7 @@ def readFastaBytes(
 def readFasta(
     path: str | Path, *, moleculeType: MoleculeType | None = None,
     maxBytes: int = MAX_FILE_BYTES, maxRecords: int = MAX_RECORDS,
+    stripWhitespace: bool = False, allowComments: bool = False, stripGaps: bool = False,
 ) -> SequenceImportResult:
     """Read one or more plain, unaligned FASTA records through Biopython SeqIO.
 
@@ -222,23 +285,35 @@ def readFasta(
         OSError: The input cannot be read.
         ValueError: Encoding, FASTA structure or chosen alphabet is invalid,
             or automatic interpretation encounters nucleotide-only mixed T/U.
-            Blank records, comments, aligned gaps and sequence-line whitespace
-            are unsupported. No partial result is returned on invalid input.
+            Blank records, comments, aligned gaps and internal sequence-line
+            whitespace are unsupported unless opted in. No partial result is
+            returned on invalid input.
     """
-    return readFastaBytes(*captureSourcePaths(path, maxBytes), moleculeType, maxRecords)
+    return readFastaBytes(
+        *captureSourcePaths(path, maxBytes),
+        moleculeType,
+        maxRecords,
+        stripWhitespace=stripWhitespace,
+        allowComments=allowComments,
+        stripGaps=stripGaps,
+    )
 
 
 def captureTextFile(
     path: Path, *, allowStructured: bool = False, moleculeType: MoleculeType | None = None,
+    allowGenbankRecovery: bool = False,
 ) -> PlainTextSource | SequenceImportResult:
     """Read the input once and select its parser as the desktop Open action does."""
     sourcePath, resolvedPath, raw = captureSourcePaths(path, MAX_FILE_BYTES)
     detected = detectSequenceFormat(
-        raw, literalProtein=not allowStructured and moleculeType in (None, "protein"),
+        raw,
+        literalProtein=not allowStructured and moleculeType in (None, "protein"),
+        allowGenbankPreamble=allowGenbankRecovery,
     )
     if allowStructured and detected is not None:
         return _readStructuredBytes(
             sourcePath, resolvedPath, raw, detected, moleculeType, None, MAX_RECORDS,
+            allowGenbankRecovery=allowGenbankRecovery,
         )
     requireTextSource(sourcePath, detected)
     return PlainTextSource(sourcePath, resolvedPath, raw)
@@ -249,6 +324,8 @@ def readSequence(
     formatName: SequenceFormat | None = None,
     confirmNormalization: Callable[[TextNormalization], bool] | None = None,
     maxBytes: int = MAX_FILE_BYTES, maxRecords: int = MAX_RECORDS,
+    stripWhitespace: bool = False, allowComments: bool = False, stripGaps: bool = False,
+    allowGenbankRecovery: bool = False,
 ) -> SequenceImportResult:
     """Open a sequence exchange file with one bounded byte capture.
 
@@ -276,14 +353,19 @@ def readSequence(
     if formatName == "text":
         return readTextBytes(sourcePath, resolvedPath, raw, moleculeType, confirmNormalization)
     return _readStructuredBytes(
-        sourcePath, resolvedPath, raw, detectSequenceFormat(raw), moleculeType, formatName,
-        maxRecords,
+        sourcePath, resolvedPath, raw,
+        detectSequenceFormat(raw, allowGenbankPreamble=allowGenbankRecovery),
+        moleculeType, formatName, maxRecords,
+        stripWhitespace=stripWhitespace, allowComments=allowComments, stripGaps=stripGaps,
+        allowGenbankRecovery=allowGenbankRecovery,
     )
 
 
 def _readStructuredBytes(
     sourcePath: Path, resolvedPath: Path, raw: bytes, detected: SequenceFormat | None,
     moleculeType: MoleculeType | None, formatName: SequenceFormat | None, maxRecords: int,
+    *, stripWhitespace: bool = False, allowComments: bool = False, stripGaps: bool = False,
+    allowGenbankRecovery: bool = False,
 ) -> SequenceImportResult:
     suffix = sourcePath.suffix.lower()
     if detected == "abif" or detected is None and (suffix in ABIF_EXTENSIONS or formatName == "abif"):
@@ -300,28 +382,46 @@ def _readStructuredBytes(
             raw, sourcePath, "declared", (trace,),
         )
     if detected == "genbank":
-        return readGenbankBytes(sourcePath, resolvedPath, raw, maxRecords)
+        return readGenbankBytes(
+            sourcePath, resolvedPath, raw, maxRecords, allowRecovery=allowGenbankRecovery,
+        )
     if detected == "snapgene" or (suffix in SNAPGENE_EXTENSIONS and formatName is None):
         return readSnapgeneRecord1(sourcePath, resolvedPath, raw)
     if detected == "fasta" or formatName == "fasta":
-        return readFastaBytes(sourcePath, resolvedPath, raw, moleculeType, maxRecords)
+        return readFastaBytes(
+            sourcePath, resolvedPath, raw, moleculeType, maxRecords,
+            stripWhitespace=stripWhitespace, allowComments=allowComments, stripGaps=stripGaps,
+        )
     if formatName == "genbank" or suffix in GENBANK_IMPORT_EXTENSIONS and formatName is None:
-        return readGenbankBytes(sourcePath, resolvedPath, raw, maxRecords)
+        return readGenbankBytes(
+            sourcePath, resolvedPath, raw, maxRecords, allowRecovery=allowGenbankRecovery,
+        )
     if formatName == "snapgene":
         return readSnapgeneRecord1(sourcePath, resolvedPath, raw)
     if suffix in FASTA_EXTENSIONS:
-        return readFastaBytes(sourcePath, resolvedPath, raw, moleculeType, maxRecords)
+        return readFastaBytes(
+            sourcePath, resolvedPath, raw, moleculeType, maxRecords,
+            stripWhitespace=stripWhitespace, allowComments=allowComments, stripGaps=stripGaps,
+        )
     raise ValueError(
         "No supported sequence format was detected. Headerless text requires explicit text intake "
         "and a molecule type."
     )
 
 
-def _exportHeader(revision: SequenceRevision, header: str | None) -> str:
+def _exportHeader(
+    revision: SequenceRevision, header: str | None, *, includeDescription: bool = False,
+) -> str:
     if header is None:
         originalHeader = (revision.sourceFormat == "fasta" and revision.name == revision.sourceId
                           and not revision.features)
-        header = revision.description if originalHeader else revision.name
+        if originalHeader:
+            header = revision.description
+        elif includeDescription:
+            desc = " ".join(revision.description.splitlines()).strip()
+            header = f"{revision.name} {desc}" if desc and desc != revision.name else revision.name
+        else:
+            header = revision.name
     if (
         not isinstance(header, str) or not header.strip()
         or header.splitlines() != [header] or "\x00" in header
@@ -418,6 +518,15 @@ def _validateStagedExport(
         expectedTopology = "circular" if revision.topology == "circular" else "linear"
         if reopened.topology != expectedTopology:
             raise ValueError("Staged SnapGene export changed the record topology.")
+        expectedFeatures = expectedSnapgeneFeatureSpans(revision)
+        actualFeatures = [
+            (feature.type, tuple((part.start, part.end) for part in feature.parts))
+            for feature in reopened.features
+        ]
+        if len(reopened.features) != len(expectedFeatures) or actualFeatures != expectedFeatures:
+            raise ValueError("Staged SnapGene export changed feature count or coordinates.")
+        if missingLiteralAngleBracketTokens(revision.description, reopened.description):
+            raise ValueError("Staged SnapGene export changed literal angle-bracket description text.")
     else:
         if formatName == "fasta":
             result = readFastaBytes(stagedPath, stagedPath, raw, revision.moleculeType)
@@ -458,6 +567,7 @@ def stageFormattedSequenceExport(
     protectedPaths: Iterable[str | Path] = (),
     recoverCds: Callable[[SequenceRevision, SeqRecord], None] | None = None,
     omitUnstrandedFeatures: bool = False,
+    includeDescription: bool = False,
 ) -> Iterator[StagedSequenceExport | None]:
     """Stage bytes for a file or project export, and ask for approval when required."""
     destinationPath = resolveExportDestination(path)
@@ -475,13 +585,17 @@ def stageFormattedSequenceExport(
     expected: SeqRecord | None = None
     strandWarnings: tuple[str, ...] = ()
 
+    effectiveHeader = header
+    if selectedFormat == "fasta" and header is None and includeDescription:
+        effectiveHeader = _exportHeader(revision, None, includeDescription=True)
+
     def writeStaged(stagedPath: Path) -> tuple[str | None, tuple[str, ...]]:
         nonlocal expected, strandWarnings
         if selectedFormat == "genbank":
             expected, strandWarnings = buildGenbankExchangeRecord(
                 revision, recoverCds, omitUnstrandedFeatures=omitUnstrandedFeatures,
             )
-        return _writeStagedSequence(stagedPath, revision, selectedFormat, header, expected)
+        return _writeStagedSequence(stagedPath, revision, selectedFormat, effectiveHeader, expected)
 
     def validateStaged(
         stagedPath: Path, raw: bytes, emittedName: str | None, writerWarnings: tuple[str, ...],
@@ -511,6 +625,7 @@ def writeSequence(
     confirm: Callable[[SequenceExportResult], bool] | None = None,
     protectedPaths: Iterable[str | Path] = (),
     omitUnstrandedFeatures: bool = False,
+    includeDescription: bool = False,
 ) -> SequenceExportResult | None:
     """Validate and publish one exchange file without mutating the input revision.
 
@@ -526,10 +641,26 @@ def writeSequence(
     with stageFormattedSequenceExport(
         revision, path, formatName=formatName, header=header, confirm=confirm,
         protectedPaths=protectedPaths, omitUnstrandedFeatures=omitUnstrandedFeatures,
+        includeDescription=includeDescription,
     ) as staged:
         if staged is None:
             return None
         destinationPath = staged.report.destinationPath
         publishStagedExport(staged.path, destinationPath, staged.destinationVersion)
-        syncDirectory(destinationPath.parent)
+        try:
+            syncDirectory(destinationPath.parent)
+        except OSError as error:
+            if error.errno not in _NONFATAL_DIR_SYNC_ERRNOS:
+                detail = error.strerror or str(error)
+                message = (
+                    f"Wrote {destinationPath}, but directory sync failed for "
+                    f"{destinationPath.parent}: {detail}"
+                )
+                if error.errno is not None:
+                    raise OSError(
+                        error.errno,
+                        message,
+                        error.filename or str(destinationPath.parent),
+                    ) from error
+                raise OSError(message) from error
         return staged.report

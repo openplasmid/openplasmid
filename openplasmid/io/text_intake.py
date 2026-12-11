@@ -29,8 +29,20 @@ from openplasmid.io.atomic_io import (
 
 _SNAPGENE_COOKIE = b"\x09\x00\x00\x00\x0eSnapGene"
 _GENBANK_TEXT_MARKER = re.compile(rb"LOCUS[ \t]+[^ \t\r\n]")
+_GENBANK_PREAMBLE_LINE = re.compile(rb"LOCUS[ \t]+\S.*[ \t][0-9]+[ \t]+bp\b")
 _LITERAL_TEXT = re.compile(rb"[A-Za-z* \t\r\n]+\Z")
 _UNTITLED_TEXT_LABEL = "Untitled sequence"
+
+CLIPBOARD_INVISIBLE_SPACE_CHARS = ("\u00a0", "\u200b", "\u200c", "\u200d", "\u2060")
+CLIPBOARD_INVISIBLE_SPACE_TABLE = str.maketrans("", "", "".join(CLIPBOARD_INVISIBLE_SPACE_CHARS))
+_ASCII_TEXT_STRIP_TABLE = str.maketrans("", "", " \t\r\n")
+_TEXT_WITH_NUMBERING_STRIP_TABLE = str.maketrans("", "", " \t\r\n0123456789")
+
+
+def stripClipboardInvisibleSpaces(text: str) -> tuple[str, int]:
+    """Remove clipboard invisible spacing in O(N) time, returning (cleaned, removedCount)."""
+    cleaned = text.translate(CLIPBOARD_INVISIBLE_SPACE_TABLE)
+    return cleaned, len(text) - len(cleaned)
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +52,7 @@ class TextNormalization:
     sequence: str
     groupingCharactersRemoved: int
     lineBreaksRemoved: int
+    hasInitialBom: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +65,7 @@ class PlainTextSource:
 
     def preview(
         self, moleculeType: MoleculeType, *, maxLetters: int | None = None,
+        stripNumbering: bool = False,
     ) -> tuple[SequenceImportResult, TextNormalization | None]:
         """Prepare a record and show the formatting removed before accepting the import."""
         requireTextSource(
@@ -60,10 +74,13 @@ class PlainTextSource:
         )
         return prepareTextBytes(
             self.sourcePath, self.resolvedPath, self.captureBytes, moleculeType, maxLetters,
+            stripNumbering=stripNumbering,
         )
 
 
-def detectSequenceFormat(raw: bytes, *, literalProtein: bool = False) -> SequenceFormat | None:
+def detectSequenceFormat(
+    raw: bytes, *, literalProtein: bool = False, allowGenbankPreamble: bool = False,
+) -> SequenceFormat | None:
     """Detect structured sequence framing from leading source bytes."""
     if raw.startswith(b"ABIF") and len(raw) >= 6 and raw[4] <= 1:
         return "abif"
@@ -78,6 +95,10 @@ def detectSequenceFormat(raw: bytes, *, literalProtein: bool = False) -> Sequenc
         return "genbank"
     if start.startswith(b">"):
         return "fasta"
+    if allowGenbankPreamble:
+        for line in raw[:8192].splitlines():
+            if _GENBANK_PREAMBLE_LINE.match(line):
+                return "genbank"
     return None
 
 
@@ -90,13 +111,18 @@ def requireTextSource(sourcePath: Path | None, detectedFormat: SequenceFormat | 
 
 def prepareTextBytes(
     sourcePath: Path | None, resolvedPath: Path | None, raw: bytes, moleculeType: MoleculeType | None,
-    maxLetters: int | None = None,
+    maxLetters: int | None = None, *, stripNumbering: bool = False,
 ) -> tuple[SequenceImportResult, TextNormalization | None]:
-    """Validate ASCII plain-text bytes and build an import result with normalization preview."""
-    text = decodeFormatText(raw, "plain text", allowBom=sourcePath is not None)
+    """Validate plain-text bytes and build an import result with normalization preview."""
+    hasInitialBom = raw.startswith(b"\xef\xbb\xbf")
+    text = decodeFormatText(raw, "plain text", allowBom=True)
+    invisibleRemoved = 0
+    if sourcePath is None or stripNumbering:
+        text, invisibleRemoved = stripClipboardInvisibleSpaces(text)
     if not text.isascii():
         raise ValueError("Plain text contains non-ASCII sequence or grouping symbols.")
-    sequence = text.translate(str.maketrans("", "", " \t\r\n"))
+    stripTable = _TEXT_WITH_NUMBERING_STRIP_TABLE if stripNumbering else _ASCII_TEXT_STRIP_TABLE
+    sequence = text.translate(stripTable)
     if maxLetters is not None and len(sequence) > maxLetters:
         raise ValueError(f"The viewer supports up to {maxLetters:,} total sequence letters.")
     record = SeqRecord(
@@ -112,8 +138,9 @@ def prepareTextBytes(
         )
     except ValueError as error:
         raise ValueError(f"Plain text record 1: {error}") from error
-    grouping = text.count(" ") + text.count("\t")
-    lineBreaks = text.count("\n") + text.count("\r") - text.count("\r\n")
+    rawLineBreaks = text.count("\n") + text.count("\r")
+    lineBreaks = rawLineBreaks - text.count("\r\n")
+    grouping = (len(text) - len(sequence) - rawLineBreaks) + invisibleRemoved
     warnings = [
         f"Caller-selected {moleculeType} interpretation applies to the plain-text sequence.",
         "Plain text has no biological name, so a display label was generated.",
@@ -121,7 +148,7 @@ def prepareTextBytes(
     ]
     preview = None
     if grouping or lineBreaks:
-        preview = TextNormalization(sequence, grouping, lineBreaks)
+        preview = TextNormalization(sequence, grouping, lineBreaks, hasInitialBom=hasInitialBom)
         warnings.append(
             f"Removed {grouping} ASCII grouping characters and {lineBreaks} line breaks."
         )
@@ -138,12 +165,15 @@ def prepareTextBytes(
 def readTextBytes(
     sourcePath: Path | None, resolvedPath: Path | None, raw: bytes, moleculeType: MoleculeType | None,
     confirmNormalization: Callable[[TextNormalization], bool] | None = None,
+    *, stripNumbering: bool = False,
 ) -> SequenceImportResult:
     """Parse captured plain-text bytes, requiring confirmation when whitespace was removed."""
     requireTextSource(
         sourcePath, detectSequenceFormat(raw, literalProtein=moleculeType == "protein"),
     )
-    result, preview = prepareTextBytes(sourcePath, resolvedPath, raw, moleculeType)
+    result, preview = prepareTextBytes(
+        sourcePath, resolvedPath, raw, moleculeType, stripNumbering=stripNumbering,
+    )
     if preview is not None:
         if confirmNormalization is None:
             raise ValueError("Plain text record 1: normalization requires confirmation.")
@@ -156,6 +186,7 @@ def readText(
     path: str | Path, *, moleculeType: MoleculeType,
     confirmNormalization: Callable[[TextNormalization], bool] | None = None,
     maxBytes: int = MAX_FILE_BYTES,
+    stripNumbering: bool = False,
 ) -> SequenceImportResult:
     """Read one explicitly typed UTF-8 text sequence with no structured header.
 
@@ -163,26 +194,36 @@ def readText(
     receives the preview and must return True for intake. Invalid or unconfirmed
     input raises ValueError. An unreadable path raises OSError.
     """
-    return readTextBytes(*captureSourcePaths(path, maxBytes), moleculeType, confirmNormalization)
+    return readTextBytes(
+        *captureSourcePaths(path, maxBytes), moleculeType, confirmNormalization,
+        stripNumbering=stripNumbering,
+    )
 
 
 def readPastedText(
     text: str, *, moleculeType: MoleculeType,
     confirmNormalization: Callable[[TextNormalization], bool] | None = None,
     maxBytes: int = MAX_FILE_BYTES,
+    stripNumbering: bool = False,
 ) -> SequenceImportResult:
     """Capture and read literal pasted text with the same confirmation as readText.
 
     The capture retains the original text as UTF-8 bytes. Pasted input has no path.
     """
     capture = capturePastedText(text, maxBytes=maxBytes)
-    return readTextBytes(None, None, capture.captureBytes, moleculeType, confirmNormalization)
+    return readTextBytes(
+        None, None, capture.captureBytes, moleculeType, confirmNormalization,
+        stripNumbering=stripNumbering,
+    )
 
 
 def capturePastedText(text: str, *, maxBytes: int = MAX_FILE_BYTES) -> PlainTextSource:
     """Capture literal pasted text independently of any external file."""
     validateByteLimit(maxBytes)
     checkCaptureSize(len(text), maxBytes)
-    if not text.isascii():
+    raw = text.encode("utf-8")
+    checkCaptureSize(len(raw), maxBytes)
+    cleaned, _ = stripClipboardInvisibleSpaces(text.removeprefix("\ufeff"))
+    if not cleaned.isascii():
         raise ValueError("Plain text contains non-ASCII sequence or grouping symbols.")
-    return PlainTextSource(None, None, text.encode("utf-8"))
+    return PlainTextSource(None, None, raw)

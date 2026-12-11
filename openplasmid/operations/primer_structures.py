@@ -23,6 +23,9 @@ _HAIRPIN_MIN_TM_C = 37.0
 _DIMER_MIN_TM_C = 30.0
 _THREE_PRIME_DIMER_MAX_DG37 = -5.0
 _THREE_PRIME_DIMER_MIN_TM_C = 15.0
+_INTERNAL_DIMER_MIN_BP = 8
+_INTERNAL_DIMER_MAX_DG37 = -7.0
+_INTERNAL_DIMER_MIN_TM_C = 15.0
 _DEFAULT_CHEMISTRY = PrimerChemistry()
 ISOTHERMAL_GIBSON_CHEMISTRY = PrimerChemistry(
     monovalentMm=50.0,
@@ -51,12 +54,14 @@ SANGER_SEQUENCING_CHEMISTRY = PrimerChemistry(
 _NN_MODEL = "nearest-neighbor"
 _LONG_MODEL = "long-oligo approximation"
 _IUPAC_RANGE_MODEL = "IUPAC nearest-neighbor range"
-_STRUCTURE_ENGINE_VERSION = "1.1"
+_STRUCTURE_ENGINE_VERSION = "1.2"
 
 _COMPLEMENT = {"A": "T", "T": "A", "C": "G", "G": "C"}
+_WOBBLE_PAIRS = frozenset({("G", "T"), ("T", "G")})
 
-# SantaLucia & Hicks (2004) DNA hairpin loop initiation ΔG°37 (kcal/mol) for 3–9 nt loops.
-_HAIRPIN_LOOP_DG37 = {
+# SantaLucia & Hicks (2004) Table 4 DNA hairpin loop initiation ΔG°37 (kcal/mol)
+# + Eq. 7 Jacobson-Stockmayer scaling for uncatalogued loop sizes 11–30 nt.
+_HAIRPIN_LOOP_DG37: dict[int, float] = {
     3: 3.5,
     4: 3.5,
     5: 3.3,
@@ -64,9 +69,48 @@ _HAIRPIN_LOOP_DG37 = {
     7: 4.2,
     8: 4.3,
     9: 4.5,
+    10: 4.6,
+    12: 5.0,
+    14: 5.1,
 }
+for _loopN in range(3, _STRUCTURE_MAX_LOOP + 1):
+    if _loopN not in _HAIRPIN_LOOP_DG37:
+        _anchor = 14 if _loopN > 14 else 9
+        _HAIRPIN_LOOP_DG37[_loopN] = (
+            _HAIRPIN_LOOP_DG37[_anchor]
+            + 2.44 * _GAS_CONSTANT_CAL * _STRUCTURE_TEMPERATURE_K * log(_loopN / float(_anchor)) / 1000.0
+        )
+
+# SantaLucia & Hicks (2004) Table 4 stabilizing triloop and tetraloop ΔG°37 bonuses (kcal/mol),
+# keyed by 5'-closingBase + loop + 3'-closingBase.
+_TRILOOP_BONUSES_DG37: dict[str, float] = {
+    "CGAAG": -2.1,
+    "CGATG": -1.5,
+    "CGTAG": -1.5,
+    "CGCAG": -1.5,
+}
+_TETRALOOP_BONUSES_DG37: dict[str, float] = {
+    "CGAAAG": -1.5,
+    "CGAGAG": -1.5,
+    "CGCAAG": -1.6,
+    "CGTAAG": -1.5,
+    "CGTTAG": -1.5,
+    "GGAAAC": -1.0,
+    "GGAGAC": -1.0,
+    "GGCAAC": -1.0,
+    "GGTAAC": -1.0,
+    "GGTTAC": -1.0,
+}
+
+# SantaLucia & Hicks (2004) Table 3 bulge loop initiation ΔG°37 (kcal/mol) for 1–3 nt bulges.
+_BULGE_LOOP_DG37: dict[int, float] = {
+    1: 4.0,
+    2: 4.8,
+    3: 5.5,
+}
+
 # Average internal 1x1 mismatch enthalpy/entropy penalty (SantaLucia & Hicks 2004)
-# used only when bridging two flanking Watson-Crick stems lowers overall ΔG°37.
+# used only when bridging two flanking stems lowers overall ΔG°37.
 _INTERNAL_MISMATCH_DH = 2.0
 _INTERNAL_MISMATCH_DS = 3.5
 
@@ -96,7 +140,9 @@ def _chemistrySummary(chemistry: PrimerChemistry) -> str:
 
 
 def _monovalentEquivalentM(chemistry: PrimerChemistry) -> float:
-    """Return effective monovalent Na+ molarity using von Ahsen et al. (2001)."""
+    """Return effective monovalent Na+ molarity using von Ahsen et al. (2001) or pure Na+ for Owczarzy 2004."""
+    if chemistry.saltModel == "owczarzy_2004":
+        return chemistry.monovalentMm / 1000.0
     freeMgMm = max(0.0, chemistry.magnesiumMm - chemistry.dntpMm)
     return (chemistry.monovalentMm / 1000.0) + 0.120 * sqrt(freeMgMm)
 
@@ -112,12 +158,14 @@ def _saltEntropyCorrection(
     """Return salt entropy correction (cal/mol/K) consistent with the active saltModel."""
     saltcorr = _SALT_CORR_CODE.get(chemistry.saltModel, 5)
     if saltcorr in (6, 7) and gcReferenceSeq:
+        mgMm = 0.0 if chemistry.saltModel == "owczarzy_2004" else chemistry.magnesiumMm
+        dntpMm = 0.0 if chemistry.saltModel == "owczarzy_2004" else chemistry.dntpMm
         corr = MeltingTemp.salt_correction(
             Na=chemistry.monovalentMm,
             K=0,
             Tris=0,
-            Mg=chemistry.magnesiumMm,
-            dNTPs=chemistry.dntpMm,
+            Mg=mgMm,
+            dNTPs=dntpMm,
             method=saltcorr,
             seq=gcReferenceSeq,
         )
@@ -156,21 +204,34 @@ def structureModelDescription(chemistry: PrimerChemistry | None = None) -> str:
     )
 
 
-def _wcStack(topLeft: str, topRight: str, bottomLeft: str, bottomRight: str) -> tuple[float, float]:
-    """Return (ΔH kcal/mol, ΔS cal/mol/K) for a Watson-Crick nearest-neighbor step."""
+def _isWcPair(leftBase: str, rightBase: str) -> bool:
+    return _COMPLEMENT.get(leftBase) == rightBase
+
+
+def _isPaired(leftBase: str, rightBase: str) -> bool:
+    """Return whether two bases form a Watson-Crick or G·T wobble pair."""
+    return _COMPLEMENT.get(leftBase) == rightBase or (leftBase, rightBase) in _WOBBLE_PAIRS
+
+
+def _nnStep(topLeft: str, topRight: str, bottomLeft: str, bottomRight: str) -> tuple[float, float]:
+    """Return (ΔH kcal/mol, ΔS cal/mol/K) for a Watson-Crick or G·T wobble nearest-neighbor step."""
     key = f"{topLeft}{topRight}/{bottomLeft}{bottomRight}"
-    if key in MeltingTemp.DNA_NN3:
-        return MeltingTemp.DNA_NN3[key]
     revKey = f"{bottomRight}{bottomLeft}/{topRight}{topLeft}"
-    return MeltingTemp.DNA_NN3[revKey]
+    if _isWcPair(topLeft, bottomLeft) and _isWcPair(topRight, bottomRight):
+        if key in MeltingTemp.DNA_NN3:
+            return MeltingTemp.DNA_NN3[key]
+        return MeltingTemp.DNA_NN3[revKey]
+    if key in MeltingTemp.DNA_IMM1:
+        return MeltingTemp.DNA_IMM1[key]
+    return MeltingTemp.DNA_IMM1[revKey]
 
 
 def _stemThermodynamics(topStrand: str, bottomStrand: str) -> tuple[float, float]:
-    """Sum SantaLucia DNA_NN3 nearest-neighbor ΔH and ΔS for a Watson-Crick stem."""
+    """Sum SantaLucia nearest-neighbor ΔH and ΔS for a Watson-Crick / G·T wobble stem."""
     dh = 0.0
     ds = 0.0
     for idx in range(len(topStrand) - 1):
-        stepDh, stepDs = _wcStack(
+        stepDh, stepDs = _nnStep(
             topStrand[idx], topStrand[idx + 1], bottomStrand[idx], bottomStrand[idx + 1],
         )
         dh += stepDh
@@ -178,15 +239,17 @@ def _stemThermodynamics(topStrand: str, bottomStrand: str) -> tuple[float, float
     return dh, ds
 
 
-def _terminalInit(base: str) -> tuple[float, float]:
-    return MeltingTemp.DNA_NN3["init_A/T"] if base in ("A", "T") else MeltingTemp.DNA_NN3["init_G/C"]
+def _terminalInit(base: str, mateBase: str = "") -> tuple[float, float]:
+    if base in ("A", "T") or mateBase in ("A", "T"):
+        return MeltingTemp.DNA_NN3["init_A/T"]
+    return MeltingTemp.DNA_NN3["init_G/C"]
 
 
 def _mismatchPenalty(
     leftTop: str, mmTop: str, rightTop: str,
     leftBot: str, mmBot: str, rightBot: str,
 ) -> tuple[float, float]:
-    """Look up SantaLucia DNA_IMM1 internal 1x1 mismatch enthalpy/entropy for two flanking WC pairs."""
+    """Look up SantaLucia DNA_IMM1 internal 1x1 mismatch enthalpy/entropy for two flanking pairs."""
     k1 = f"{leftTop}{mmTop}/{leftBot}{mmBot}"
     k2 = f"{mmTop}{rightTop}/{mmBot}{rightBot}"
     r1 = f"{mmBot}{leftBot}/{mmTop}{leftTop}"
@@ -205,10 +268,16 @@ def _hairpinLoopPenalty(loopLength: int) -> tuple[float, float]:
         dg37 = _HAIRPIN_LOOP_DG37[loopLength]
     else:
         dg37 = (
-            _HAIRPIN_LOOP_DG37[9]
-            + 2.44 * _GAS_CONSTANT_CAL * _STRUCTURE_TEMPERATURE_K * log(loopLength / 9.0) / 1000.0
+            _HAIRPIN_LOOP_DG37[14]
+            + 2.44 * _GAS_CONSTANT_CAL * _STRUCTURE_TEMPERATURE_K * log(loopLength / 14.0) / 1000.0
         )
     # Loop initiation is entropically driven (ΔH = 0, ΔS = -ΔG37 / T_ref).
+    return 0.0, -(dg37 * 1000.0) / _STRUCTURE_TEMPERATURE_K
+
+
+def _bulgeLoopPenalty(bulgeLength: int) -> tuple[float, float]:
+    """Return entropic (ΔH kcal/mol, ΔS cal/mol/K) initiation penalty for a 1–3 nt bulge loop."""
+    dg37 = _BULGE_LOOP_DG37[bulgeLength]
     return 0.0, -(dg37 * 1000.0) / _STRUCTURE_TEMPERATURE_K
 
 
@@ -236,85 +305,157 @@ class _SantaLuciaStructureEngine:
     def _hairpinStructure(self, sequence: str) -> _RawStructure:
         length = len(sequence)
         best: _RawStructure | None = None
+        minTm = max(_HAIRPIN_MIN_TM_C, self._temperatureC)
+
+        def evaluateStem(
+            leftIdx: int,
+            rightIdx: int,
+            stemLength: int,
+            stemDh: float,
+            stemDs: float,
+            prevTop: str,
+            prevBot: str,
+            defectUsed: bool,
+            phosphateSteps: int,
+            loopClosingTop: str,
+            loopClosingBot: str,
+            loopStart: int,
+            loopEnd: int,
+            gcBases: str,
+        ) -> None:
+            nonlocal best
+            if stemLength >= 2:
+                # Unimolecular hairpin uses loop initiation plus terminal A-T end penalty if outer pair has A/T.
+                endDh, endDs = (2.2, 6.9) if (prevTop in ("A", "T") or prevBot in ("A", "T")) else (0.0, 0.0)
+                loopLength = loopEnd - loopStart
+                loopDh, loopDs = _hairpinLoopPenalty(loopLength)
+                closeDh, closeDs = 0.0, 0.0
+                if loopLength == 3:
+                    # SantaLucia & Hicks (2004) Eq. 8: +0.5 kcal/mol penalty only for 3-nt loop A-T / G-T closure.
+                    if loopClosingTop + loopClosingBot in ("AT", "TA", "GT", "TG"):
+                        closeDh += 0.5
+                    motif = loopClosingTop + sequence[loopStart:loopEnd] + loopClosingBot
+                    if motif in _TRILOOP_BONUSES_DG37:
+                        closeDh += _TRILOOP_BONUSES_DG37[motif]
+                else:
+                    tmmKey = f"{loopClosingTop}{sequence[loopStart]}/{loopClosingBot}{sequence[loopEnd - 1]}"
+                    tmm = MeltingTemp.DNA_TMM1.get(tmmKey)
+                    if tmm is not None:
+                        closeDh += tmm[0]
+                        closeDs += tmm[1]
+                    if loopLength == 4:
+                        motif = loopClosingTop + sequence[loopStart:loopEnd] + loopClosingBot
+                        if motif in _TETRALOOP_BONUSES_DG37:
+                            closeDh += _TETRALOOP_BONUSES_DG37[motif]
+                totalDh = stemDh + endDh + loopDh + closeDh
+                saltDs = _saltEntropyCorrection(
+                    gcBases,
+                    phosphateSteps,
+                    totalDh,
+                    self._chemistry,
+                    lnNaEq=self._lnNaEq,
+                )
+                totalDs = stemDs + endDs + loopDs + closeDs + saltDs
+                if totalDh < 0.0 and totalDs < 0.0:
+                    dgT = totalDh - self._temperatureK * totalDs / 1000.0
+                    tmC = (totalDh * 1000.0) / totalDs - 273.15
+                    if dgT < 0.0 and tmC >= minTm:
+                        if best is None or (best.dg37 is not None and dgT < best.dg37):
+                            best = _RawStructure(True, tmC, dgT)
+
+            if leftIdx < 0 or rightIdx >= length:
+                return
+            outerTop = sequence[leftIdx]
+            outerBot = sequence[rightIdx]
+            if _isPaired(outerTop, outerBot):
+                if stemLength == 0:
+                    evaluateStem(
+                        leftIdx - 1, rightIdx + 1, 1, 0.0, 0.0, outerTop, outerBot,
+                        defectUsed, 0, outerTop, outerBot, loopStart, loopEnd,
+                        outerTop + outerBot,
+                    )
+                else:
+                    stepDh, stepDs = _nnStep(outerTop, prevTop, outerBot, prevBot)
+                    evaluateStem(
+                        leftIdx - 1, rightIdx + 1, stemLength + 1,
+                        stemDh + stepDh, stemDs + stepDs, outerTop, outerBot,
+                        defectUsed, phosphateSteps + 1, loopClosingTop, loopClosingBot,
+                        loopStart, loopEnd, gcBases + outerTop + outerBot,
+                    )
+                return
+
+            if defectUsed or stemLength < 2:
+                return
+
+            # Bridge a single 1x1 internal mismatch when >= 2 paired bases flank both sides.
+            if (
+                leftIdx >= 2
+                and rightIdx + 2 < length
+                and _isPaired(sequence[leftIdx - 1], sequence[rightIdx + 1])
+                and _isPaired(sequence[leftIdx - 2], sequence[rightIdx + 2])
+            ):
+                nextTop = sequence[leftIdx - 1]
+                nextBot = sequence[rightIdx + 1]
+                mmDh, mmDs = _mismatchPenalty(
+                    nextTop, outerTop, prevTop, nextBot, outerBot, prevBot,
+                )
+                evaluateStem(
+                    leftIdx - 2, rightIdx + 2, stemLength + 2,
+                    stemDh + mmDh, stemDs + mmDs, nextTop, nextBot,
+                    True, phosphateSteps + 2, loopClosingTop, loopClosingBot,
+                    loopStart, loopEnd, gcBases + outerTop + outerBot + nextTop + nextBot,
+                )
+
+            # Bridge a 1–3 nt 5' or 3' bulge loop when >= 2 paired bases flank both sides.
+            for bulgeLen in (1, 2, 3):
+                if (
+                    leftIdx - bulgeLen >= 1
+                    and rightIdx + 1 < length
+                    and _isPaired(sequence[leftIdx - bulgeLen], outerBot)
+                    and _isPaired(sequence[leftIdx - bulgeLen - 1], sequence[rightIdx + 1])
+                ):
+                    nextTop = sequence[leftIdx - bulgeLen]
+                    bDh, bDs = _bulgeLoopPenalty(bulgeLen)
+                    extraSteps = 0
+                    if bulgeLen == 1:
+                        stackDh, stackDs = _nnStep(nextTop, prevTop, outerBot, prevBot)
+                        bDh += stackDh
+                        bDs += stackDs
+                        extraSteps = 1
+                    evaluateStem(
+                        leftIdx - bulgeLen - 1, rightIdx + 1, stemLength + 1,
+                        stemDh + bDh, stemDs + bDs, nextTop, outerBot,
+                        True, phosphateSteps + extraSteps, loopClosingTop, loopClosingBot,
+                        loopStart, loopEnd, gcBases + nextTop + outerBot,
+                    )
+                if (
+                    leftIdx >= 1
+                    and rightIdx + bulgeLen + 1 < length
+                    and _isPaired(outerTop, sequence[rightIdx + bulgeLen])
+                    and _isPaired(sequence[leftIdx - 1], sequence[rightIdx + bulgeLen + 1])
+                ):
+                    nextBot = sequence[rightIdx + bulgeLen]
+                    bDh, bDs = _bulgeLoopPenalty(bulgeLen)
+                    extraSteps = 0
+                    if bulgeLen == 1:
+                        stackDh, stackDs = _nnStep(outerTop, prevTop, nextBot, prevBot)
+                        bDh += stackDh
+                        bDs += stackDs
+                        extraSteps = 1
+                    evaluateStem(
+                        leftIdx - 1, rightIdx + bulgeLen + 1, stemLength + 1,
+                        stemDh + bDh, stemDs + bDs, outerTop, nextBot,
+                        True, phosphateSteps + extraSteps, loopClosingTop, loopClosingBot,
+                        loopStart, loopEnd, gcBases + outerTop + nextBot,
+                    )
+
         for loopStart in range(2, length - _MIN_HAIRPIN_LOOP - 1):
             maxLoopEnd = min(length - 2, loopStart + _STRUCTURE_MAX_LOOP)
             for loopEnd in range(loopStart + _MIN_HAIRPIN_LOOP, maxLoopEnd + 1):
-                loopLength = loopEnd - loopStart
-                leftIdx = loopStart - 1
-                rightIdx = loopEnd
-                stemLength = 0
-                stemDh = 0.0
-                stemDs = 0.0
-                prevTop = ""
-                prevBot = ""
-                loopClosingTop = ""
-                mismatchUsed = False
-                while leftIdx >= 0 and rightIdx < length:
-                    outerTop = sequence[leftIdx]
-                    outerBot = sequence[rightIdx]
-                    if _COMPLEMENT[outerTop] == outerBot:
-                        if stemLength == 0:
-                            loopClosingTop = outerTop
-                        else:
-                            stepDh, stepDs = _wcStack(outerTop, prevTop, outerBot, prevBot)
-                            stemDh += stepDh
-                            stemDs += stepDs
-                        prevTop = outerTop
-                        prevBot = outerBot
-                        leftIdx -= 1
-                        rightIdx += 1
-                        stemLength += 1
-                    elif (
-                        not mismatchUsed
-                        and stemLength >= 2
-                        and leftIdx >= 2
-                        and rightIdx + 2 < length
-                        and _COMPLEMENT[sequence[leftIdx - 1]] == sequence[rightIdx + 1]
-                        and _COMPLEMENT[sequence[leftIdx - 2]] == sequence[rightIdx + 2]
-                    ):
-                        # Bridge a single 1x1 internal mismatch when >= 2 WC pairs flank both sides.
-                        nextTop = sequence[leftIdx - 1]
-                        nextBot = sequence[rightIdx + 1]
-                        mmDh, mmDs = _mismatchPenalty(
-                            nextTop, outerTop, prevTop, nextBot, outerBot, prevBot,
-                        )
-                        stemDh += mmDh
-                        stemDs += mmDs
-                        prevTop = nextTop
-                        prevBot = nextBot
-                        leftIdx -= 2
-                        rightIdx += 2
-                        stemLength += 2
-                        mismatchUsed = True
-                        outerTop = nextTop
-                    else:
-                        break
-                    if stemLength < 2:
-                        continue
-                    # Unimolecular hairpin uses loop initiation (not bimolecular strand initiation),
-                    # plus the SantaLucia terminal A-T end penalty if the outer closing pair is A/T.
-                    endDh, endDs = (2.2, 6.9) if outerTop in ("A", "T") else (0.0, 0.0)
-                    loopDh, loopDs = _hairpinLoopPenalty(loopLength)
-                    # Closing A-T pair adjacent to the hairpin loop carries a slight penalty.
-                    closeDh, closeDs = (0.5, 0.0) if loopClosingTop in ("A", "T") else (0.0, 0.0)
-                    totalDh = stemDh + endDh + loopDh + closeDh
-                    saltDs = _saltEntropyCorrection(
-                        sequence[leftIdx + 1 : loopStart] + sequence[loopEnd : rightIdx],
-                        stemLength - 1,
-                        totalDh,
-                        self._chemistry,
-                        lnNaEq=self._lnNaEq,
-                    )
-                    totalDs = stemDs + endDs + loopDs + closeDs + saltDs
-                    if totalDh >= 0.0 or totalDs >= 0.0:
-                        continue
-                    dgT = totalDh - self._temperatureK * totalDs / 1000.0
-                    tmC = (totalDh * 1000.0) / totalDs - 273.15
-                    minTm = max(_HAIRPIN_MIN_TM_C, self._temperatureC)
-                    if not (dgT < 0.0 and tmC >= minTm):
-                        continue
-                    if best is None or (best.dg37 is not None and dgT < best.dg37):
-                        best = _RawStructure(True, tmC, dgT)
+                evaluateStem(
+                    loopStart - 1, loopEnd, 0, 0.0, 0.0, "", "",
+                    False, 0, "", "", loopStart, loopEnd, "",
+                )
         if best is None:
             return _RawStructure(False)
         return best
@@ -325,9 +466,11 @@ class _SantaLuciaStructureEngine:
         lenB = len(revB)
         best: _RawStructure | None = None
         bestThreePrime: _RawStructure | None = None
+        bestInternal: _RawStructure | None = None
         concFactor = self._dnaM if homodimer else (self._dnaM / 4.0)
         concEntropy = _GAS_CONSTANT_CAL * log(concFactor)
 
+        runsByOffset: dict[int, list[tuple[int, int, int, int]]] = {}
         for offset in range(-(lenB - 1), lenA):
             startA = max(0, offset)
             startB = max(0, -offset)
@@ -335,11 +478,11 @@ class _SantaLuciaStructureEngine:
             if overlap < 2:
                 continue
             matches = [
-                _COMPLEMENT[seqA[startA + k]] == revB[startB + k]
+                _isPaired(seqA[startA + k], revB[startB + k])
                 for k in range(overlap)
             ]
-            # Extract contiguous Watson-Crick runs of length >= 2.
-            runs: list[tuple[int, int]] = []
+            # Extract contiguous paired (Watson-Crick / G·T wobble) runs of length >= 2.
+            runs: list[tuple[int, int, int, int]] = []
             idx = 0
             while idx < overlap:
                 if matches[idx]:
@@ -347,91 +490,132 @@ class _SantaLuciaStructureEngine:
                     while idx < overlap and matches[idx]:
                         idx += 1
                     if idx - runStart >= 2:
-                        runs.append((runStart, idx))
+                        runs.append((startA + runStart, startA + idx, startB + runStart, startB + idx))
                 else:
                     idx += 1
-            if not runs:
-                continue
+            if runs:
+                runsByOffset[offset] = runs
 
-            # Evaluate individual contiguous runs and pairs bridged by a single 1x1 mismatch.
-            candidates: list[tuple[list[tuple[int, int]], int]] = [([run], 0) for run in runs]
+        if not runsByOffset:
+            return _RawStructure(False)
+
+        # Evaluate contiguous runs, 1x1 internal mismatches, and 1–3 nt bulges across offsets.
+        candidates: list[tuple[list[tuple[int, int, int, int]], int, int]] = []
+        for offset, runs in runsByOffset.items():
+            for run in runs:
+                candidates.append(([run], 0, 0))
             for rIdx in range(len(runs) - 1):
                 if runs[rIdx + 1][0] - runs[rIdx][1] == 1:
-                    candidates.append(([runs[rIdx], runs[rIdx + 1]], 1))
+                    candidates.append(([runs[rIdx], runs[rIdx + 1]], 1, 0))
+            for run1 in runs:
+                for bulgeLen in (1, 2, 3):
+                    for run2 in runsByOffset.get(offset + bulgeLen, ()):
+                        if run2[2] == run1[3] and run2[0] == run1[1] + bulgeLen:
+                            candidates.append(([run1, run2], 0, bulgeLen))
+                    for run2 in runsByOffset.get(offset - bulgeLen, ()):
+                        if run2[0] == run1[1] and run2[2] == run1[3] + bulgeLen:
+                            candidates.append(([run1, run2], 0, bulgeLen))
 
-            for segmentList, mismatchCount in candidates:
-                totalDh = 0.0
-                totalDs = 0.0
-                for segStart, segEnd in segmentList:
-                    topSeg = seqA[startA + segStart : startA + segEnd]
-                    botSeg = revB[startB + segStart : startB + segEnd]
-                    segDh, segDs = _stemThermodynamics(topSeg, botSeg)
-                    totalDh += segDh
-                    totalDs += segDs
-                firstSegStart = segmentList[0][0]
-                lastSegEnd = segmentList[-1][1]
-                firstTop = seqA[startA + firstSegStart]
-                lastTop = seqA[startA + lastSegEnd - 1]
-                init1Dh, init1Ds = _terminalInit(firstTop)
-                init2Dh, init2Ds = _terminalInit(lastTop)
-                if mismatchCount == 1 and len(segmentList) == 2:
-                    mmPos = segmentList[0][1]
-                    mmDh, mmDs = _mismatchPenalty(
-                        seqA[startA + mmPos - 1], seqA[startA + mmPos], seqA[startA + mmPos + 1],
-                        revB[startB + mmPos - 1], revB[startB + mmPos], revB[startB + mmPos + 1],
+        for segmentList, mismatchCount, bulgeLength in candidates:
+            totalDh = 0.0
+            totalDs = 0.0
+            phosphateSteps = 0
+            for segStartA, segEndA, segStartB, segEndB in segmentList:
+                topSeg = seqA[segStartA:segEndA]
+                botSeg = revB[segStartB:segEndB]
+                segDh, segDs = _stemThermodynamics(topSeg, botSeg)
+                totalDh += segDh
+                totalDs += segDs
+                phosphateSteps += (segEndA - segStartA) - 1
+            firstSegStartA, _, firstSegStartB, _ = segmentList[0]
+            _, lastSegEndA, _, lastSegEndB = segmentList[-1]
+            init1Dh, init1Ds = _terminalInit(seqA[firstSegStartA], revB[firstSegStartB])
+            init2Dh, init2Ds = _terminalInit(seqA[lastSegEndA - 1], revB[lastSegEndB - 1])
+            totalDh += init1Dh + init2Dh
+            totalDs += init1Ds + init2Ds
+            if mismatchCount == 1 and len(segmentList) == 2:
+                mmPosA = segmentList[0][1]
+                mmPosB = segmentList[0][3]
+                mmDh, mmDs = _mismatchPenalty(
+                    seqA[mmPosA - 1], seqA[mmPosA], seqA[mmPosA + 1],
+                    revB[mmPosB - 1], revB[mmPosB], revB[mmPosB + 1],
+                )
+                totalDh += mmDh
+                totalDs += mmDs
+                phosphateSteps += 2
+            elif bulgeLength > 0 and len(segmentList) == 2:
+                run1, run2 = segmentList
+                bDh, bDs = _bulgeLoopPenalty(bulgeLength)
+                totalDh += bDh
+                totalDs += bDs
+                if bulgeLength == 1:
+                    stackDh, stackDs = _nnStep(
+                        seqA[run1[1] - 1], seqA[run2[0]], revB[run1[3] - 1], revB[run2[2]],
                     )
-                    totalDh += init1Dh + init2Dh + mmDh
-                    totalDs += init1Ds + init2Ds + mmDs
-                else:
-                    totalDh += init1Dh + init2Dh + mismatchCount * _INTERNAL_MISMATCH_DH
-                    totalDs += init1Ds + init2Ds + mismatchCount * _INTERNAL_MISMATCH_DS
-                # Symmetry entropy correction for self-complementary homodimer stems.
-                if homodimer and mismatchCount == 0 and len(segmentList) == 1:
-                    segStart, segEnd = segmentList[0]
-                    topSeg = seqA[startA + segStart : startA + segEnd]
-                    if reverse_complement(topSeg) == topSeg:
-                        totalDs -= 1.4
-                spanLength = lastSegEnd - firstSegStart
-                saltDs = _saltEntropyCorrection(
-                    seqA[startA + firstSegStart : startA + lastSegEnd],
-                    spanLength - 1,
-                    totalDh,
-                    self._chemistry,
-                    lnNaEq=self._lnNaEq,
-                )
-                effDs = totalDs + saltDs
-                denom = effDs + concEntropy
-                if totalDh >= 0.0 or denom >= 0.0:
-                    continue
-                dgT = totalDh - self._temperatureK * effDs / 1000.0
-                tmC = (totalDh * 1000.0) / denom - 273.15
+                    totalDh += stackDh
+                    totalDs += stackDs
+                    phosphateSteps += 1
+            # Symmetry entropy correction for self-complementary homodimer stems.
+            if homodimer and mismatchCount == 0 and bulgeLength == 0 and len(segmentList) == 1:
+                segStartA, segEndA, segStartB, segEndB = segmentList[0]
+                topSeg = seqA[segStartA:segEndA]
+                if reverse_complement(topSeg) == topSeg and topSeg == revB[segStartB:segEndB][::-1]:
+                    totalDs -= 1.4
+            saltDs = _saltEntropyCorrection(
+                seqA[firstSegStartA:lastSegEndA],
+                phosphateSteps,
+                totalDh,
+                self._chemistry,
+                lnNaEq=self._lnNaEq,
+            )
+            effDs = totalDs + saltDs
+            denom = effDs + concEntropy
+            if totalDh >= 0.0 or denom >= 0.0:
+                continue
+            dgT = totalDh - self._temperatureK * effDs / 1000.0
+            tmC = (totalDh * 1000.0) / denom - 273.15
 
-                # Check polymerase-extendable 3'-anchored duplex geometry:
-                # seqA's 3' base (lenA - 1) is paired AND seqB provides >= 1 template base beyond it,
-                # OR seqB's 3' base (revB index 0) is paired AND seqA provides >= 1 template base beyond it.
-                a3Extendable = (startA + lastSegEnd == lenA) and (startB + lastSegEnd < lenB)
-                b3Extendable = (startB + firstSegStart == 0) and (startA + firstSegStart > 0)
-                threePrimeExtendable = a3Extendable or b3Extendable
+            # Check polymerase-extendable 3'-anchored duplex geometry:
+            # seqA's 3' base (lenA - 1) is paired AND seqB provides >= 1 template base beyond it,
+            # OR seqB's 3' base (revB index 0) is paired AND seqA provides >= 1 template base beyond it.
+            a3Extendable = (lastSegEndA == lenA) and (lastSegEndB < lenB)
+            b3Extendable = (firstSegStartB == 0) and (firstSegStartA > 0)
+            threePrimeExtendable = a3Extendable or b3Extendable
 
-                isThreePrime = (
-                    threePrimeExtendable
-                    and dgT <= _THREE_PRIME_DIMER_MAX_DG37
-                    and tmC >= _THREE_PRIME_DIMER_MIN_TM_C
-                )
-                if isThreePrime:
-                    if bestThreePrime is None or (bestThreePrime.dg37 is not None and dgT < bestThreePrime.dg37):
-                        bestThreePrime = _RawStructure(True, tmC, dgT, True, tmC, dgT)
+            isThreePrime = (
+                threePrimeExtendable
+                and dgT <= _THREE_PRIME_DIMER_MAX_DG37
+                and tmC >= _THREE_PRIME_DIMER_MIN_TM_C
+            )
+            if isThreePrime:
+                if bestThreePrime is None or (bestThreePrime.dg37 is not None and dgT < bestThreePrime.dg37):
+                    bestThreePrime = _RawStructure(True, tmC, dgT, True, tmC, dgT)
 
-                if dgT < 0.0 and tmC >= _DIMER_MIN_TM_C:
-                    if best is None or (best.dg37 is not None and dgT < best.dg37):
-                        best = _RawStructure(
-                            True, tmC, dgT, isThreePrime,
-                            tmC if isThreePrime else None,
-                            dgT if isThreePrime else None,
-                        )
+            pairedBp = sum(segEndA - segStartA for segStartA, segEndA, _, _ in segmentList)
+            if (
+                firstSegStartA > 0
+                and lastSegEndA < lenA
+                and firstSegStartB > 0
+                and lastSegEndB < lenB
+                and pairedBp >= _INTERNAL_DIMER_MIN_BP
+                and dgT <= _INTERNAL_DIMER_MAX_DG37
+                and tmC >= _INTERNAL_DIMER_MIN_TM_C
+            ):
+                if bestInternal is None or (bestInternal.dg37 is not None and dgT < bestInternal.dg37):
+                    bestInternal = _RawStructure(True, tmC, dgT, False, None, None)
+
+            if dgT < 0.0 and tmC >= _DIMER_MIN_TM_C:
+                if best is None or (best.dg37 is not None and dgT < best.dg37):
+                    best = _RawStructure(
+                        True, tmC, dgT, isThreePrime,
+                        tmC if isThreePrime else None,
+                        dgT if isThreePrime else None,
+                    )
 
         if best is None:
-            return bestThreePrime if bestThreePrime is not None else _RawStructure(False)
+            if bestThreePrime is not None:
+                return bestThreePrime
+            return bestInternal if bestInternal is not None else _RawStructure(False)
         if bestThreePrime is not None:
             if best.threePrimeExtendable or (
                 bestThreePrime.dg37 is not None and best.dg37 is not None
@@ -479,24 +663,223 @@ class PrimerMeltingEstimate:
         return self.minTmC is not None and self.maxTmC is not None
 
 
+_INTERNAL_LOOP_DG37: dict[int, float] = {
+    4: 3.6,
+    6: 4.4,
+    8: 4.8,
+}
+
+
+def _internalLoopPenalty(unpairedCount: int, closingPairs: tuple[tuple[str, str], tuple[str, str]]) -> tuple[float, float]:
+    """Return SantaLucia & Hicks (2004) Table 3 internal-loop initiation + closing A·T penalties."""
+    if unpairedCount in _INTERNAL_LOOP_DG37:
+        dg37 = _INTERNAL_LOOP_DG37[unpairedCount]
+    else:
+        dg37 = (
+            _INTERNAL_LOOP_DG37[8]
+            + 2.44 * _GAS_CONSTANT_CAL * _STRUCTURE_TEMPERATURE_K * log(unpairedCount / 8.0) / 1000.0
+        )
+    for topBase, botBase in closingPairs:
+        if (topBase, botBase) in (("A", "T"), ("T", "A")):
+            dg37 += 0.5
+    return 0.0, -(dg37 * 1000.0) / _STRUCTURE_TEMPERATURE_K
+
+
+def _terminalMismatchOrDanglingPenalty(
+    wcTop: str, wcBot: str, extTop: str, extBot: str, *, fivePrimeEnd: bool,
+) -> tuple[float, float]:
+    """Return SantaLucia DNA_TMM1 or Bommarito (2000) DNA_DE1 contribution at a mismatched/dangling end."""
+    tmmKey = (
+        f"{wcBot}{extBot}/{wcTop}{extTop}"
+        if fivePrimeEnd
+        else f"{wcTop}{extTop}/{wcBot}{extBot}"
+    )
+    tmm = MeltingTemp.DNA_TMM1.get(tmmKey)
+    if tmm is not None:
+        return tmm
+    if fivePrimeEnd:
+        deKeys = (f".{wcTop}/{extBot}{wcBot}", f"{extTop}{wcTop}/.{wcBot}")
+    else:
+        deKeys = (f"{wcTop}{extTop}/{wcBot}.", f"{wcTop}./{wcBot}{extBot}")
+    for key in deKeys:
+        if key in MeltingTemp.DNA_DE1:
+            return MeltingTemp.DNA_DE1[key]
+    return 0.0, 0.0
+
+
+def _hasConsecutiveMismatch(top: str, bot: str) -> bool:
+    consecutive = 0
+    for topBase, botBase in zip(top, bot, strict=True):
+        if _isWcPair(topBase, botBase):
+            consecutive = 0
+        else:
+            consecutive += 1
+            if consecutive >= 2:
+                return True
+    return False
+
+
+def _computeCleanRoomMismatchTm(
+    top: str,
+    bot: str,
+    conditions: PrimerChemistry,
+    *,
+    dnac1: float,
+    dnac2: float,
+    mgMm: float,
+    dntpMm: float,
+    saltcorr: int,
+) -> float:
+    """Compute SantaLucia & Hicks (2004) duplex Tm supporting tandem internal and terminal mismatches."""
+    wcIndices = [idx for idx, (tBase, bBase) in enumerate(zip(top, bot, strict=True)) if _isWcPair(tBase, bBase)]
+    if len(wcIndices) < 2:
+        return 0.0
+
+    leftWc, rightWc = wcIndices[0], wcIndices[-1]
+    totalDh, totalDs = 0.0, 0.0
+
+    initLeftDh, initLeftDs = _terminalInit(top[leftWc], bot[leftWc])
+    initRightDh, initRightDs = _terminalInit(top[rightWc], bot[rightWc])
+    totalDh += initLeftDh + initRightDh
+    totalDs += initLeftDs + initRightDs
+
+    if leftWc > 0:
+        tDh, tDs = _terminalMismatchOrDanglingPenalty(
+            top[leftWc], bot[leftWc], top[leftWc - 1], bot[leftWc - 1], fivePrimeEnd=True,
+        )
+        totalDh += tDh
+        totalDs += tDs
+    if rightWc < len(top) - 1:
+        tDh, tDs = _terminalMismatchOrDanglingPenalty(
+            top[rightWc], bot[rightWc], top[rightWc + 1], bot[rightWc + 1], fivePrimeEnd=False,
+        )
+        totalDh += tDh
+        totalDs += tDs
+
+    idx = leftWc
+    while idx < rightWc:
+        if _isWcPair(top[idx + 1], bot[idx + 1]):
+            stepDh, stepDs = _nnStep(top[idx], top[idx + 1], bot[idx], bot[idx + 1])
+            totalDh += stepDh
+            totalDs += stepDs
+            idx += 1
+            continue
+        mmStart = idx + 1
+        mmEnd = mmStart
+        while mmEnd + 1 < rightWc and not _isWcPair(top[mmEnd + 1], bot[mmEnd + 1]):
+            mmEnd += 1
+        mmCount = mmEnd - mmStart + 1
+        rightClosing = mmEnd + 1
+        if mmCount == 1:
+            mmDh, mmDs = _mismatchPenalty(
+                top[idx], top[mmStart], top[rightClosing],
+                bot[idx], bot[mmStart], bot[rightClosing],
+            )
+            totalDh += mmDh
+            totalDs += mmDs
+        else:
+            loopDh, loopDs = _internalLoopPenalty(
+                2 * mmCount,
+                ((top[idx], bot[idx]), (top[rightClosing], bot[rightClosing])),
+            )
+            totalDh += loopDh
+            totalDs += loopDs
+        idx = rightClosing
+
+    kConc = (max(dnac1, dnac2) - min(dnac1, dnac2) / 2.0) * 1e-9
+    dsWithConc = totalDs + _GAS_CONSTANT_CAL * log(kConc)
+    if totalDh >= 0.0 or dsWithConc >= 0.0:
+        return 0.0
+
+    saltStart = max(0, leftWc - 1)
+    saltEnd = min(len(top), rightWc + 2)
+    saltSeq = top[saltStart:saltEnd]
+    if saltcorr == 5:
+        dsCorr = MeltingTemp.salt_correction(
+            Na=conditions.monovalentMm, K=0, Tris=0, Mg=mgMm, dNTPs=dntpMm, method=5, seq=saltSeq,
+        )
+        denom = dsWithConc + dsCorr
+        if denom >= 0.0:
+            return 0.0
+        tmC = (totalDh * 1000.0) / denom - 273.15
+    elif saltcorr in (6, 7):
+        invT = MeltingTemp.salt_correction(
+            Na=conditions.monovalentMm, K=0, Tris=0, Mg=mgMm, dNTPs=dntpMm, method=saltcorr, seq=saltSeq,
+        )
+        tmBaseK = (totalDh * 1000.0) / dsWithConc
+        invTmK = (1.0 / tmBaseK) + invT
+        if invTmK <= 0.0:
+            return 0.0
+        tmC = (1.0 / invTmK) - 273.15
+    else:
+        dt = MeltingTemp.salt_correction(
+            Na=conditions.monovalentMm, K=0, Tris=0, Mg=mgMm, dNTPs=dntpMm, method=1, seq=saltSeq,
+        )
+        tmC = (totalDh * 1000.0) / dsWithConc + dt - 273.15
+    return 0.0 if tmC < -273.15 else tmC
+
+
 def _computeDuplexTm(
-    bases: str, conditions: PrimerChemistry, *, templateComplement: str | None = None,
+    bases: str,
+    conditions: PrimerChemistry,
+    *,
+    templateComplement: str | None = None,
+    selfcomp: bool = False,
+    maxNnNt: int = _NN_TM_MAX_NT,
 ) -> tuple[float, str]:
-    saltcorr = _SALT_CORR_CODE.get(conditions.saltModel, 5)
-    if len(bases) <= _NN_TM_MAX_NT:
+    if len(bases) <= maxNnNt or templateComplement is not None:
         model = _NN_MODEL
-        halfConcentration = conditions.primerNm / 2
+        if conditions.polymerasePreset == "phusion_hf":
+            halfConcentration = conditions.primerNm / 2.0
+            dnac1 = halfConcentration
+            dnac2 = halfConcentration
+            mgMm = 0.0
+            dntpMm = 0.0
+            saltcorr = 1
+        else:
+            if conditions.polymerasePreset in ("neb_q5", "taq"):
+                dnac1 = conditions.primerNm
+                dnac2 = 0.0
+            else:
+                halfConcentration = conditions.primerNm / 2.0
+                dnac1 = halfConcentration
+                dnac2 = halfConcentration
+            saltcorr = _SALT_CORR_CODE.get(conditions.saltModel, 5)
+            if conditions.saltModel == "owczarzy_2004":
+                mgMm = 0.0
+                dntpMm = 0.0
+            else:
+                mgMm = conditions.magnesiumMm
+                dntpMm = conditions.dntpMm
         kwargs = dict(
-            nn_table=MeltingTemp.DNA_NN3, strict=True, selfcomp=False,
-            dnac1=halfConcentration,
-            dnac2=halfConcentration,
-            Na=conditions.monovalentMm, K=0, Tris=0, Mg=conditions.magnesiumMm,
-            dNTPs=conditions.dntpMm, saltcorr=saltcorr,
+            nn_table=MeltingTemp.DNA_NN3, strict=True, selfcomp=selfcomp,
+            dnac1=dnac1,
+            dnac2=dnac2,
+            Na=conditions.monovalentMm, K=0, Tris=0, Mg=mgMm,
+            dNTPs=dntpMm, saltcorr=saltcorr,
         )
         if templateComplement is not None:
+            if _hasConsecutiveMismatch(bases, templateComplement):
+                return (
+                    _computeCleanRoomMismatchTm(
+                        bases, templateComplement, conditions,
+                        dnac1=dnac1, dnac2=dnac2, mgMm=mgMm, dntpMm=dntpMm, saltcorr=saltcorr,
+                    ),
+                    model,
+                )
             kwargs["c_seq"] = templateComplement
             kwargs["imm_table"] = MeltingTemp.DNA_IMM1
             kwargs["tmm_table"] = MeltingTemp.DNA_TMM1
+            try:
+                return MeltingTemp.Tm_NN(bases, **kwargs), model
+            except ValueError:
+                return (
+                    _computeCleanRoomMismatchTm(
+                        bases, templateComplement, conditions,
+                        dnac1=dnac1, dnac2=dnac2, mgMm=mgMm, dntpMm=dntpMm, saltcorr=saltcorr,
+                    ),
+                    model,
+                )
         return MeltingTemp.Tm_NN(bases, **kwargs), model
     return _estimateLongOligoTm(bases, conditions), _LONG_MODEL
 
@@ -515,8 +898,13 @@ def estimatePrimerMelting(
     bases = entry.annealing
     if not 2 <= len(bases) <= 80:
         return PrimerMeltingEstimate(reason="The duplex Tm estimate covers 2–80 annealing bases.")
-    if templateComplement is not None and len(templateComplement) != len(bases):
-        return PrimerMeltingEstimate(reason="Template complement must match the annealing length.")
+    if templateComplement is not None:
+        comp = templateComplement.strip().upper()
+        if len(comp) != len(bases):
+            return PrimerMeltingEstimate(reason="Template complement must match the annealing length.")
+        if set(comp) - frozenset("ACGT"):
+            return PrimerMeltingEstimate(reason="Template complement must contain only unambiguous A/C/G/T bases.")
+        templateComplement = comp
     conditions = chemistry if chemistry is not None else _DEFAULT_CHEMISTRY
     if annealingOnly.hasDegenerateBases:
         if templateComplement is not None:
@@ -575,7 +963,7 @@ def estimateFullPrimerMelting(
             (low + high) / 2.0, _IUPAC_RANGE_MODEL, minTmC=low, maxTmC=high,
         )
     try:
-        tmC, model = _computeDuplexTm(bases, conditions)
+        tmC, model = _computeDuplexTm(bases, conditions, maxNnNt=_MAX_STRUCTURE_NT)
         if not isfinite(tmC):
             return PrimerMeltingEstimate(reason="The model returned a nonfinite melting temperature.")
         if len(bases) < 6 and tmC < 0.0:
@@ -795,9 +1183,10 @@ def assessIsothermalOverlap(
             reason="Overlap thermodynamics require at least 2 definite DNA bases (A, C, G, T).",
         )
     gc = 100.0 * (bases.count("G") + bases.count("C")) / len(bases)
+    isSelfComp = bases == reverse_complement(bases)
     try:
-        refTm, _ = _computeDuplexTm(bases, referenceChemistry)
-        tubeTm, _ = _computeDuplexTm(bases, tubeChemistry)
+        refTm, _ = _computeDuplexTm(bases, referenceChemistry, selfcomp=isSelfComp)
+        tubeTm, _ = _computeDuplexTm(bases, tubeChemistry, selfcomp=isSelfComp)
 
         # Exact SantaLucia nearest-neighbor ΔG°(T) for the paired overlap duplex at tube salt conditions.
         comp = "".join(_COMPLEMENT[b] for b in bases)
@@ -806,6 +1195,8 @@ def assessIsothermalOverlap(
         i2Dh, i2Ds = _terminalInit(bases[-1])
         totalDh = dh + i1Dh + i2Dh
         totalDs = ds + i1Ds + i2Ds
+        if isSelfComp:
+            totalDs -= 1.4
         saltDs = _saltEntropyCorrection(bases, len(bases) - 1, totalDh, tubeChemistry)
         tempK = float(temperatureC) + 273.15
         dgAtTemp = totalDh - tempK * (totalDs + saltDs) / 1000.0

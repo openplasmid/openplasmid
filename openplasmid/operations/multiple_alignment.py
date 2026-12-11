@@ -14,14 +14,14 @@ from tempfile import TemporaryDirectory
 
 from openplasmid.domain.validation import DNA_ALPHABET, RNA_ALPHABET
 from openplasmid.operations.alignment import (
-    MAX_ALIGNMENT_INPUT_LENGTH, AlignmentCanceled, AlignmentInput,
-    alignedFastaText, alignmentSourcePositions, runAlignmentWorker,
+    AlignmentCanceled, AlignmentInput,
+    alignedFastaText, alignmentSourcePositions, rotateCircularQueryInput, runAlignmentWorker,
 )
 from openplasmid.runtime import isCompiledBundle
 
 
 MAX_MULTIPLE_ALIGNMENT_ROWS = 9
-MAX_MULTIPLE_ALIGNMENT_LENGTH = MAX_ALIGNMENT_INPUT_LENGTH
+MAX_MULTIPLE_ALIGNMENT_LENGTH = 20_000
 MAX_MULTIPLE_ALIGNMENT_SYMBOLS = 80_000
 MAX_MULTIPLE_ALIGNMENT_WORK = 2_000_000_000
 MULTIPLE_ALIGNMENT_TIMEOUT_SECONDS = 30
@@ -105,7 +105,8 @@ def _validateInputs(inputs: tuple[AlignmentInput, ...]) -> None:
             )
     if sum(map(len, inputs)) > MAX_MULTIPLE_ALIGNMENT_SYMBOLS:
         raise ValueError(f"Select at most {MAX_MULTIPLE_ALIGNMENT_SYMBOLS:,} symbols across all rows.")
-    work = sum((len(left) + 1) * (len(right) + 1) for left, right in combinations(inputs, 2))
+    rawPairwiseWork = sum((len(left) + 1) * (len(right) + 1) for left, right in combinations(inputs, 2))
+    work = min(rawPairwiseWork, (rawPairwiseWork * 4) // len(inputs))
     if work > MAX_MULTIPLE_ALIGNMENT_WORK:
         raise ValueError(
             f"These rows exceed the shared-column work limit of {MAX_MULTIPLE_ALIGNMENT_WORK:,} "
@@ -243,7 +244,10 @@ def runMultipleWorkerStdio() -> None:
 
 
 def alignMultiple(
-    inputs: tuple[AlignmentInput, ...], isCanceled: Callable[[], bool] | None = None,
+    inputs: tuple[AlignmentInput, ...],
+    isCanceled: Callable[[], bool] | None = None,
+    *,
+    circular: bool = False,
 ) -> MultipleAlignmentResult:
     """Align 3–9 oriented DNA, RNA or protein rows and map gaps and residues to original positions.
 
@@ -255,7 +259,15 @@ def alignMultiple(
     inputs = tuple(inputs)
     if isCanceled is not None and isCanceled():
         raise AlignmentCanceled()
+    if type(circular) is not bool:
+        raise ValueError("Circular alignment flag must be a boolean.")
     _validateInputs(inputs)
+    if circular:
+        referenceSequence = inputs[0].sequence
+        inputs = (
+            inputs[0],
+            *(rotateCircularQueryInput(referenceSequence, source) for source in inputs[1:]),
+        )
     # The file API returns native row names. They distinguish even identical input
     # sequences. The parent owns the temporary input and removes it after a child is killed.
     with TemporaryDirectory(

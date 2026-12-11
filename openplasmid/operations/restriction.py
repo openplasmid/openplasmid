@@ -26,7 +26,7 @@ from openplasmid.domain.fragments import (
     digestFragmentLengths,
     validateDigestFragmentGeometry,
 )
-from openplasmid.domain.sequence import SequenceRevision
+from openplasmid.domain.sequence import MethylationState, SequenceRevision
 from openplasmid.domain.validation import DEFINITE_DNA_BASES, isValidIdentity
 from openplasmid.operations._restriction_definitions import matchesReviewedCleavageDefinition
 from openplasmid.operations.conversion import reverseComplementBases
@@ -55,12 +55,14 @@ _MATCHING_POLICY = "iupac-definite-only"
 # Version 7 uses reviewed catalogue definitions and all pairs at a recognition site.
 # Version 8 rejects ss-DNA, checks overlapping cleavage conflicts, and warns on Dam-blocked sites.
 # Version 9 propagates template methylation, rejects linear terminal cuts, and checks Dcm/CpG on definite sites.
-RESTRICTION_ENGINE_VERSION = "9"
+# Version 10 emits symmetric Dcm warnings when methylation is unknown and supports host-methylation blocking.
+RESTRICTION_ENGINE_VERSION = "10"
 _LEGACY_ENGINE_VERSIONS = ("1", "2", "3", "4", "5", "6")
-_REVIEWED_ENGINE_VERSIONS = ("7", "8", "9")
+_REVIEWED_ENGINE_VERSIONS = ("7", "8", "9", "10")
 _SUPPORTED_ENGINE_VERSIONS = (*_LEGACY_ENGINE_VERSIONS, *_REVIEWED_ENGINE_VERSIONS)
 DEFAULT_RESTRICTION_DIGEST_MODEL = "ideal-complete-double-strand"
 DAM_METHYLATED_GATC_MODEL = "ideal-complete-dam-methylated-gatc"
+HOST_METHYLATION_DIGEST_MODEL = "ideal-complete-host-methylation"
 _DAM_METHYLATED_GATC_ENZYMES = frozenset(("DpnI", "MalI"))
 _DAM_METHYLATED_GATC_WARNING = (
     "Assumed fully Dam-methylated GATC sites without other base modifications. "
@@ -388,7 +390,7 @@ def _motifHits(
     possibleTruncated = False
     for orientation, orientedMotif in _orientedMotifs(motif):
         _checkScanCanceled(isCanceled)
-        if not hasAmbiguousTemplate or possibleCount >= maxPossibleHits:
+        if not hasAmbiguousTemplate or possibleTruncated:
             if _appendDefiniteHits(
                 hits, window, orientedMotif, orientation, pairedStart, length,
                 sequenceLength, isCanceled, maxHits=maxHits,
@@ -587,7 +589,20 @@ def _validateDigestModel(digestModel: str, *, engineVersion: str) -> None:
         return
     if engineVersion in _REVIEWED_ENGINE_VERSIONS and digestModel == DAM_METHYLATED_GATC_MODEL:
         return
+    if (
+        engineVersion in _REVIEWED_ENGINE_VERSIONS
+        and int(engineVersion) >= 10
+        and digestModel == HOST_METHYLATION_DIGEST_MODEL
+    ):
+        return
     raise ValueError("Unsupported restriction digest model for this engine version.")
+
+
+def _hostMethylationFlags(methylation: MethylationState | None) -> tuple[bool, bool, bool]:
+    """Return active (dam, dcm, cpg) blocking flags for host-methylation digests."""
+    if methylation is None:
+        return True, True, False
+    return methylation.dam is not False, methylation.dcm is True, methylation.cpg is True
 
 
 def restrictionDigestIssue(
@@ -647,7 +662,11 @@ def _assessDefinition(enzyme: EnzymeRecord, digestModel: str) -> tuple[str | Non
         return f"{enzyme.name} is outside the Dam-methylated GATC model for DpnI and MalI.", True
 
     requirement = modificationRequirement(enzyme.name)
-    if requirement is not None and not assumesDamMethylation:
+    supportsDamDependent = (
+        digestModel in (DAM_METHYLATED_GATC_MODEL, HOST_METHYLATION_DIGEST_MODEL)
+        and enzyme.name in _DAM_METHYLATED_GATC_ENZYMES
+    )
+    if requirement is not None and not supportsDamDependent:
         return requirement, True
     if enzyme.name == "PabI":
         return ("PabI excises bases at its sites. Its abasic products and ends are outside the "
@@ -736,6 +755,10 @@ def _predictBreaks(
             "This template is unmethylated (Dam-negative, such as an in vitro PCR product); "
             "Dam-dependent enzymes (DpnI/MalI) do not cleave unmethylated GATC sites."
         )
+    hostModel = digestModel == HOST_METHYLATION_DIGEST_MODEL
+    damActive, dcmActive, cpgActive = (
+        _hostMethylationFlags(scan.template.methylation) if hostModel else (False, False, False)
+    )
     enzymesWithSites = {site.enzymeName for site in scan.sites}
     for enzyme in scan.enzymes:
         if engineVersion in _REVIEWED_ENGINE_VERSIONS:
@@ -749,14 +772,42 @@ def _predictBreaks(
             problems.append(issue)
         elif unmethylatedDamModel and enzyme.name in _DAM_METHYLATED_GATC_ENZYMES:
             continue
+        elif hostModel and not damActive and enzyme.name in _DAM_METHYLATED_GATC_ENZYMES:
+            continue
         else:
             enzymePairs[enzyme.name] = enzyme.cleavagePairs
     byCut: dict[tuple[int, int], list[RecognitionSite]] = {}
     geometryIssues: dict[str, str] = {}
+    isCircular = scan.template.topology == "circular"
     for index, site in enumerate(scan.sites):
         if index % 1024 == 0:
             _checkScanCanceled(isCanceled)
         if site.certainty != "definite" or site.enzymeName not in enzymePairs:
+            continue
+        if hostModel and (
+            (damActive and isRecognitionSiteDamBlocked(site, scan.template))
+            or (
+                dcmActive
+                and isDcmBlockedSite(
+                    site.enzymeName,
+                    scan.template.sequence,
+                    site.start,
+                    site.end,
+                    isCircular,
+                    legacySet=False,
+                )
+            )
+            or (
+                cpgActive
+                and isCpgBlockedSite(
+                    site.enzymeName,
+                    scan.template.sequence,
+                    site.start,
+                    site.end,
+                    isCircular,
+                )
+            )
+        ):
             continue
         try:
             siteBreaks = _siteBoundaries(
@@ -770,7 +821,6 @@ def _predictBreaks(
             for boundaries in dict.fromkeys(siteBreaks):
                 byCut.setdefault(boundaries, []).append(site)
 
-    isCircular = scan.template.topology == "circular"
     cuts = []
     for (top, offset), sites in sorted(byCut.items()):
         bottom = top + offset
@@ -813,16 +863,32 @@ def predictDigestFragmentLengths(
     enzymeNames: Iterable[str] | None = None,
     *,
     digestModel: str = DEFAULT_RESTRICTION_DIGEST_MODEL,
+    metric: Literal["reference", "forward"] = "reference",
     isCanceled: Callable[[], bool] | None = None,
+    respectMethylation: bool = False,
 ) -> tuple[int, ...] | None:
-    """Compute engine-9 cut fragment lengths in bp directly from a completed ``RestrictionScan``.
+    """Compute cut fragment lengths in bp directly from a completed ``RestrictionScan``.
 
     Returns ``None`` when the scan is incomplete, a requested enzyme is absent,
     no cuts are produced, or cleavage-conflict / paired-geometry invariants reject
     the digest. Skips ``SeqRecord`` conversion and annotation projection.
+    When ``respectMethylation`` is True and the template declares a
+    ``methylation`` state, uses ``HOST_METHYLATION_DIGEST_MODEL`` unless an
+    explicit non-default ``digestModel`` is supplied.
     """
+    if metric not in ("reference", "forward"):
+        raise ValueError(f"Unsupported fragment length metric: {metric!r}.")
     if scan.status != "completed":
         return None
+    effectiveDigestModel = (
+        HOST_METHYLATION_DIGEST_MODEL
+        if (
+            respectMethylation
+            and scan.template.methylation is not None
+            and digestModel == DEFAULT_RESTRICTION_DIGEST_MODEL
+        )
+        else digestModel
+    )
     targetScan = scan
     if enzymeNames is not None:
         byName = {enzyme.name.casefold(): enzyme for enzyme in scan.enzymes}
@@ -849,7 +915,7 @@ def predictDigestFragmentLengths(
     cuts, problems, _geometryIssues = _predictBreaks(
         targetScan,
         engineVersion=RESTRICTION_ENGINE_VERSION,
-        digestModel=digestModel,
+        digestModel=effectiveDigestModel,
         isCanceled=isCanceled,
     )
     if problems or not cuts:
@@ -863,7 +929,7 @@ def predictDigestFragmentLengths(
         return None
     breakPairs = tuple((cut.topBoundary, cut.topBoundary + cut.bottomOffset) for cut in cuts)
     try:
-        return digestFragmentLengths(targetScan.template, breakPairs)
+        return digestFragmentLengths(targetScan.template, breakPairs, metric=metric)
     except UnsupportedFragmentGeometry:
         return None
 
@@ -1028,13 +1094,29 @@ def _siteCleavageConflicts(
 def _damSensitivityWarnings(
     scan: RestrictionScan, digestModel: str, *, engineVersion: str = RESTRICTION_ENGINE_VERSION,
 ) -> tuple[str, ...]:
-    if digestModel != DEFAULT_RESTRICTION_DIGEST_MODEL or scan.status != "completed":
+    if digestModel not in (DEFAULT_RESTRICTION_DIGEST_MODEL, HOST_METHYLATION_DIGEST_MODEL) or scan.status != "completed":
         return ()
     methylation = scan.template.methylation
-    requireDefinite = int(engineVersion) >= 9
-    legacyDcm = int(engineVersion) < 9
-    warnings = []
-    if methylation is None or methylation.dam is not False:
+    engineNumber = int(engineVersion)
+    requireDefinite = engineNumber >= 9
+    legacyDcm = engineNumber < 9
+    warnings: list[str] = []
+    if digestModel == HOST_METHYLATION_DIGEST_MODEL:
+        damCheck, dcmCheck, cpgCheck = _hostMethylationFlags(methylation)
+        if not damCheck and any(enzyme.name in _DAM_METHYLATED_GATC_ENZYMES for enzyme in scan.enzymes):
+            warnings.append(
+                "This template is unmethylated (Dam-negative, such as an in vitro PCR product); "
+                "Dam-dependent enzymes (DpnI/MalI) do not cleave unmethylated GATC sites."
+            )
+    else:
+        damCheck = methylation is None or methylation.dam is not False
+        dcmCheck = (
+            methylation is None or methylation.dcm is not False
+            if engineNumber >= 10
+            else methylation is not None and methylation.dcm is True
+        )
+        cpgCheck = methylation is not None and methylation.cpg is True
+    if damCheck:
         seenDam: set[str] = set()
         for site in scan.sites:
             if site.enzymeName in seenDam or not isRecognitionSiteDamBlocked(site, scan.template):
@@ -1042,7 +1124,7 @@ def _damSensitivityWarnings(
             if warning := damSensitivityWarning(site.enzymeName):
                 seenDam.add(site.enzymeName)
                 warnings.append(warning)
-    if methylation is not None and methylation.dcm is True:
+    if dcmCheck:
         seenDcm: set[str] = set()
         for site in scan.sites:
             if requireDefinite and site.certainty != "definite":
@@ -1055,7 +1137,7 @@ def _damSensitivityWarnings(
             if warning := dcmSensitivityWarning(site.enzymeName, legacySet=legacyDcm):
                 seenDcm.add(site.enzymeName)
                 warnings.append(warning)
-    if methylation is not None and methylation.cpg is True:
+    if cpgCheck:
         seenCpg: set[str] = set()
         for site in scan.sites:
             if requireDefinite and site.certainty != "definite":

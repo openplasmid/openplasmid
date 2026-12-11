@@ -22,6 +22,7 @@ from openplasmid.operations.pcr import (
     PcrSettings, findNearMatchOffTargetSites, previewPrimerBindings,
 )
 from openplasmid.operations.primer_structures import (
+    NEB_OVERLAP_REFERENCE_CHEMISTRY,
     assessHeterodimer, assessSinglePrimerStructures, estimatePrimerMelting,
 )
 
@@ -45,6 +46,7 @@ class PrimerDesignOptions:
     maxHomopolymer: int = 4
     chemistry: PrimerChemistry = PrimerChemistry()
     maxCandidates: int = 5
+    flankToleranceBp: int = 0
 
     def __post_init__(self) -> None:
         if (
@@ -69,6 +71,8 @@ class PrimerDesignOptions:
             raise ValueError("chemistry must be a PrimerChemistry instance.")
         if type(self.maxCandidates) is not int or self.maxCandidates < 1:
             raise ValueError("maxCandidates must be at least 1.")
+        if type(self.flankToleranceBp) is not int or not 0 <= self.flankToleranceBp <= 500:
+            raise ValueError("flankToleranceBp must lie within 0–500 bp.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,13 +106,9 @@ def _extractRegion(sequence: str, start: int, end: int, *, circular: bool, fullC
     return sequence[start:end]
 
 
-def _singlePrimerScore(
-    sequence: str, options: PrimerDesignOptions, template: SequenceRevision, *,
-    role: str, isCanceled: Callable[[], bool] | None = None,
-) -> tuple[float, float, tuple[str, ...]] | None:
-    canceled = isCanceled if isCanceled is not None else (lambda: False)
-    if canceled():
-        return None
+def _cheapPrimerScore(
+    sequence: str, options: PrimerDesignOptions, *, role: str, shift: int = 0,
+) -> tuple[float, float, tuple[str, ...], PrimerEntry] | None:
     if set(sequence) - DEFINITE_DNA_BASES:
         return None
     entry = PrimerEntry(role, sequence, "")
@@ -119,7 +119,7 @@ def _singlePrimerScore(
     gc = 100.0 * (sequence.count("G") + sequence.count("C")) / len(sequence)
     longestRun = max(sum(1 for _ in g) for _, g in groupby(sequence))
 
-    penalty = abs(tmC - options.targetTmC) * 2.0
+    penalty = abs(tmC - options.targetTmC) * 2.0 + 0.15 * shift
     warnings: list[str] = []
     if tmC < options.minTmC:
         penalty += (options.minTmC - tmC) * 4.0
@@ -136,6 +136,25 @@ def _singlePrimerScore(
     if options.requireThreePrimeGcClamp and not entry.hasThreePrimeGcClamp:
         penalty += 5.0
         warnings.append(f"{role} lacks a 3′ GC clamp.")
+    return penalty, tmC, tuple(warnings), entry
+
+
+def _finishSinglePrimerScore(
+    entry: PrimerEntry,
+    cheapPenalty: float,
+    tmC: float,
+    cheapWarnings: tuple[str, ...],
+    options: PrimerDesignOptions,
+    template: SequenceRevision,
+    *,
+    role: str,
+    isCanceled: Callable[[], bool] | None = None,
+) -> tuple[float, float, tuple[str, ...]] | None:
+    canceled = isCanceled if isCanceled is not None else (lambda: False)
+    if canceled():
+        return None
+    penalty = cheapPenalty
+    warnings = list(cheapWarnings)
 
     # Evaluate hairpin and self-dimer on the candidate oligo.
     checks = assessSinglePrimerStructures(entry, options.chemistry, isCanceled=canceled)
@@ -152,7 +171,7 @@ def _singlePrimerScore(
         )
 
     # Check whole-template uniqueness (exact + near-match off-target binding).
-    rev = PrimerRevision(role, sequence)
+    rev = PrimerRevision(role, entry.sequence)
     pcrSettings = PcrSettings(
         chemistry=options.chemistry,
         allowStickyTemplate=(template.duplexGeometry is not None),
@@ -176,6 +195,43 @@ def _singlePrimerScore(
     return penalty, tmC, tuple(warnings)
 
 
+def _singlePrimerScore(
+    sequence: str, options: PrimerDesignOptions, template: SequenceRevision, *,
+    role: str, isCanceled: Callable[[], bool] | None = None,
+) -> tuple[float, float, tuple[str, ...]] | None:
+    canceled = isCanceled if isCanceled is not None else (lambda: False)
+    if canceled():
+        return None
+    cheap = _cheapPrimerScore(sequence, options, role=role)
+    if cheap is None:
+        return None
+    cheapPenalty, tmC, cheapWarnings, entry = cheap
+    return _finishSinglePrimerScore(
+        entry, cheapPenalty, tmC, cheapWarnings, options, template, role=role, isCanceled=canceled,
+    )
+
+
+def _selectPreFilteredCandidates(
+    cheapList: list[tuple[float, float, tuple[str, ...], PrimerEntry, int]],
+    minKeep: int,
+    maxKeep: int,
+) -> list[tuple[float, float, tuple[str, ...], PrimerEntry, int]]:
+    if not cheapList:
+        return []
+    ordered = sorted(cheapList, key=lambda item: item[0])
+    promising = [item for item in ordered if not item[2]][:maxKeep]
+    if len(promising) < minKeep:
+        seen = {(item[3].sequence, item[4]) for item in promising}
+        for item in ordered:
+            key = (item[3].sequence, item[4])
+            if key not in seen:
+                promising.append(item)
+                seen.add(key)
+                if len(promising) >= minKeep:
+                    break
+    return promising
+
+
 def designPcrPrimers(
     template: SequenceRevision, targetStart: int, targetEnd: int, *,
     options: PrimerDesignOptions | None = None,
@@ -187,43 +243,92 @@ def designPcrPrimers(
     opts = options if options is not None else PrimerDesignOptions()
     if template.moleculeType != "DNA" or template.topology not in ("linear", "circular"):
         raise ValueError("Primer design requires DNA with linear or circular topology.")
+    templateSeq = template.sequence.upper()
+    circular = template.topology == "circular"
     region = _extractRegion(
-        template.sequence.upper(), targetStart, targetEnd,
-        circular=template.topology == "circular", fullCircle=fullCircle,
+        templateSeq, targetStart, targetEnd,
+        circular=circular, fullCircle=fullCircle,
     )
     if len(region) < opts.minLength:
         raise ValueError(f"Target region ({len(region)} bp) is shorter than minLength ({opts.minLength} nt).")
 
-    fwdCandidates: list[tuple[float, str, float, tuple[str, ...]]] = []
-    revCandidates: list[tuple[float, str, float, tuple[str, ...]]] = []
+    canceled = isCanceled if isCanceled is not None else (lambda: False)
+    tmplLen = len(templateSeq)
     maxLen = min(opts.maxLength, len(region))
-    for length in range(opts.minLength, maxLen + 1):
-        if isCanceled is not None and isCanceled():
-            return ()
-        fwdSeq = region[:length]
-        scoredFwd = _singlePrimerScore(fwdSeq, opts, template, role="Forward", isCanceled=isCanceled)
-        if isCanceled is not None and isCanceled():
+    maxShift = 0 if fullCircle else opts.flankToleranceBp
+
+    fwdCheap: list[tuple[float, float, tuple[str, ...], PrimerEntry, int]] = []
+    revCheap: list[tuple[float, float, tuple[str, ...], PrimerEntry, int]] = []
+
+    for shift in range(0, maxShift + 1):
+        if circular:
+            if len(region) + shift > tmplLen:
+                continue
+            fwdFlank = _extractRegion(
+                templateSeq, (targetStart - shift) % tmplLen, targetEnd,
+                circular=True, fullCircle=(len(region) + shift == tmplLen),
+            )
+            revFlank = _extractRegion(
+                templateSeq, targetStart, (targetEnd + shift) % tmplLen,
+                circular=True, fullCircle=(len(region) + shift == tmplLen),
+            )
+        else:
+            fwdFlank = templateSeq[targetStart - shift : targetEnd] if targetStart - shift >= 0 else ""
+            revFlank = templateSeq[targetStart : targetEnd + shift] if targetEnd + shift <= tmplLen else ""
+
+        for length in range(opts.minLength, min(maxLen, len(fwdFlank)) + 1) if fwdFlank else ():
+            if canceled():
+                return ()
+            fwdSeq = fwdFlank[:length]
+            cheapFwd = _cheapPrimerScore(fwdSeq, opts, role="Forward", shift=shift)
+            if cheapFwd is not None:
+                fwdCheap.append((*cheapFwd, shift))
+
+        for length in range(opts.minLength, min(maxLen, len(revFlank)) + 1) if revFlank else ():
+            if canceled():
+                return ()
+            revSeq = reverseComplementBases(revFlank[-length:], "DNA")
+            cheapRev = _cheapPrimerScore(revSeq, opts, role="Reverse", shift=shift)
+            if cheapRev is not None:
+                revCheap.append((*cheapRev, shift))
+
+    minKeep = max(8, opts.maxCandidates)
+    maxKeep = max(16, opts.maxCandidates * 3) if maxShift > 0 else max(len(fwdCheap), len(revCheap))
+    preFwd = _selectPreFilteredCandidates(fwdCheap, minKeep, maxKeep)
+    preRev = _selectPreFilteredCandidates(revCheap, minKeep, maxKeep)
+
+    fwdCandidates: list[tuple[float, str, float, tuple[str, ...], int]] = []
+    for cheapPen, tmC, cheapWarn, entry, shift in preFwd:
+        scoredFwd = _finishSinglePrimerScore(
+            entry, cheapPen, tmC, cheapWarn, opts, template, role="Forward", isCanceled=canceled,
+        )
+        if canceled():
             return ()
         if scoredFwd is not None:
-            fwdCandidates.append((scoredFwd[0], fwdSeq, scoredFwd[1], scoredFwd[2]))
-        revSeq = reverseComplementBases(region[-length:], "DNA")
-        scoredRev = _singlePrimerScore(revSeq, opts, template, role="Reverse", isCanceled=isCanceled)
-        if isCanceled is not None and isCanceled():
+            fwdCandidates.append((scoredFwd[0], entry.sequence, scoredFwd[1], scoredFwd[2], shift))
+
+    revCandidates: list[tuple[float, str, float, tuple[str, ...], int]] = []
+    for cheapPen, tmC, cheapWarn, entry, shift in preRev:
+        scoredRev = _finishSinglePrimerScore(
+            entry, cheapPen, tmC, cheapWarn, opts, template, role="Reverse", isCanceled=canceled,
+        )
+        if canceled():
             return ()
         if scoredRev is not None:
-            revCandidates.append((scoredRev[0], revSeq, scoredRev[1], scoredRev[2]))
+            revCandidates.append((scoredRev[0], entry.sequence, scoredRev[1], scoredRev[2], shift))
 
     fwdCandidates.sort(key=lambda item: item[0])
     revCandidates.sort(key=lambda item: item[0])
     topFwd = fwdCandidates[:8]
     topRev = revCandidates[:8]
 
-    canceled = isCanceled if isCanceled is not None else (lambda: False)
     pairs: list[DesignedPrimerPair] = []
-    for fPen, fSeq, fTm, fWarn in topFwd:
-        for rPen, rSeq, rTm, rWarn in topRev:
+    for fPen, fSeq, fTm, fWarn, fShift in topFwd:
+        for rPen, rSeq, rTm, rWarn, rShift in topRev:
             if canceled():
                 return ()
+            if circular and not fullCircle and len(region) + fShift + rShift > tmplLen:
+                continue
             tmDiff = abs(fTm - rTm)
             pairPenalty = fPen + rPen + tmDiff * 2.5
             warnings = list(fWarn) + list(rWarn)
@@ -248,7 +353,7 @@ def designPcrPrimers(
                 forwardTmC=fTm,
                 reverseTmC=rTm,
                 recommendedTaC=taC,
-                productSizeBp=len(region),
+                productSizeBp=len(region) + fShift + rShift,
                 score=pairPenalty,
                 warnings=tuple(dict.fromkeys(warnings)),
             ))
@@ -344,7 +449,7 @@ def buildGibsonTails(
     if not circular and not (minOverlap <= cutIndex <= length - minOverlap):
         raise ValueError("Linear cutIndex must leave at least minOverlap bases on both flanking arms.")
     armLimit = min(maxOverlap, length)
-    conditions = chemistry if chemistry is not None else PrimerChemistry()
+    conditions = chemistry if chemistry is not None else NEB_OVERLAP_REFERENCE_CHEMISTRY
 
     def growArm(bases5to3: str, *, fromEnd: bool = False) -> str:
         chosen = bases5to3[-minOverlap:] if fromEnd else bases5to3[:minOverlap]

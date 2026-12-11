@@ -24,7 +24,7 @@ from openplasmid.operations.conversion import reverseComplementBases
 from openplasmid.operations.frame_check import JunctionFrameStatus, checkJunctionReadingFrame
 
 
-ASSEMBLY_ENGINE_VERSION = 3
+ASSEMBLY_ENGINE_VERSION = 4
 ASSEMBLY_MODEL_VERSION = "ideal-ligation-v1"
 ASSEMBLY_ORIGIN_CONVENTION = "preserve-backbone-origin"
 ASSEMBLY_LINEAR_ORIGIN_CONVENTION = "preserve-linear-order"
@@ -486,6 +486,22 @@ def _assessEndPair(
     return status, kind, reason
 
 
+_BLUNT_CUTTERS: dict[str, str] = {
+    "GATATC": "EcoRV",
+    "CCCGGG": "SmaI",
+    "CAGCTG": "PvuII",
+    "AGGCCT": "StuI",
+    "AGTACT": "ScaI",
+    "TCGCGA": "NruI",
+    "GTTAAC": "HpaI",
+    "TACGTA": "SnaBI",
+    "GTTTAAAC": "PmeI",
+    "ATTTAAAT": "SwaI",
+    "AGCGCT": "Eco47III",
+}
+
+_BLUNT_ONLY_MOTIFS: frozenset[str] = frozenset({"GATATC", "AGCGCT", "ATTTAAAT"})
+
 _COMMON_SIX_CUTTERS: dict[str, str] = {
     "GAATTC": "EcoRI",
     "GGATCC": "BamHI",
@@ -545,23 +561,45 @@ def describeRestrictionScar(
     right = (flankRight or junction.flankRight).upper()
     if len(left) < 3 or len(right) < 3:
         return ""
-    ovLen = len(junction.leftEnd.overhangSequence) if junction.leftEnd and junction.leftEnd.overhangSequence else 0
-    # Scan centered 6-mer/8-mer windows crossing the boundary index len(left).
     mid = len(left)
     combined = left + right
-    for size in (8, 6):
-        half = size // 2
-        for start in range(max(0, mid - size + 1), min(len(combined) - size + 1, mid)):
-            if start < mid < start + size or (ovLen > 0 and abs((start + half) - mid) <= ovLen):
+    if junction.kind == "blunt":
+        for size in (8, 6):
+            half = size // 2
+            start = mid - half
+            if 0 <= start and start + size <= len(combined):
                 motif = combined[start : start + size]
-                if motif in _COMMON_SIX_CUTTERS:
+                if motif in _BLUNT_CUTTERS:
+                    return f"{_BLUNT_CUTTERS[motif]} site ({motif})"
+        return "Blunt seam"
+
+    ov = (
+        junction.leftEnd.overhangSequence.upper()
+        if junction.leftEnd and junction.leftEnd.overhangSequence
+        else ""
+    )
+    ovLen = len(ov)
+    if junction.kind == "cohesive" and ovLen > 0 and junction.leftEnd is not None:
+        for size in (8, 6):
+            if (size - ovLen) % 2 != 0 or ovLen >= size:
+                continue
+            leftOff = (size - ovLen) // 2
+            rightOff = (size + ovLen) // 2
+            for start in range(max(0, mid - size + 1), min(len(combined) - size + 1, mid)):
+                if not (start + leftOff <= mid <= start + rightOff):
+                    continue
+                if junction.leftEnd.kind == "5-prime-overhang" and mid != start + leftOff:
+                    continue
+                if junction.leftEnd.kind == "3-prime-overhang" and mid != start + rightOff:
+                    continue
+                motif = combined[start : start + size]
+                if motif[leftOff:rightOff] != ov:
+                    continue
+                if motif in _COMMON_SIX_CUTTERS and motif not in _BLUNT_ONLY_MOTIFS:
                     return f"{_COMMON_SIX_CUTTERS[motif]} site ({motif})"
                 if motif in _ISOCAUDOMER_SCARS:
                     return f"{_ISOCAUDOMER_SCARS[motif]} ({motif})"
-    if junction.kind == "blunt":
-        return "Blunt seam"
-    if junction.leftEnd and junction.leftEnd.overhangSequence:
-        return f"Cohesive {len(junction.leftEnd.overhangSequence)}-nt overhang scar"
+        return f"Cohesive {ovLen}-nt overhang scar"
     return ""
 
 
@@ -1031,6 +1069,7 @@ def _buildAssembledProduct(
         makeFeatureId=lambda occId, sourceFeatureId, partIndex: _derivedId(
             recordId, "feature", occId, sourceFeatureId, str(partIndex),
         ),
+        rejoinCutSplitFeatures=(engineVersion >= 4),
     )
     wholeSpan = FragmentSpan(0, productLength)
     product = SequenceRevision.fromStoredRecord(
@@ -1042,6 +1081,17 @@ def _buildAssembledProduct(
         duplexGeometry=DuplexGeometry(wholeSpan, wholeSpan, None, None),
         outputReference=OutputReference(operationId, outputKey),
     )
+    ligationWarnings = (
+        _collectLigationRiskNotes(
+            tuple(
+                (spec.occurrenceId, spec.role, spec.inputRevision, spec.orientation)
+                for spec in plan.occurrences
+            ),
+            targetTopology=plan.targetTopology,
+        )
+        if engineVersion >= 4
+        else ()
+    )
     return AssemblyRun(
         operationId=operationId,
         outputKey=outputKey,
@@ -1052,7 +1102,7 @@ def _buildAssembledProduct(
         originOffset=originOffset,
         segmentMappings=segmentMappings,
         featureMappings=featureMappings,
-        warnings=annotationWarnings,
+        warnings=tuple(dict.fromkeys((*annotationWarnings, *ligationWarnings))),
         engineVersion=engineVersion,
         createdAt=createdAt,
     )
@@ -1224,6 +1274,7 @@ def _buildLinearAssembledProduct(
             recordId, "feature", occId, sourceFeatureId, str(partIndex),
         ),
         circular=False,
+        rejoinCutSplitFeatures=(engineVersion >= 4),
     )
     outerLeft = orientedAssemblyEnds(plan.occurrences[0].inputRevision, plan.occurrences[0].orientation)[0]
     outerRight = orientedAssemblyEnds(plan.occurrences[-1].inputRevision, plan.occurrences[-1].orientation)[1]
@@ -1242,6 +1293,17 @@ def _buildLinearAssembledProduct(
         duplexGeometry=duplexGeometry,
         outputReference=OutputReference(operationId, outputKey),
     )
+    ligationWarnings = (
+        _collectLigationRiskNotes(
+            tuple(
+                (spec.occurrenceId, spec.role, spec.inputRevision, spec.orientation)
+                for spec in plan.occurrences
+            ),
+            targetTopology=plan.targetTopology,
+        )
+        if engineVersion >= 4
+        else ()
+    )
     return AssemblyRun(
         operationId=operationId,
         outputKey=outputKey,
@@ -1252,7 +1314,7 @@ def _buildLinearAssembledProduct(
         originOffset=originOffset,
         segmentMappings=segmentMappings,
         featureMappings=featureMappings,
-        warnings=annotationWarnings,
+        warnings=tuple(dict.fromkeys((*annotationWarnings, *ligationWarnings))),
         engineVersion=engineVersion,
         createdAt=createdAt,
     )
@@ -1309,7 +1371,7 @@ def rebuildAssemblyRun(run: AssemblyRun, *, name: str | None = None) -> Assembly
     """Rebuild a recorded assembly with its original engine and an optional product name."""
     if not isinstance(run, AssemblyRun):
         raise ValueError("run must be an AssemblyRun.")
-    if run.engineVersion not in (1, 2, ASSEMBLY_ENGINE_VERSION):
+    if run.engineVersion not in (1, 2, 3, ASSEMBLY_ENGINE_VERSION):
         raise ValueError(f"Unsupported recorded assembly engine version: {run.engineVersion!r}.")
     if name is None:
         name = run.product.name if run.product is not None else "Construct"
@@ -1483,13 +1545,20 @@ def _hasValidPermutation(
     return searchLinear(0, -1, None, "forward")
 
 
-def _collectBiologyNotes(
+def _slotDisplayLabel(idx: int, role: AssemblyRole, revision: SequenceRevision) -> str:
+    base = "Backbone" if role == "backbone" else f"Insert {idx}"
+    name = (revision.name or "").strip()
+    return f"{base} ({name})" if name else base
+
+
+def _collectLigationRiskNotes(
     slots: Sequence[AssemblySlotInput],
     *,
     targetTopology: AssemblyTargetTopology,
 ) -> tuple[str, ...]:
     notes: list[str] = []
-    if targetTopology == "circular" and len(slots) >= 2:
+    n = len(slots)
+    if targetTopology == "circular" and n >= 2:
         _, _, bbRev, bbOri = slots[0]
         if bbRev is not None and isAssemblySource(bbRev) and areOrientedEndsCompatible(
             bbRev, bbOri, bbRev, bbOri,
@@ -1498,6 +1567,111 @@ def _collectBiologyNotes(
                 "Backbone ends are self-compatible — dephosphorylate vector (CIP/rSAP) "
                 "to prevent empty-vector self-ligation."
             )
+
+    if n >= 2:
+        for idx, (_, role, rev, ori) in enumerate(slots):
+            if role != "insert" or rev is None or not isAssemblySource(rev) or rev.duplexGeometry is None:
+                continue
+            oppOri = _oppositeOrientation(ori)
+            if (
+                _orientedForwardSequence(rev, ori).upper() == _orientedForwardSequence(rev, oppOri).upper()
+                and orientedAssemblyEnds(rev, ori) == orientedAssemblyEnds(rev, oppOri)
+            ):
+                continue
+            leftIdx = (idx - 1) % n if targetTopology == "circular" else (idx - 1 if idx > 0 else None)
+            rightIdx = (idx + 1) % n if targetTopology == "circular" else (idx + 1 if idx + 1 < n else None)
+            neighborsOk = True
+            hasNeighbor = False
+            if leftIdx is not None:
+                _, _, lRev, lOri = slots[leftIdx]
+                if lRev is None or not isAssemblySource(lRev):
+                    neighborsOk = False
+                else:
+                    hasNeighbor = True
+                    if not (
+                        areOrientedEndsCompatible(lRev, lOri, rev, ori)
+                        and areOrientedEndsCompatible(lRev, lOri, rev, oppOri)
+                    ):
+                        neighborsOk = False
+            if neighborsOk and rightIdx is not None:
+                _, _, rRev, rOri = slots[rightIdx]
+                if rRev is None or not isAssemblySource(rRev):
+                    neighborsOk = False
+                else:
+                    hasNeighbor = True
+                    if not (
+                        areOrientedEndsCompatible(rev, ori, rRev, rOri)
+                        and areOrientedEndsCompatible(rev, oppOri, rRev, rOri)
+                    ):
+                        neighborsOk = False
+            if neighborsOk and hasNeighbor:
+                label = _slotDisplayLabel(idx, role, rev)
+                notes.append(
+                    f"{label} can also ligate in the reverse orientation — screen clones for insert orientation."
+                )
+
+    for idx, (_, role, rev, ori) in enumerate(slots):
+        if role != "insert" or rev is None or not isAssemblySource(rev):
+            continue
+        if areOrientedEndsCompatible(rev, ori, rev, ori):
+            label = _slotDisplayLabel(idx, role, rev)
+            notes.append(
+                f"{label} has self-compatible ends and may self-circularize or form tandem concatamers."
+            )
+
+    if n >= 3:
+        for i in range(n):
+            _, iRole, iRev, iOri = slots[i]
+            if iRev is None or not isAssemblySource(iRev):
+                continue
+            jCandidates = (
+                [j for j in range(n) if j != i and j != (i + 1) % n]
+                if targetTopology == "circular"
+                else list(range(i + 2, n))
+            )
+            for j in jCandidates:
+                _, jRole, jRev, jOri = slots[j]
+                if jRev is None or not isAssemblySource(jRev):
+                    continue
+                if targetTopology == "circular":
+                    skipped: list[int] = []
+                    cursor = (i + 1) % n
+                    while cursor != j:
+                        skipped.append(cursor)
+                        cursor = (cursor + 1) % n
+                else:
+                    skipped = list(range(i + 1, j))
+                skippedInsertLabels = [
+                    _slotDisplayLabel(k, slots[k][1], slots[k][2])
+                    if slots[k][2] is not None
+                    else f"Insert {k}"
+                    for k in skipped
+                    if slots[k][1] == "insert"
+                ]
+                if not skippedInsertLabels:
+                    continue
+                compatibleSkip = areOrientedEndsCompatible(iRev, iOri, jRev, jOri) or (
+                    jRole == "insert"
+                    and areOrientedEndsCompatible(iRev, iOri, jRev, _oppositeOrientation(jOri))
+                )
+                if compatibleSkip:
+                    leftLabel = _slotDisplayLabel(i, iRole, iRev)
+                    rightLabel = _slotDisplayLabel(j, jRole, jRev)
+                    skippedText = ", ".join(skippedInsertLabels)
+                    notes.append(
+                        f"Non-adjacent {leftLabel} and {rightLabel} share compatible ends — "
+                        f"risk of {skippedText} dropout."
+                    )
+
+    return tuple(dict.fromkeys(notes))
+
+
+def _collectBiologyNotes(
+    slots: Sequence[AssemblySlotInput],
+    *,
+    targetTopology: AssemblyTargetTopology,
+) -> tuple[str, ...]:
+    notes: list[str] = list(_collectLigationRiskNotes(slots, targetTopology=targetTopology))
     hasBothOh = False
     hasSingleNickOh = False
     n = len(slots)

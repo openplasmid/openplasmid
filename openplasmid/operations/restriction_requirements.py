@@ -31,6 +31,39 @@ _DAM_OVERLAP_BLOCKED = frozenset((
 ))
 
 
+# Conserved (non-N) recognition offsets for interrupted-palindrome / spacer enzymes
+# and core-contact offsets for duplex-CG-requiring BsaHI (GRCGYC).
+_CONSERVED_RECOGNITION_OFFSETS: dict[str, tuple[int, ...]] = {
+    "AlwNI": (0, 1, 2, 6, 7, 8),
+    "BcgI": (0, 1, 2, 9, 10, 11),
+    "BglI": (0, 1, 2, 8, 9, 10),
+    "BsaBI": (0, 1, 2, 7, 8, 9),
+    "BsaHI": (2, 3),
+    "Bse8I": (0, 1, 2, 7, 8, 9),
+    "BseJI": (0, 1, 2, 7, 8, 9),
+    "BstXI": (0, 1, 2, 9, 10, 11),
+    "DraIII": (0, 1, 2, 6, 7, 8),
+    "Hpy178III": (0, 1, 4, 5),
+    "Hpy188I": (0, 1, 3, 4),
+    "Hpy188III": (0, 1, 4, 5),
+    "NlaIV": (0, 1, 4, 5),
+    "PflMI": (0, 1, 2, 8, 9, 10),
+    "PfoI": (0, 1, 2, 4, 5, 6),
+    "Sau96I": (0, 1, 3, 4),
+    "ScrFI": (0, 1, 3, 4),
+    "SfiI": (0, 1, 2, 3, 9, 10, 11, 12),
+    "StyD4I": (0, 1, 3, 4),
+    "XcmI": (0, 1, 2, 12, 13, 14),
+}
+
+# Enzymes requiring duplex (both-strand) methylated-base contact within their core motif.
+_DUPLEX_METHYLATION_BLOCKED = frozenset(("BsaHI",))
+
+_DAM_METHYLATED_OFFSETS = (1, 2)  # GATC: top +1 (m6A), bottom +2 (T opposite m6A)
+_DCM_METHYLATED_OFFSETS = (1, 3)  # CCWGG: top +1 (m5C), bottom +3 (G opposite m5C)
+_CPG_METHYLATED_OFFSETS = (0, 1)  # CG: top +0 (m5C), bottom +1 (G opposite m5C)
+
+
 def isDamBlockedSite(
     enzymeName: str,
     sequence: str,
@@ -43,7 +76,10 @@ def isDamBlockedSite(
         return True
     if enzymeName not in _DAM_OVERLAP_BLOCKED:
         return False
-    return _overlapsMotif(sequence, start, end, isCircular, ("GATC",), 4)
+    return _methylationContactsConservedSite(
+        enzymeName, sequence, start, end, isCircular,
+        ("GATC",), 4, _DAM_METHYLATED_OFFSETS,
+    )
 
 
 # Enzymes whose recognition motif embeds CCWGG and whose cleavage is blocked by E. coli Dcm methylation.
@@ -57,17 +93,87 @@ _LEGACY_DCM_OVERLAP_BLOCKED = frozenset((
     "MscI", "PflMI", "PpuMI", "Sau96I", "ScrFI", "SfiI", "StuI", "XcmI",
 ))
 _DCM_OVERLAP_BLOCKED = frozenset((
-    "Acc65I", "AlwNI", "ApaI", "AvaII", "BsaHI", "BsmFI", "EaeI",
-    "MscI", "NlaIV", "PflMI", "PfoI", "PpuMI", "PspOMI", "Sau96I",
-    "ScrFI", "SfiI", "StuI", "StyD4I",
+    "Acc65I", "AlwNI", "ApaI", "AvaII", "BanI", "BsaHI", "BsaI", "BsmFI",
+    "BstXI", "EaeI", "MscI", "NlaIV", "PflMI", "PfoI", "PpuMI", "PspOMI",
+    "Sau96I", "ScrFI", "SfiI", "SfoI", "StuI", "StyD4I",
 ))
 
 # Enzymes blocked by mammalian/eukaryotic CpG (5mCG) methylation.
 _CPG_BLOCKED = frozenset((
-    "AatII", "AgeI", "AscI", "AvaI", "BsaHI", "BsiWI", "BspDI", "BstBI",
-    "ClaI", "EagI", "FseI", "HhaI", "HpaII", "MluI", "NaeI", "NarI",
-    "NotI", "NruI", "PmlI", "PvuI", "SacII", "SalI", "SmaI", "SnaBI", "XhoI",
+    "AatII", "AgeI", "AscI", "AvaI", "BsaHI", "BsaI", "BsiWI", "BsmBI",
+    "BspDI", "BstBI", "ClaI", "EagI", "FokI", "FseI", "HhaI", "HpaII",
+    "MluI", "NaeI", "NarI", "NotI", "NruI", "PmlI", "PvuI", "SacII",
+    "SalI", "Sau3AI", "SfoI", "SmaI", "SnaBI", "XhoI",
 ))
+
+
+def _methylationContactsConservedSite(
+    enzymeName: str,
+    sequence: str,
+    start: int,
+    end: int,
+    isCircular: bool,
+    motifs: tuple[str, ...],
+    motifLen: int,
+    methylatedOffsets: tuple[int, ...],
+) -> bool:
+    """Return whether any methylated base of ``motifs`` contacts a conserved site position."""
+    length = len(sequence)
+    if length < motifLen:
+        return False
+    if not isCircular and end <= start:
+        return False
+    if isCircular and start == end:
+        return False
+    effectiveEnd = (end + length) if (isCircular and end < start) else end
+    siteLen = effectiveEnd - start
+    if siteLen <= 0 or (isCircular and siteLen > length):
+        return False
+    configuredOffsets = _CONSERVED_RECOGNITION_OFFSETS.get(enzymeName)
+    if configuredOffsets is not None and max(configuredOffsets) < siteLen:
+        conservedOffsets = configuredOffsets
+    else:
+        conservedOffsets = tuple(range(siteLen))
+    minOff = min(conservedOffsets)
+    maxOff = max(conservedOffsets)
+    minMeth = min(methylatedOffsets)
+    maxMeth = max(methylatedOffsets)
+    requireDuplex = enzymeName in _DUPLEX_METHYLATION_BLOCKED
+
+    if not isCircular:
+        conservedPositions = {start + offset for offset in conservedOffsets}
+        first = max(0, start + minOff - maxMeth)
+        stop = min(length - motifLen + 1, start + maxOff - minMeth + 1)
+        for pos in range(first, stop):
+            if sequence[pos:pos + motifLen].upper() not in motifs:
+                continue
+            methylatedPositions = {pos + offset for offset in methylatedOffsets}
+            if requireDuplex:
+                if methylatedPositions <= conservedPositions:
+                    return True
+            elif methylatedPositions & conservedPositions:
+                return True
+        return False
+
+    conservedPositions = {(start + offset) % length for offset in conservedOffsets}
+    first = start + minOff - maxMeth
+    stop = start + maxOff - minMeth + 1
+    for pos in range(first, stop):
+        offset = pos % length
+        if offset + motifLen <= length:
+            window = sequence[offset:offset + motifLen]
+        else:
+            tail = length - offset
+            window = sequence[offset:] + sequence[:motifLen - tail]
+        if window.upper() not in motifs:
+            continue
+        methylatedPositions = {(pos + mOff) % length for mOff in methylatedOffsets}
+        if requireDuplex:
+            if methylatedPositions <= conservedPositions:
+                return True
+        elif methylatedPositions & conservedPositions:
+            return True
+    return False
 
 
 def _overlapsMotif(
@@ -109,10 +215,16 @@ def isDcmBlockedSite(
     """Return whether a motif span is blocked by E. coli Dcm (CCWGG) methylation."""
     if enzymeName in _DCM_ALWAYS_BLOCKED:
         return True
-    overlapSet = _LEGACY_DCM_OVERLAP_BLOCKED if legacySet else _DCM_OVERLAP_BLOCKED
-    if enzymeName not in overlapSet:
+    if legacySet:
+        if enzymeName not in _LEGACY_DCM_OVERLAP_BLOCKED:
+            return False
+        return _overlapsMotif(sequence, start, end, isCircular, ("CCAGG", "CCTGG"), 5)
+    if enzymeName not in _DCM_OVERLAP_BLOCKED:
         return False
-    return _overlapsMotif(sequence, start, end, isCircular, ("CCAGG", "CCTGG"), 5)
+    return _methylationContactsConservedSite(
+        enzymeName, sequence, start, end, isCircular,
+        ("CCAGG", "CCTGG"), 5, _DCM_METHYLATED_OFFSETS,
+    )
 
 
 def isCpgBlockedSite(
@@ -121,7 +233,10 @@ def isCpgBlockedSite(
     """Return whether a motif span is blocked by CpG (5mCG) methylation."""
     if enzymeName not in _CPG_BLOCKED:
         return False
-    return _overlapsMotif(sequence, start, end, isCircular, ("CG",), 2, padLeft=1, rightShift=0)
+    return _methylationContactsConservedSite(
+        enzymeName, sequence, start, end, isCircular,
+        ("CG",), 2, _CPG_METHYLATED_OFFSETS,
+    )
 
 
 def dcmSensitivityWarning(enzymeName: str, *, legacySet: bool = False) -> str | None:

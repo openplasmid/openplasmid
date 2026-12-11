@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -212,6 +213,35 @@ def _makeGlobalAligner() -> PairwiseAligner:
     return aligner
 
 
+def _reanchorForwardOffset(
+    chunk: str,
+    targetLen: int,
+    kmerIndex: dict[str, list[int]],
+    *,
+    k: int = 11,
+    circular: bool = True,
+) -> int | None:
+    """Estimate forward target offset for one chunk via sparse k-mer offset voting."""
+    step = max(2, len(chunk) // 40)
+    votes: dict[int, int] = {}
+    for qPos in range(0, len(chunk) - k + 1, step):
+        hits = kmerIndex.get(chunk[qPos : qPos + k])
+        if not hits:
+            continue
+        for rPos in hits:
+            rawOff = rPos - qPos
+            if circular:
+                rawOff %= targetLen
+            elif rawOff < 0:
+                rawOff = 0
+            bucket = (rawOff // 12) * 12
+            votes[bucket] = votes.get(bucket, 0) + 1
+    if not votes:
+        return None
+    topBucket, count = max(votes.items(), key=lambda kv: kv[1])
+    return topBucket if count >= 3 else None
+
+
 def _alignWindowedReadToDraft(
     draft: str,
     readSeq: str,
@@ -220,6 +250,7 @@ def _alignWindowedReadToDraft(
     circular: bool,
     aligner: PairwiseAligner,
     chunkBp: int = 400,
+    kmerIndex: dict[str, list[int]] | None = None,
 ) -> tuple[list[tuple[int, str]], list[tuple[int, str]], list[int]]:
     """Align readSeq onto draft using anchored sub-windows, returning (substs, ins_after, dels).
 
@@ -244,18 +275,47 @@ def _alignWindowedReadToDraft(
         wEnd = min(len(doubled), rCursor + len(qChunk) + pad)
         if wEnd - wStart < 20:
             break
-        rChunk = doubled[wStart:wEnd]
-        alignments = aligner.align(rChunk, qChunk)
-        if not alignments:
+        alignments = aligner.align(doubled[wStart:wEnd], qChunk)
+        bestAln = alignments[0] if alignments else None
+        bestWStart = wStart
+        matchedSpan = (
+            sum(int(qe - qs) for qs, qe in bestAln.aligned[1])
+            if bestAln is not None and len(bestAln.aligned[0]) > 0
+            else 0
+        )
+
+        # Widen window pad when a structural indel (>56 bp) clips or misses the chunk.
+        if matchedSpan < 0.45 * len(qChunk):
+            widePad = max(120, int(len(qChunk) * 0.35))
+            if widePad > pad:
+                wideStart = max(0, rCursor - widePad)
+                wideEnd = min(len(doubled), rCursor + len(qChunk) + widePad)
+                if wideEnd - wideStart >= 20:
+                    wideAlns = aligner.align(doubled[wideStart:wideEnd], qChunk)
+                    wideBest = wideAlns[0] if wideAlns else None
+                    wideSpan = (
+                        sum(int(qe - qs) for qs, qe in wideBest.aligned[1])
+                        if wideBest is not None and len(wideBest.aligned[0]) > 0
+                        else 0
+                    )
+                    if wideBest is not None and wideSpan > matchedSpan:
+                        bestAln = wideBest
+                        bestWStart = wideStart
+                        matchedSpan = wideSpan
+
+        if bestAln is None or len(bestAln.aligned[0]) == 0:
+            nextCursor = None
+            if kmerIndex is not None and qEnd < rLen:
+                nextChunk = readSeq[qEnd : min(rLen, qEnd + chunkBp)]
+                if len(nextChunk) >= 20:
+                    nextCursor = _reanchorForwardOffset(nextChunk, draftLen, kmerIndex, circular=circular)
             qCursor = qEnd
-            rCursor += len(qChunk)
+            rCursor = nextCursor if nextCursor is not None else (rCursor + len(qChunk))
+            if circular and rCursor >= draftLen:
+                rCursor %= draftLen
             continue
-        aln = alignments[0]
-        refBlocks, qryBlocks = aln.aligned
-        if len(refBlocks) == 0:
-            qCursor = qEnd
-            rCursor += len(qChunk)
-            continue
+
+        refBlocks, qryBlocks = bestAln.aligned
         prevRefEnd = int(refBlocks[0][0])
         prevQryEnd = int(qryBlocks[0][0])
         for (rawRs, rawRe), (rawQs, rawQe) in zip(refBlocks, qryBlocks, strict=True):
@@ -263,25 +323,31 @@ def _alignWindowedReadToDraft(
             if rs > prevRefEnd and qs == prevQryEnd:
                 # Pure deletion relative to draft.
                 for dPos in range(prevRefEnd, rs):
-                    pos = (wStart + dPos) % draftLen if circular else (wStart + dPos)
+                    pos = (bestWStart + dPos) % draftLen if circular else (bestWStart + dPos)
                     if 0 <= pos < draftLen:
                         deletions.append(pos)
             elif qs > prevQryEnd and rs == prevRefEnd:
                 # Pure insertion relative to draft right before rs.
                 insSeq = qChunk[prevQryEnd:qs]
-                if len(insSeq) <= 12:
-                    anchor = (wStart + max(0, rs - 1)) % draftLen if circular else (wStart + max(0, rs - 1))
+                if len(insSeq) <= 64:
+                    anchor = (bestWStart + max(0, rs - 1)) % draftLen if circular else (bestWStart + max(0, rs - 1))
                     if 0 <= anchor < draftLen:
                         insertions.append((anchor, insSeq))
             segLen = min(re - rs, qe - qs)
             for k in range(segLen):
-                pos = (wStart + rs + k) % draftLen if circular else (wStart + rs + k)
+                pos = (bestWStart + rs + k) % draftLen if circular else (bestWStart + rs + k)
                 if 0 <= pos < draftLen:
                     mappedBases.append((pos, qChunk[qs + k]))
             prevRefEnd, prevQryEnd = re, qe
 
-        # Advance rCursor cleanly from actual aligned end of this chunk.
-        rCursor = wStart + int(refBlocks[-1][1])
+        # Advance rCursor cleanly from actual aligned end of this chunk, or re-anchor across large indels.
+        rCursor = bestWStart + int(refBlocks[-1][1])
+        if matchedSpan < 0.45 * len(qChunk) and kmerIndex is not None and qEnd < rLen:
+            nextChunk = readSeq[qEnd : min(rLen, qEnd + chunkBp)]
+            if len(nextChunk) >= 20:
+                reanchored = _reanchorForwardOffset(nextChunk, draftLen, kmerIndex, circular=circular)
+                if reanchored is not None:
+                    rCursor = reanchored
         if circular and rCursor >= draftLen:
             rCursor %= draftLen
         qCursor = qEnd
@@ -319,7 +385,7 @@ def _polishConsensusPass(
         strand, startOffset, _votes = anchor
         oriented = readSeq if strand == 1 else reverseComplementBases(readSeq, "DNA")
         mappedBases, insertions, deletions = _alignWindowedReadToDraft(
-            draft, oriented, startOffset, circular=circular, aligner=aligner,
+            draft, oriented, startOffset, circular=circular, aligner=aligner, kmerIndex=kmerIndex,
         )
         if len(mappedBases) < max(50, int(len(oriented) * 0.45)):
             continue
@@ -408,6 +474,27 @@ def _trimCircularSelfOverlap(seq: str, expectedLength: int) -> str:
         start = len(seq) - ov
         if seq[start : start + 40] == prefix:
             return seq[:start]
+
+    probeLen = min(180, max(60, expectedLength // 12))
+    tailStart = max(probeLen, expectedLength - max(120, int(expectedLength * 0.08)))
+    probe = seq[:probeLen]
+    tail = seq[tailStart:]
+    if probe and tail:
+        aligner = PairwiseAligner()
+        aligner.mode = "local"
+        aligner.match_score = 2.0
+        aligner.mismatch_score = -2.0
+        aligner.open_gap_score = -3.5
+        aligner.extend_gap_score = -1.0
+        alignments = aligner.align(probe, tail)
+        if alignments:
+            best = alignments[0]
+            if best.score >= probeLen * 0.75:
+                refBlocks, obsBlocks = best.aligned
+                if len(refBlocks) > 0 and len(obsBlocks) > 0:
+                    cut = tailStart + int(obsBlocks[0][0]) - int(refBlocks[0][0])
+                    if 0 < cut <= len(seq) and abs(cut - expectedLength) <= max(200, int(expectedLength * 0.12)):
+                        return seq[:cut]
     return seq[:expectedLength]
 
 
@@ -592,6 +679,8 @@ def _cdsVariantImpact(
                     return f"{feat.displayLabel}: p.{refAa}{codonIdx + 1}{obsAa} (missense)"
         return f"{feat.displayLabel}: in-frame {kind}"
     for feat in reference.features:
+        if feat.type.casefold() == "source":
+            continue
         if any(p.isSelectable and p.start is not None and p.end is not None and p.start <= pos0 < p.end for p in feat.parts):
             return f"{feat.displayLabel} ({feat.type})"
     return "Intergenic"
@@ -694,34 +783,171 @@ def _emitUnalignedRegion(
         ))
 
 
-def _callVariantsAgainstReference(
-    reference: SequenceRevision,
-    consensus: str,
-    pileup: Sequence[PileupBaseStats],
-) -> tuple[SequencingVariant, ...]:
-    """Compare polished consensus against expected reference and annotate CDS impacts."""
-    refSeq = reference.sequence.upper()
-    if refSeq == consensus:
-        return ()
-    if len(refSeq) * len(consensus) > _MAX_VARIANT_ALIGN_CELLS:
-        raise ValueError("Reference and consensus sequences are too large for global variant alignment.")
+_DIRECT_VARIANT_ALIGN_CELLS = 4_000_000
+
+
+def _uniqueKmerPositions(seq: str, k: int) -> dict[str, int]:
+    seen: dict[str, int] = {}
+    for pos in range(len(seq) - k + 1):
+        kmer = seq[pos : pos + k]
+        seen[kmer] = -1 if kmer in seen else pos
+    return {kmer: pos for kmer, pos in seen.items() if pos >= 0}
+
+
+def _colinearAnchorRuns(refSeq: str, consensus: str) -> list[tuple[int, int, int]]:
+    """Build merged, safety-trimmed exact anchor runs (rStart, oStart, runLen) via O(A log A) chaining."""
+    chosenK = 0
+    rawAnchors: list[tuple[int, int]] = []
+    for k in (15, 11):
+        if min(len(refSeq), len(consensus)) < k:
+            continue
+        refUnique = _uniqueKmerPositions(refSeq, k)
+        obsUnique = _uniqueKmerPositions(consensus, k)
+        anchors = sorted((rPos, obsUnique[kmer]) for kmer, rPos in refUnique.items() if kmer in obsUnique)
+        if len(anchors) >= 2:
+            chosenK = k
+            rawAnchors = anchors
+            break
+    if chosenK == 0 or len(rawAnchors) < 2:
+        return []
+
+    n = len(rawAnchors)
+    dpLen = [1] * n
+    parent = [-1] * n
+    tails: list[int] = []
+    tailIdx: list[int] = []
+    eligible = 0
+    for idx, (rPos, oPos) in enumerate(rawAnchors):
+        while eligible < idx and rawAnchors[eligible][0] + chosenK <= rPos:
+            elLen = dpLen[eligible]
+            elObs = rawAnchors[eligible][1]
+            if elLen > len(tails):
+                tails.append(elObs)
+                tailIdx.append(eligible)
+            elif elObs < tails[elLen - 1]:
+                tails[elLen - 1] = elObs
+                tailIdx[elLen - 1] = eligible
+            eligible += 1
+        # bisect_left(..., oPos - chosenK + 1) finds chains ending with obsPos <= oPos - chosenK.
+        pos = bisect_left(tails, oPos - chosenK + 1)
+        if pos > 0:
+            dpLen[idx] = pos + 1
+            parent[idx] = tailIdx[pos - 1]
+
+    bestIdx = max(range(n), key=dpLen.__getitem__)
+    if dpLen[bestIdx] < 2:
+        return []
+    chain: list[tuple[int, int]] = []
+    cur = bestIdx
+    while cur >= 0:
+        chain.append(rawAnchors[cur])
+        cur = parent[cur]
+    chain.reverse()
+
+    mergedRuns: list[tuple[int, int, int]] = []
+    for rPos, oPos in chain:
+        if mergedRuns:
+            prevR, prevO, prevLen = mergedRuns[-1]
+            gapR = rPos - (prevR + prevLen)
+            gapO = oPos - (prevO + prevLen)
+            if gapR == 0 and gapO == 0:
+                mergedRuns[-1] = (prevR, prevO, prevLen + chosenK)
+                continue
+            if 0 < gapR == gapO <= chosenK and refSeq[prevR + prevLen : rPos] == consensus[prevO + prevLen : oPos]:
+                mergedRuns[-1] = (prevR, prevO, (rPos + chosenK) - prevR)
+                continue
+        mergedRuns.append((rPos, oPos, chosenK))
+
+    trimmedRuns: list[tuple[int, int, int]] = []
+    for rStart, oStart, runLen in mergedRuns:
+        if runLen >= 16:
+            trimmedRuns.append((rStart + 4, oStart + 4, runLen - 8))
+        else:
+            trimmedRuns.append((rStart, oStart, runLen))
+    return trimmedRuns
+
+
+def _makeVariantGlobalAligner() -> PairwiseAligner:
     aligner = PairwiseAligner()
     aligner.mode = "global"
     aligner.match_score = 2.0
     aligner.mismatch_score = -2.0
     aligner.open_gap_score = -5.0
     aligner.extend_gap_score = -1.0
-    alignments = aligner.align(refSeq, consensus)
-    if not alignments:
-        return ()
-    aln = alignments[0]
-    refBlocks, obsBlocks = aln.aligned
-    variants: list[SequencingVariant] = []
+    return aligner
 
+
+def _callVariantsAgainstReference(
+    reference: SequenceRevision,
+    consensus: str,
+    pileup: Sequence[PileupBaseStats],
+    *,
+    isCanceled: Callable[[], bool] | None = None,
+) -> tuple[SequencingVariant, ...]:
+    """Compare polished consensus against expected reference and annotate CDS impacts."""
+    _checkCanceled(isCanceled)
+    refSeq = reference.sequence.upper()
+    if refSeq == consensus:
+        return ()
+
+    rawCells = len(refSeq) * len(consensus)
+    alignedBlocks: list[tuple[int, int, int, int]] = []
+    anchorRuns = [] if rawCells <= _DIRECT_VARIANT_ALIGN_CELLS else _colinearAnchorRuns(refSeq, consensus)
+    if len(anchorRuns) < 2:
+        if rawCells > _MAX_VARIANT_ALIGN_CELLS:
+            raise ValueError("Reference and consensus sequences are too large for global variant alignment.")
+        aligner = _makeVariantGlobalAligner()
+        alignments = aligner.align(refSeq, consensus)
+        _checkCanceled(isCanceled)
+        if not alignments:
+            return ()
+        refBlocks, obsBlocks = alignments[0].aligned
+        for (rawRs, rawRe), (rawOs, rawOe) in zip(refBlocks, obsBlocks, strict=True):
+            alignedBlocks.append((int(rawRs), int(rawRe), int(rawOs), int(rawOe)))
+    else:
+        gaps: list[tuple[int, int, int, int]] = []
+        prevR = prevO = 0
+        for rStart, oStart, runLen in anchorRuns:
+            gaps.append((prevR, rStart, prevO, oStart))
+            prevR = rStart + runLen
+            prevO = oStart + runLen
+        gaps.append((prevR, len(refSeq), prevO, len(consensus)))
+
+        totalGapCells = sum(
+            (gREnd - gRStart) * (gOEnd - gOStart)
+            for gRStart, gREnd, gOStart, gOEnd in gaps
+            if refSeq[gRStart:gREnd] != consensus[gOStart:gOEnd]
+        )
+        if totalGapCells > _MAX_VARIANT_ALIGN_CELLS:
+            raise ValueError("Reference and consensus sequences are too large for global variant alignment.")
+
+        aligner = _makeVariantGlobalAligner()
+        for idx, (gRStart, gREnd, gOStart, gOEnd) in enumerate(gaps):
+            rGap = refSeq[gRStart:gREnd]
+            oGap = consensus[gOStart:gOEnd]
+            if rGap or oGap:
+                if rGap == oGap:
+                    alignedBlocks.append((gRStart, gREnd, gOStart, gOEnd))
+                elif rGap and oGap:
+                    _checkCanceled(isCanceled)
+                    alignments = aligner.align(rGap, oGap)
+                    if alignments:
+                        refBlocks, obsBlocks = alignments[0].aligned
+                        for (rawRs, rawRe), (rawOs, rawOe) in zip(refBlocks, obsBlocks, strict=True):
+                            alignedBlocks.append((
+                                gRStart + int(rawRs),
+                                gRStart + int(rawRe),
+                                gOStart + int(rawOs),
+                                gOStart + int(rawOe),
+                            ))
+            if idx < len(anchorRuns):
+                rStart, oStart, runLen = anchorRuns[idx]
+                alignedBlocks.append((rStart, rStart + runLen, oStart, oStart + runLen))
+
+    variants: list[SequencingVariant] = []
     prevRef = 0
     prevObs = 0
-    for (rawRs, rawRe), (rawOs, rawOe) in zip(refBlocks, obsBlocks, strict=True):
-        rs, re, os_, oe = int(rawRs), int(rawRe), int(rawOs), int(rawOe)
+    for rs, re, os_, oe in alignedBlocks:
         _emitUnalignedRegion(variants, reference, refSeq, consensus, pileup, prevRef, rs, prevObs, os_)
 
         # Check substitutions inside aligned blocks.
@@ -882,7 +1108,7 @@ def runWholePlasmidPipeline(
 
     # 8. Call variants vs. optional expected reference + assemble QC summary report.
     variants = (
-        _callVariantsAgainstReference(reference, finalConsensus, pileup)
+        _callVariantsAgainstReference(reference, finalConsensus, pileup, isCanceled=isCanceled)
         if reference is not None
         else ()
     )

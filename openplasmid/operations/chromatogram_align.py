@@ -20,6 +20,12 @@ _EXACT_CHUNK_STARTS = 16_384
 _TARGET_WINDOW_CELLS = 1_000_000
 _MAX_PARTIAL_CELLS = 32_000_000
 _MAX_TIED_PATHS = 32
+_SEED_MIN_REFERENCE_LENGTH = 512
+_SEED_MIN_QUERY_LENGTH = 24
+_SEED_UNSEEDED_CELL_THRESHOLD = 2_000_000
+_MAX_KMER_SEED_HITS = 64
+_MAX_SEED_LOCI = 8
+_ROTATION_UNBOUNDED_LIMIT = 2_000
 _MATCH = 3
 _MISMATCH = -3
 _OPEN_GAP = -4
@@ -45,9 +51,14 @@ def _checkCanceled(isCanceled: Callable[[], bool] | None) -> None:
         raise AlignmentCanceled("Trace placement canceled.")
 
 
+def hasPlaceholderQualities(trace: ChromatogramTrace) -> bool:
+    """Return whether multi-call quality bytes contain only uncalibrated 0/1 placeholders."""
+    return bool(trace.qualities) and len(trace.qualities) >= 2 and max(trace.qualities) <= 1
+
+
 def traceQualityBounds(trace: ChromatogramTrace) -> tuple[int, int]:
     """Return the half-open Modified Mott interval in acquisition order."""
-    if not trace.qualities:
+    if not trace.qualities or hasPlaceholderQualities(trace):
         return 0, len(trace.sequence)
     # Modified Mott keeps the contiguous interval with the largest positive sum.
     bestStart = bestEnd = start = 0
@@ -227,6 +238,108 @@ def _checkPartialBudget(cells: int) -> None:
         raise TracePlacementLimitError("Approximate trace placement is too large. Choose a shorter reference region.")
 
 
+def _seededCandidateWindows(
+    region: str,
+    orientations: tuple[tuple[int, str], ...],
+    queryLength: int,
+    maxSpan: int,
+    deletionLimit: int,
+) -> tuple[tuple[tuple[int, int], ...], tuple[int, ...], bool]:
+    """Identify high-vote diagonal candidate windows via k-mer diagonal-bucket seeding."""
+    k = 9 if queryLength >= 60 else 7
+    definite = DEFINITE_DNA_BASES
+    homopolymers = {base * k for base in definite}
+    allRegionDefinite = definite.issuperset(region)
+    index: dict[str, list[int] | None] = {}
+    for pos in range(len(region) - k + 1):
+        kmer = region[pos : pos + k]
+        if kmer in homopolymers or (not allRegionDefinite and not definite.issuperset(kmer)):
+            continue
+        hits = index.get(kmer)
+        if hits is None:
+            if kmer not in index:
+                index[kmer] = [pos]
+        elif len(hits) >= _MAX_KMER_SEED_HITS:
+            # Drop over-represented k-mers so repetitive tracts do not flood anchors.
+            index[kmer] = None
+        else:
+            hits.append(pos)
+
+    qStep = max(1, queryLength // 160)
+    bucketWidth = max(32, min(128, queryLength // 6))
+    halfBucket = bucketWidth // 2
+    hasQueryKmers = False
+    rawLoci: list[tuple[int, int]] = []
+
+    for _strand, query in orientations:
+        allQueryDefinite = definite.issuperset(query)
+        gridA: dict[int, list[int]] = {}
+        gridB: dict[int, list[int]] = {}
+        for qPos in range(0, queryLength - k + 1, qStep):
+            kmer = query[qPos : qPos + k]
+            if not allQueryDefinite and not definite.issuperset(kmer):
+                continue
+            hasQueryKmers = True
+            hits = index.get(kmer)
+            if not hits:
+                continue
+            for rPos in hits:
+                diag = rPos - qPos
+                bA = diag // bucketWidth
+                entryA = gridA.get(bA)
+                if entryA is None:
+                    gridA[bA] = [1, diag]
+                else:
+                    entryA[0] += 1
+                    entryA[1] += diag
+                bB = (diag + halfBucket) // bucketWidth
+                entryB = gridB.get(bB)
+                if entryB is None:
+                    gridB[bB] = [1, diag]
+                else:
+                    entryB[0] += 1
+                    entryB[1] += diag
+        for grid in (gridA, gridB):
+            for bId, (cnt, dSum) in grid.items():
+                if cnt < 2:
+                    continue
+                leftCnt = grid[bId - 1][0] if (bId - 1) in grid else 0
+                rightCnt = grid[bId + 1][0] if (bId + 1) in grid else 0
+                if cnt >= leftCnt and cnt >= rightCnt:
+                    rawLoci.append((cnt, round(dSum / cnt)))
+
+    if not rawLoci:
+        return (), (), hasQueryKmers
+
+    rawLoci.sort(key=lambda item: (-item[0], item[1]))
+    bestVotes = rawLoci[0][0]
+    chosenDiags: list[int] = []
+    for cnt, diag in rawLoci:
+        if cnt < 2 or cnt < 0.45 * bestVotes:
+            break
+        if any(abs(diag - chosen) <= bucketWidth for chosen in chosenDiags):
+            continue
+        chosenDiags.append(diag)
+        if len(chosenDiags) >= _MAX_SEED_LOCI:
+            break
+
+    pad = max(64, min(256, deletionLimit))
+    intervals = sorted(
+        (max(0, diag - pad), min(len(region), diag + maxSpan + pad))
+        for diag in chosenDiags
+        if diag + maxSpan + pad > 0 and diag - pad < len(region)
+    )
+    merged: list[tuple[int, int]] = []
+    for start, end in intervals:
+        if end <= start:
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return tuple(merged), tuple(chosenDiags), hasQueryKmers
+
+
 def _partialMatch(
     reference: str, orientations: tuple[tuple[int, str], ...], circular: bool,
     isCanceled: Callable[[], bool] | None,
@@ -246,11 +359,43 @@ def _partialMatch(
     windowCount = (len(region) - maxSpan) // step + 1
     windowBases = len(region) + (windowCount - 1) * (maxSpan - 1)
     cellsPerReferenceBase = (queryLength + 1) * len(orientations)
-    windowCells = (windowBases + windowCount) * cellsPerReferenceBase
-    _checkPartialBudget(windowCells)
-    windows = tuple(
-        (start, min(start + windowLength, len(region))) for start in range(0, windowCount * step, step)
+    fullWindowCells = (windowBases + windowCount) * cellsPerReferenceBase
+
+    candidateDiags: tuple[int, ...] = ()
+    useSeeding = (
+        referenceLength >= _SEED_MIN_REFERENCE_LENGTH
+        and queryLength >= _SEED_MIN_QUERY_LENGTH
+        and fullWindowCells > min(_MAX_PARTIAL_CELLS, _SEED_UNSEEDED_CELL_THRESHOLD)
     )
+    if not useSeeding:
+        _checkPartialBudget(fullWindowCells)
+        windows = tuple(
+            (start, min(start + windowLength, len(region))) for start in range(0, windowCount * step, step)
+        )
+        priorCells = fullWindowCells
+    else:
+        candidateWindows, candidateDiags, hasQueryKmers = _seededCandidateWindows(
+            region, orientations, queryLength, maxSpan, deletionLimit,
+        )
+        minPossibleWindowCells = (min(len(region), maxSpan) + 1) * cellsPerReferenceBase
+        if candidateWindows:
+            evaluatedCells = sum((wEnd - wStart + 1) for wStart, wEnd in candidateWindows) * cellsPerReferenceBase
+            _checkPartialBudget(evaluatedCells)
+            windows = candidateWindows
+            priorCells = evaluatedCells
+        else:
+            _checkPartialBudget(minPossibleWindowCells)
+            if fullWindowCells <= _MAX_PARTIAL_CELLS:
+                windows = tuple(
+                    (start, min(start + windowLength, len(region)))
+                    for start in range(0, windowCount * step, step)
+                )
+                priorCells = fullWindowCells
+            else:
+                if not hasQueryKmers:
+                    _checkPartialBudget(fullWindowCells)
+                return None, False
+
     aligner = _localAligner()
     match, ambiguous, invalidScore = _searchWindows(
         aligner, region, referenceLength, windows, orientations, isCanceled,
@@ -258,12 +403,27 @@ def _partialMatch(
     if invalidScore > (match.score if match else 0):
         # A path covering more than one revolution can hide valid, lower-scoring
         # paths. Search full rotations only when this happens and work permits.
-        rotationCells = referenceLength * (referenceLength + 1) * cellsPerReferenceBase
-        _checkPartialBudget(windowCells + rotationCells)
-        rotations = tuple((start, start + referenceLength) for start in range(referenceLength))
-        match, ambiguous, _ = _searchWindows(
-            aligner, reference + reference[:-1], referenceLength, rotations, orientations, isCanceled,
-        )
+        if referenceLength > _ROTATION_UNBOUNDED_LIMIT:
+            pad = max(64, min(256, deletionLimit))
+            rotStarts = tuple(dict.fromkeys((diag - pad) % referenceLength for diag in candidateDiags))
+            if rotStarts:
+                rotations = tuple((start, start + referenceLength) for start in rotStarts)
+                rotationCells = len(rotations) * (referenceLength + 1) * cellsPerReferenceBase
+            else:
+                rotations = ()
+                rotationCells = referenceLength * (referenceLength + 1) * cellsPerReferenceBase
+            _checkPartialBudget(priorCells + rotationCells)
+            if rotations:
+                match, ambiguous, _ = _searchWindows(
+                    aligner, reference + reference[:-1], referenceLength, rotations, orientations, isCanceled,
+                )
+        else:
+            rotationCells = referenceLength * (referenceLength + 1) * cellsPerReferenceBase
+            _checkPartialBudget(priorCells + rotationCells)
+            rotations = tuple((start, start + referenceLength) for start in range(referenceLength))
+            match, ambiguous, _ = _searchWindows(
+                aligner, reference + reference[:-1], referenceLength, rotations, orientations, isCanceled,
+            )
     return match, ambiguous
 
 

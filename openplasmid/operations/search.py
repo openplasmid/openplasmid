@@ -70,6 +70,7 @@ class SequenceSearchHit:
     strand: Literal[1, -1]
     mismatches: int
     mismatchOffsets: tuple[int, ...] = ()
+    certainty: Literal["definite", "possible"] = "definite"
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,12 +92,16 @@ def maxAllowedMismatches(queryLength: int) -> int:
 
 
 def normalizeSearchQuery(rawQuery: str, moleculeType: MoleculeType) -> tuple[str, str]:
-    """Strip whitespace, uppercase, and validate against ``moleculeType``."""
+    """Strip whitespace, convert U/T for DNA/RNA, uppercase, and validate against ``moleculeType``."""
     query = "".join(rawQuery.split())
     if not query:
         return "", ""
     if len(query) > MAX_SEARCH_QUERY_LENGTH:
         return "", f"Search query exceeds the {MAX_SEARCH_QUERY_LENGTH:,}-character limit."
+    if moleculeType == "DNA":
+        query = query.replace("U", "T").replace("u", "t")
+    elif moleculeType == "RNA":
+        query = query.replace("T", "U").replace("t", "u")
     alphabet = SEQUENCE_ALPHABETS[moleculeType]
     # Validate the original symbols before a Unicode case conversion can expand them.
     invalid = sorted({ch for ch in query if not ch.isascii() or ch.upper() not in alphabet})
@@ -246,6 +251,8 @@ def _matchNucleic(
     maxMismatches: int,
     maxToCollect: int,
     isCanceled: Callable[[], bool] | None,
+    *,
+    definiteOnly: bool = False,
 ) -> list[SequenceSearchHit]:
     m = len(pattern)
     localLimit = rangeEnd - rangeStart
@@ -278,13 +285,22 @@ def _matchNucleic(
             raise InterruptedError("Sequence search was canceled.")
         mismatches = 0
         offsets: list[int] = []
+        certainty: Literal["definite", "possible"] = "definite"
+        rejected = False
         for idx in range(m):
-            if (chunkMasks[localStart + idx] & patMasks[idx]) == 0:
+            targetMask = chunkMasks[localStart + idx]
+            patMask = patMasks[idx]
+            if (targetMask & patMask) == 0:
                 mismatches += 1
                 if mismatches > maxMismatches:
                     break
                 offsets.append(idx)
-        if mismatches <= maxMismatches:
+            elif (targetMask & ~patMask) != 0:
+                if definiteOnly:
+                    rejected = True
+                    break
+                certainty = "possible"
+        if not rejected and mismatches <= maxMismatches:
             absStart = rangeStart + localStart
             hits.append(SequenceSearchHit(
                 start=absStart,
@@ -293,6 +309,7 @@ def _matchNucleic(
                 strand=strand,
                 mismatches=mismatches,
                 mismatchOffsets=tuple(offsets),
+                certainty=certainty,
             ))
             if len(hits) >= maxToCollect:
                 break
@@ -308,6 +325,8 @@ def _matchProtein(
     maxMismatches: int,
     maxToCollect: int,
     isCanceled: Callable[[], bool] | None,
+    *,
+    definiteOnly: bool = False,
 ) -> list[SequenceSearchHit]:
     m = len(pattern)
     localLimit = rangeEnd - rangeStart
@@ -336,18 +355,30 @@ def _matchProtein(
             raise InterruptedError("Sequence search was canceled.")
         mismatches = 0
         offsets: list[int] = []
+        certainty: Literal["definite", "possible"] = "definite"
+        rejected = False
         for idx in range(m):
             targetCh = chunkWindow[localStart + idx]
             patCh = pattern[idx]
             targetMask = _PROTEIN_MASKS.get(targetCh, 0)
             patMask = _PROTEIN_MASKS.get(patCh, 0)
-            matched = (patMask & targetMask) != 0 if (patMask and targetMask) else patCh == targetCh
-            if not matched:
+            if patMask and targetMask:
+                if (patMask & targetMask) == 0:
+                    mismatches += 1
+                    if mismatches > maxMismatches:
+                        break
+                    offsets.append(idx)
+                elif (targetMask & ~patMask) != 0:
+                    if definiteOnly:
+                        rejected = True
+                        break
+                    certainty = "possible"
+            elif patCh != targetCh:
                 mismatches += 1
                 if mismatches > maxMismatches:
                     break
                 offsets.append(idx)
-        if mismatches <= maxMismatches:
+        if not rejected and mismatches <= maxMismatches:
             absStart = rangeStart + localStart
             hits.append(SequenceSearchHit(
                 start=absStart,
@@ -356,6 +387,7 @@ def _matchProtein(
                 strand=1,
                 mismatches=mismatches,
                 mismatchOffsets=tuple(offsets),
+                certainty=certainty,
             ))
             if len(hits) >= maxToCollect:
                 break
@@ -372,6 +404,7 @@ def searchSequence(
     strandFilter: StrandFilter = "both",
     maxHits: int = MAX_SEARCH_HITS,
     isCanceled: Callable[[], bool] | None = None,
+    definiteOnly: bool = False,
 ) -> SequenceSearchResult:
     """Search ``sequence`` for ``rawQuery`` allowing optional substitution mismatches."""
     if strandFilter not in ("both", "forward", "reverse"):
@@ -409,6 +442,7 @@ def searchSequence(
         if moleculeType == "protein":
             hits.extend(_matchProtein(
                 window, query, seqLength, chunkStart, chunkEnd, effectiveMax, remaining, isCanceled,
+                definiteOnly=definiteOnly,
             ))
         else:
             chunkHits: list[SequenceSearchHit] = []
@@ -416,11 +450,13 @@ def searchSequence(
                 chunkHits.extend(_matchNucleic(
                     window, query, seqLength, chunkStart, chunkEnd,
                     1, moleculeType, effectiveMax, remaining, isCanceled,
+                    definiteOnly=definiteOnly,
                 ))
             if searchReverse:
                 chunkHits.extend(_matchNucleic(
                     window, rcQuery, seqLength, chunkStart, chunkEnd,
                     -1, moleculeType, effectiveMax, remaining, isCanceled,
+                    definiteOnly=definiteOnly,
                 ))
             if len(chunkHits) > 1 and searchForward and searchReverse:
                 chunkHits.sort(key=lambda hit: (hit.start, 0 if hit.strand == 1 else 1))

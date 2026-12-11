@@ -93,7 +93,7 @@ GibsonFrameStatus = JunctionFrameStatus
 GIBSON_ENGINE_VERSION = 1
 MIN_EXISTING_OVERLAP_BP = 15
 MAX_EXISTING_OVERLAP_BP = 80
-SHORT_DSDNA_CHEWBACK_BP = 150
+SHORT_DSDNA_CHEWBACK_BP = 200
 MAX_SSDNA_BRIDGE_NT = 200
 _RESISTANCE_KEYWORDS = (
     "ampr", "kanr", "cmr", "cat", "specr", "tetr", "hygr", "zeor", "bla", "aph(",
@@ -409,13 +409,28 @@ def _growHomologyArm(
     return chosen
 
 
-def _splitSpacerArms(spacer: str, minOverlap: int) -> tuple[str, str]:
-    """Split a long spacer (>= minOverlap) across opposing PCR tails so they share a ~22 bp overlap."""
-    targetCentral = min(len(spacer), max(minOverlap, 22))
-    offset = (len(spacer) - targetCentral) // 2
-    rightTailOfLeftPart = spacer[: offset + targetCentral]
-    leftTailOfRightPart = spacer[offset:]
-    return rightTailOfLeftPart, leftTailOfRightPart
+def _splitSpacerArms(
+    spacer: str,
+    minOverlap: int,
+    maxOverlap: int = 40,
+    targetTmC: float = 50.0,
+) -> tuple[str, str]:
+    """Split a long spacer (>= minOverlap) across opposing PCR tails, growing central overlap to target Tm."""
+    if not spacer:
+        return "", ""
+    start = min(len(spacer), max(1, minOverlap))
+    limit = max(start, min(len(spacer), maxOverlap))
+    chosen = (spacer[:start], spacer)
+    for targetCentral in range(start, limit + 1):
+        offset = (len(spacer) - targetCentral) // 2
+        rightTailOfLeftPart = spacer[: offset + targetCentral]
+        leftTailOfRightPart = spacer[offset:]
+        centralOverlap = spacer[offset : offset + targetCentral]
+        chosen = (rightTailOfLeftPart, leftTailOfRightPart)
+        metrics = assessIsothermalOverlap(centralOverlap)
+        if metrics.standardTmC is not None and metrics.standardTmC >= targetTmC:
+            break
+    return chosen
 
 
 def _growSplitOverlap(
@@ -449,13 +464,36 @@ def _growSplitOverlap(
     return (leftCore[-leftLen:] if leftLen else ""), (rightCore[:rightLen] if rightLen else "")
 
 
-def _findExistingTerminalOverlap(leftSeq: str, rightSeq: str) -> str:
-    """Return the longest exact terminal overlap (15–80 bp) where leftSeq suffix matches rightSeq prefix."""
-    maxLen = min(MAX_EXISTING_OVERLAP_BP, len(leftSeq), len(rightSeq))
-    for size in range(maxLen, MIN_EXISTING_OVERLAP_BP - 1, -1):
-        if leftSeq[-size:] == rightSeq[:size]:
-            return leftSeq[-size:]
-    return ""
+def _findExistingTerminalOverlap(
+    leftSeq: str,
+    rightSeq: str,
+    *,
+    maxOverlapBp: int | None = None,
+) -> str:
+    """Return the longest exact terminal overlap (>=15 bp) where leftSeq suffix matches rightSeq prefix in O(L)."""
+    window = min(len(leftSeq), len(rightSeq)) if maxOverlapBp is None else min(maxOverlapBp, len(leftSeq), len(rightSeq))
+    if window < MIN_EXISTING_OVERLAP_BP:
+        return ""
+    leftSuffix = leftSeq[-window:].upper()
+    rightPrefix = rightSeq[:window].upper()
+    pi = [0] * window
+    k = 0
+    for i in range(1, window):
+        ch = rightPrefix[i]
+        while k > 0 and rightPrefix[k] != ch:
+            k = pi[k - 1]
+        if rightPrefix[k] == ch:
+            k += 1
+        pi[i] = k
+    k = 0
+    for ch in leftSuffix:
+        while k > 0 and rightPrefix[k] != ch:
+            k = pi[k - 1]
+        if rightPrefix[k] == ch:
+            k += 1
+    if k < MIN_EXISTING_OVERLAP_BP:
+        return ""
+    return leftSeq[-k:]
 
 
 def _pickBindingCore(
@@ -771,13 +809,19 @@ def _resolvePartCore(
         return _resolveDigestCore(spec, catalogue, kit)
 
     if spec.mode == "ssdna_bridge":
+        payload = (
+            reverseComplementBases(spec.bridgePayload, "DNA")
+            if spec.orientation == "reverse"
+            else spec.bridgePayload
+        )
+        rcTag = " (reverse complement)" if spec.orientation == "reverse" else ""
         return _ResolvedCore(
             spec=spec,
-            coreSequence=spec.bridgePayload,
+            coreSequence=payload,
             sourceSnapshot=None,
             leftEndKind="ssDNA",
             rightEndKind="ssDNA",
-            sourceSpanSummary=f"ssDNA bridge payload ({len(spec.bridgePayload)} nt)",
+            sourceSpanSummary=f"ssDNA bridge payload ({len(payload)} nt){rcTag}",
             warnings=[],
         )
 
@@ -1175,7 +1219,12 @@ def _planGibsonJunctions(
             rightCanTail = _isTailCapablePart(rightCore.spec)
             if leftCanTail and rightCanTail:
                 if len(spacer) >= opts.minOverlapBp:
-                    rightTailOfLeft, leftTailOfRight = _splitSpacerArms(spacer, opts.minOverlapBp)
+                    rightTailOfLeft, leftTailOfRight = _splitSpacerArms(
+                        spacer,
+                        opts.minOverlapBp,
+                        maxOverlap=opts.maxOverlapBp,
+                        targetTmC=opts.targetOverlapTmC,
+                    )
                     rightExt[leftIdx] = rightTailOfLeft
                     leftExt[rightIdx] = leftTailOfRight
                     sharedLen = len(rightTailOfLeft) + len(leftTailOfRight) - len(spacer)
@@ -1185,21 +1234,41 @@ def _planGibsonJunctions(
                     status = "compatible" if len(overlapSeq) >= MIN_EXISTING_OVERLAP_BP else "incompatible"
                     reason = f"Split long spacer ({len(spacer)} bp spacer shared across {len(overlapSeq)} bp central overlap)"
                 else:
-                    leftArm, rightArm = _growSplitOverlap(
-                        leftCore.coreSequence,
-                        rightCore.coreSequence,
-                        spacer,
-                        minOverlap=opts.minOverlapBp,
-                        maxOverlap=opts.maxOverlapBp,
-                        targetTmC=opts.targetOverlapTmC,
+                    existing = (
+                        _findExistingTerminalOverlap(leftCore.coreSequence, rightCore.coreSequence)
+                        if (not spacer and not (partCount == 1 and leftIdx == rightIdx))
+                        else ""
                     )
-                    rightExt[leftIdx] = spacer + rightArm
-                    leftExt[rightIdx] = leftArm + spacer
-                    overlapSeq = leftArm + spacer + rightArm
-                    leftTailLen = len(rightExt[leftIdx])
-                    rightTailLen = len(leftExt[rightIdx])
-                    status = "compatible" if len(overlapSeq) >= MIN_EXISTING_OVERLAP_BP else "incompatible"
-                    reason = f"Split overlap ({len(leftArm)} bp left + {len(spacer)} bp spacer + {len(rightArm)} bp right)"
+                    if (
+                        len(existing) >= opts.minOverlapBp
+                        and not (set(existing) - DEFINITE_DNA_BASES)
+                        and len(set(existing)) >= 2
+                    ):
+                        overlapSeq = existing
+                        existingTrim[j] = len(existing)
+                        leftTailLen, rightTailLen = 0, 0
+                        status = "compatible"
+                        reason = f"Reused existing terminal homology ({len(existing)} bp)"
+                        jWarnings.append(
+                            f"J{j + 1}: reused {len(existing)} bp existing terminal homology between "
+                            f"{leftCore.spec.label} and {rightCore.spec.label} without duplicating primer tails."
+                        )
+                    else:
+                        leftArm, rightArm = _growSplitOverlap(
+                            leftCore.coreSequence,
+                            rightCore.coreSequence,
+                            spacer,
+                            minOverlap=opts.minOverlapBp,
+                            maxOverlap=opts.maxOverlapBp,
+                            targetTmC=opts.targetOverlapTmC,
+                        )
+                        rightExt[leftIdx] = spacer + rightArm
+                        leftExt[rightIdx] = leftArm + spacer
+                        overlapSeq = leftArm + spacer + rightArm
+                        leftTailLen = len(rightExt[leftIdx])
+                        rightTailLen = len(leftExt[rightIdx])
+                        status = "compatible" if len(overlapSeq) >= MIN_EXISTING_OVERLAP_BP else "incompatible"
+                        reason = f"Split overlap ({len(leftArm)} bp left + {len(spacer)} bp spacer + {len(rightArm)} bp right)"
             elif leftCanTail and not rightCanTail:
                 chewBp = rightCore.leftFivePrimeOverhangBp
                 arm = _growHomologyArm(
@@ -1243,7 +1312,16 @@ def _planGibsonJunctions(
                     "synthesis homology arms, or an ssDNA bridge."
                 )
             else:
-                found = _findExistingTerminalOverlap(leftCore.coreSequence, rightCore.coreSequence)
+                maxExisting = (
+                    max(0, len(leftCore.coreSequence) - 1)
+                    if (partCount == 1 and leftIdx == rightIdx)
+                    else None
+                )
+                found = _findExistingTerminalOverlap(
+                    leftCore.coreSequence,
+                    rightCore.coreSequence,
+                    maxOverlapBp=maxExisting,
+                )
                 overlapSeq = found
                 existingTrim[j] = len(found)
                 leftTailLen, rightTailLen = 0, 0
@@ -1285,6 +1363,11 @@ def _planGibsonJunctions(
             referenceChemistry=NEB_OVERLAP_REFERENCE_CHEMISTRY,
         )
         if status == "compatible":
+            if partCount >= 4 and len(overlapSeq) < 20:
+                jWarnings.append(
+                    f"J{j + 1}: {len(overlapSeq)} bp overlap is below NEB's 20 bp minimum "
+                    f"recommendation for {partCount}-fragment assemblies (recommended 20–30 bp)."
+                )
             if metrics.standardTmC is not None and metrics.standardTmC < 48.0:
                 jWarnings.append(
                     f"J{j + 1}: overlap Tm ({metrics.standardTmC:.1f} °C) is below NEB's 48 °C minimum."
@@ -1361,12 +1444,14 @@ def _designPartOligos(
         extSec: int | None = None
 
         if spec.mode == "pcr":
+            coreMaxLen = max(15, len(core.coreSequence) // 2) if 30 <= len(core.coreSequence) < 60 else 30
             fwdCore, fwdTm, fwdFullTm, fwdWarn = _pickBindingCore(
                 core.coreSequence,
                 isReverse=False,
                 tail5to3=lTail,
                 chemistry=opts.chemistry,
                 template=spec.sourceRevision,
+                maxLen=coreMaxLen,
                 isCanceled=canceled,
             )
             revTail5to3 = reverseComplementBases(rTail, "DNA") if rTail else ""
@@ -1376,6 +1461,7 @@ def _designPartOligos(
                 tail5to3=revTail5to3,
                 chemistry=opts.chemistry,
                 template=spec.sourceRevision,
+                maxLen=coreMaxLen,
                 isCanceled=canceled,
             )
             taC = recommendedAnnealingC(fwdTm, revTm, opts.chemistry)
@@ -1389,6 +1475,12 @@ def _designPartOligos(
             )
             het = pairChecks[-1]
             pairWarn: list[str] = []
+            if len(fwdCore) + len(revCore) > len(core.coreSequence):
+                overlapBp = len(fwdCore) + len(revCore) - len(core.coreSequence)
+                pairWarn.append(
+                    f"Forward and reverse 3′ annealing cores overlap by {overlapBp} bp on the {len(core.coreSequence)} bp "
+                    "template; consider using an ssdna_bridge or dsdna_fragment instead."
+                )
             if het.predicted:
                 pairWarn.append(
                     f"Primer pair {'3′ extendable ' if het.threePrimeExtendable else ''}heterodimer ({het.tmC:.1f} °C)."
@@ -1512,38 +1604,107 @@ def _designPartOligos(
     return preparedParts, oligos
 
 
-def _screenCrossJunctionSpecificity(junctionMeta: list[dict[str, object]], allWarnings: list[str]) -> None:
-    if len(junctionMeta) < 2:
-        return
-    for a in range(len(junctionMeta)):
-        winA = str(junctionMeta[a]["exposedWindow"])
-        botA = str(junctionMeta[a].get("exposedBottomWindow") or "")
-        for b in range(a + 1, len(junctionMeta)):
-            winB = str(junctionMeta[b]["exposedWindow"])
-            botB = str(junctionMeta[b].get("exposedBottomWindow") or "")
-            pairs = [
-                (winA, reverseComplementBases(winB, "DNA"), "internal part could be skipped"),
-                (winA, winB, "inverted repeat could cause head-to-head recombination"),
-            ]
-            if botA and botB:
-                pairs.append((botA, botB, "bottom-strand inverted crosstalk"))
-            for qLeft, qRight, detail in pairs:
-                cross = assessIsothermalCrossHybridization(qLeft, qRight, temperatureC=50.0)
-                if (
-                    cross.predicted
-                    and cross.tmC is not None
-                    and cross.dg37 is not None
-                    and cross.tmC >= 45.0
-                    and cross.dg37 <= -6.0
-                ):
+def _longestSeedMatchBp(needle: str, haystack: str, seedLen: int) -> int:
+    """Return the longest exact substring match length (>= seedLen) of needle in haystack, or 0."""
+    if needle in haystack:
+        return len(needle)
+    best = 0
+    nLen = len(needle)
+    hLen = len(haystack)
+    for start in range(0, nLen - seedLen + 1):
+        seed = needle[start : start + seedLen]
+        pos = haystack.find(seed)
+        while pos >= 0:
+            leftExt = 0
+            while start - leftExt > 0 and pos - leftExt > 0 and needle[start - leftExt - 1] == haystack[pos - leftExt - 1]:
+                leftExt += 1
+            rightExt = seedLen
+            while start + rightExt < nLen and pos + rightExt < hLen and needle[start + rightExt] == haystack[pos + rightExt]:
+                rightExt += 1
+            span = leftExt + rightExt
+            if span > best:
+                best = span
+            pos = haystack.find(seed, pos + 1)
+    return best
+
+
+def _screenCrossJunctionSpecificity(
+    junctionMeta: list[dict[str, object]],
+    cores: Sequence[_ResolvedCore],
+    allWarnings: list[str],
+    canceled: Callable[[], bool] = lambda: False,
+) -> None:
+    if len(junctionMeta) >= 2:
+        for a in range(len(junctionMeta)):
+            if canceled():
+                return
+            winA = str(junctionMeta[a]["exposedWindow"])
+            botA = str(junctionMeta[a].get("exposedBottomWindow") or "")
+            for b in range(a + 1, len(junctionMeta)):
+                if canceled():
+                    return
+                winB = str(junctionMeta[b]["exposedWindow"])
+                botB = str(junctionMeta[b].get("exposedBottomWindow") or "")
+                pairs: list[tuple[str, str, str]] = []
+                if botB:
+                    pairs.append((winA, botB, "internal part could be skipped"))
+                if botA:
+                    pairs.append((botA, winB, "reverse-order part skipping"))
+                pairs.append((winA, winB, "inverted repeat could cause head-to-head recombination"))
+                if botA and botB:
+                    pairs.append((botA, botB, "bottom-strand inverted crosstalk"))
+                for qLeft, qRight, detail in pairs:
+                    cross = assessIsothermalCrossHybridization(qLeft, qRight, temperatureC=50.0)
+                    if (
+                        cross.predicted
+                        and cross.tmC is not None
+                        and cross.dg37 is not None
+                        and cross.tmC >= 45.0
+                        and cross.dg37 <= -6.0
+                    ):
+                        msg = (
+                            f"Cross-junction mis-annealing risk between J{a + 1} and J{b + 1} "
+                            f"(Tm {cross.tmC:.1f} °C, ΔG°50 {cross.dg37:.1f} kcal/mol) — {detail}."
+                        )
+                        allWarnings.append(msg)
+                        junctionMeta[a]["warnings"].append(msg)
+                        junctionMeta[b]["warnings"].append(msg)
+                        break
+
+    for j, meta in enumerate(junctionMeta):
+        if canceled():
+            return
+        ov = str(meta["overlapSequence"]).upper()
+        ovLen = len(ov)
+        if ovLen < MIN_EXISTING_OVERLAP_BP or set(ov) - DEFINITE_DNA_BASES:
+            continue
+        rcOv = reverseComplementBases(ov, "DNA")
+        leftIdx = int(meta["leftIdx"])
+        rightIdx = int(meta["rightIdx"])
+        nativeLeftBp = max(0, ovLen - int(meta["leftTailLengthBp"]))
+        nativeRightBp = max(0, ovLen - int(meta["rightTailLengthBp"]))
+        targets: tuple[tuple[str, str], ...] = (
+            (("sense", ov),) if rcOv == ov else (("sense", ov), ("antisense (inverted)", rcOv))
+        )
+        jWarnings = meta["warnings"]
+        for pIdx, core in enumerate(cores):
+            if canceled():
+                return
+            seq = core.coreSequence.upper()
+            scanStart = nativeRightBp if pIdx == rightIdx else 0
+            scanEnd = len(seq) - nativeLeftBp if pIdx == leftIdx else len(seq)
+            if scanEnd - scanStart < MIN_EXISTING_OVERLAP_BP:
+                continue
+            interior = seq[scanStart:scanEnd]
+            for strandLabel, needle in targets:
+                matchLen = _longestSeedMatchBp(needle, interior, MIN_EXISTING_OVERLAP_BP)
+                if matchLen >= MIN_EXISTING_OVERLAP_BP:
                     msg = (
-                        f"Cross-junction mis-annealing risk between J{a + 1} and J{b + 1} "
-                        f"(Tm {cross.tmC:.1f} °C, ΔG°50 {cross.dg37:.1f} kcal/mol) — {detail}."
+                        f"J{j + 1} overlap ({ovLen} bp) matches an internal {matchLen}-bp {strandLabel} repeat in "
+                        f"{core.spec.label} — risk of off-target mis-priming or recombination."
                     )
                     allWarnings.append(msg)
-                    junctionMeta[a]["warnings"].append(msg)
-                    junctionMeta[b]["warnings"].append(msg)
-                    break
+                    jWarnings.append(msg)
 
 
 def _assembleGibsonProduct(
@@ -1833,7 +1994,7 @@ def designGibsonAssembly(
         return _emptyResult("incomplete", ("Gibson design canceled.",))
     preparedParts, oligos = designed
 
-    _screenCrossJunctionSpecificity(junctionMeta, allWarnings)
+    _screenCrossJunctionSpecificity(junctionMeta, cores, allWarnings, canceled)
 
     productRevision: SequenceRevision | None = None
     partSpans: list[tuple[str, int, int]] = []

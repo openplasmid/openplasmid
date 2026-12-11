@@ -29,7 +29,7 @@ from openplasmid.domain.validation import isSha256Hex, isValidIdentity, isValidS
 
 
 FEATURE_LABEL_QUALIFIERS = (
-    "label", "gene", "product", "bound_moiety", "name", "locus_tag", "standard_name",
+    "label", "ApEinfo_label", "gene", "product", "bound_moiety", "name", "locus_tag", "standard_name",
 )
 FEATURE_COLOR_QUALIFIER = "vibegene_color"
 LABEL_EVIDENCE_QUALIFIER = "vibegene_match"

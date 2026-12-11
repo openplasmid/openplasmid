@@ -13,12 +13,17 @@ import Bio
 from Bio import SeqIO
 from Bio.GenBank.Scanner import GenBankScanner
 from Bio.Seq import UndefinedSequenceError
-from Bio.SeqFeature import Location
+from Bio.SeqFeature import Location, SeqFeature
 from Bio.SeqIO.InsdcIO import GenBankWriter
 from Bio.SeqRecord import SeqRecord
 
 from openplasmid.domain.cds_annotations import setExchangeCdsLocation
-from openplasmid.domain.features import PublicationReference, canonicalFeature, positionBounds
+from openplasmid.domain.features import (
+    PublicationReference,
+    canonicalFeature,
+    isFeatureColor,
+    positionBounds,
+)
 from openplasmid.domain.provenance import SourceArtifact
 from openplasmid.domain.sequence import UNVERIFIED_TRAVERSAL_WARNING, SequenceRevision
 from openplasmid.domain.validation import sanitizeAsciiRecordIdentifier
@@ -37,15 +42,21 @@ from openplasmid.io.snapgene import discardEmptyQualifiers, normalizeSnapgeneCom
 
 
 _UNTITLED_TEXT_LABEL = "Untitled sequence"
-_GENBANK_LOCUS = re.compile(r"LOCUS {7}(\S+) +([0-9]+) +bp(?: +(.*?))? *\Z")
-_GENBANK_DATE = re.compile(r"[0-9]{2}-[A-Z]{3}-[0-9]{4}")
+_GENBANK_LOCUS = re.compile(r"LOCUS[ \t]+(.+)[ \t]+([0-9]+)[ \t]+bp(?:[ \t]+(.*?))?[ \t]*\Z")
+_GENBANK_DATE = re.compile(r"([0-9]{1,2})-([A-Za-z]{3})-([0-9]{4})")
 _GENBANK_VERSION = re.compile(r"(\S+)(?: +GI:[0-9]+)?")
 _GENBANK_DIVISIONS = frozenset(
-    "PRI ROD MAM VRT INV PLN BCT VRL PHG SYN UNA EST PAT STS GSS HTG HTC ENV CON TSA WGS TPA UNK UNC"
+    "PRI ROD MAM VRT INV PLN BCT VRL PHG SYN UNA EST PAT STS GSS HTG HTC ENV CON TSA WGS TPA UNK UNC PRO"
     .split()
 )
-_GENBANK_DNA_DECLARATIONS = frozenset(("DNA", "ds-DNA", "ss-DNA", "ms-DNA"))
-_GENBANK_SEQUENCE_LINE = re.compile(r" *([1-9][0-9]*) +([A-Za-z]+(?: +[A-Za-z]+)*) *")
+_GENBANK_DIVISION_ALIASES = {"BACTERIA": "BCT"}
+_GENBANK_DNA_CANONICAL = {"dna": "DNA", "ds-dna": "ds-DNA", "ss-dna": "ss-DNA", "ms-dna": "ms-DNA"}
+_GENBANK_MULTIWORD_DNA_PREFIX = re.compile(r"(?:(ds|ss|ms)-)?(genomic|other|unassigned)", re.IGNORECASE)
+_GENBANK_GAP_LOCATION = re.compile(r"gap\((?:unk(?:[1-9][0-9]*)?|[1-9][0-9]*|)\)")
+_GENBANK_SPACED_QUALIFIER_NAME = re.compile(r"[A-Z][A-Za-z0-9_'*-]*(?: [A-Z][A-Za-z0-9_'*-]*)+")
+_LONG_FEATURE_KEY_MAP = {"origin_of_replication": "rep_origin"}
+_GENBANK_SEQUENCE_LINE = re.compile(r" *([1-9][0-9]*) +([A-Za-z\-]+(?: +[A-Za-z\-]+)*) *")
+_GENBANK_UNNUMBERED_SEQUENCE_LINE = re.compile(r" *([A-Za-z\-]+(?: +[A-Za-z\-]+)*) *")
 _GENBANK_BASE = r"0*[1-9][0-9]*"
 _GENBANK_FUZZY_POSITION = (
     rf"(?:[<>]?{_GENBANK_BASE}|\({_GENBANK_BASE}\.{_GENBANK_BASE}\)"
@@ -84,65 +95,220 @@ _GENBANK_CORE_ANNOTATIONS = {
 }
 
 
-def _genbankFrames(text: str, maxRecords: int) -> Iterator[list[str]]:
+def _decodeGenbankText(raw: bytes) -> tuple[str, str | None]:
+    """Decode GenBank bytes as UTF-8, falling back to CP1252/Latin-1 without binary control bytes."""
+    try:
+        return decodeFormatText(raw, "GenBank"), None
+    except ValueError as error:
+        if any(byte < 0x20 and byte not in (9, 10, 13) for byte in raw):
+            raise ValueError("Expected a UTF-8 GenBank document.") from error
+        try:
+            text = raw.decode("cp1252")
+        except UnicodeDecodeError:
+            text = raw.decode("latin-1")
+            if any("\u0080" <= ch <= "\u009f" for ch in text):
+                raise ValueError("Expected a UTF-8 GenBank document.") from error
+        return (
+            text,
+            "GenBank input was not valid UTF-8 and was decoded using Windows-1252/Latin-1 fallback; "
+            "verify non-ASCII symbols.",
+        )
+
+
+def _hasOriginHeader(lines: list[str]) -> bool:
+    return any(item[:12].rstrip() == "ORIGIN" for item in lines)
+
+
+def _genbankFrames(
+    text: str,
+    maxRecords: int,
+    *,
+    allowRecovery: bool = False,
+    recoveryWarnings: list[str] | None = None,
+) -> Iterator[list[str]]:
     """Find complete records without SeqIO's permissive search for the next LOCUS."""
-    lines = []
+    lines: list[str] = []
     ordinal = 1
+    skippedPreambleLines = 0
+    firstUnexpectedLineNumber: int | None = None
     for lineNumber, rawLine in enumerate(StringIO(text, newline=None), start=1):
         line = rawLine.rstrip("\n")
+        if "\x00" in line:
+            raise ValueError(f"GenBank record {ordinal}: unexpected NUL at line {lineNumber}.")
         isLocus = re.match(r"LOCUS(?:[ \t]|$)", line) is not None
+        if lines and isLocus:
+            if allowRecovery and _hasOriginHeader(lines):
+                lines.append("//")
+                if recoveryWarnings is not None:
+                    recoveryWarnings.append(
+                        f"GenBank record {ordinal} was missing a trailing '//' terminator and was closed automatically."
+                    )
+                yield lines
+                lines = []
+                ordinal += 1
+            else:
+                raise ValueError(f"GenBank record {ordinal}: missing // terminator before the next LOCUS.")
         if not lines:
             if not line.strip():
                 continue
             if not isLocus:
+                if allowRecovery and ordinal == 1:
+                    if firstUnexpectedLineNumber is None:
+                        firstUnexpectedLineNumber = lineNumber
+                    skippedPreambleLines += 1
+                    continue
                 raise ValueError(
                     f"GenBank record {ordinal}: expected LOCUS, found unexpected content "
                     f"at line {lineNumber}."
+                )
+            if ordinal == 1 and skippedPreambleLines > 0 and recoveryWarnings is not None:
+                recoveryWarnings.append(
+                    f"Skipped {skippedPreambleLines} leading non-LOCUS preamble "
+                    f"line{'s' if skippedPreambleLines != 1 else ''} before GenBank record 1."
                 )
             if ordinal > maxRecords:
                 raise ValueError(
                     f"GenBank record {ordinal} exceeds the limit of {maxRecords} records."
                 )
-        elif isLocus:
-            raise ValueError(f"GenBank record {ordinal}: missing // terminator before the next LOCUS.")
-        if "\x00" in line:
-            raise ValueError(f"GenBank record {ordinal}: unexpected NUL at line {lineNumber}.")
         lines.append(line)
         if line.rstrip() == "//":
             yield lines
             lines = []
             ordinal += 1
     if lines:
-        raise ValueError(f"GenBank record {ordinal}: missing // terminator.")
-    if ordinal == 1:
+        if allowRecovery and _hasOriginHeader(lines):
+            lines.append("//")
+            if recoveryWarnings is not None:
+                recoveryWarnings.append(
+                    f"GenBank record {ordinal} was missing a trailing '//' terminator and was closed automatically."
+                )
+            yield lines
+            ordinal += 1
+        else:
+            raise ValueError(f"GenBank record {ordinal}: missing // terminator.")
+    elif ordinal == 1:
+        if firstUnexpectedLineNumber is not None:
+            raise ValueError(
+                f"GenBank record 1: expected LOCUS, found unexpected content "
+                f"at line {firstUnexpectedLineNumber}."
+            )
         raise ValueError("The file contains no GenBank records.")
 
 
-def _genbankLocus(line: str) -> tuple[str, int, str, str | None, str | None, str | None]:
+def _genbankLocus(
+    line: str, warnings: list[str] | None = None,
+) -> tuple[str, int, str, str | None, str | None, str | None]:
     match = _GENBANK_LOCUS.fullmatch(line)
     if match is None:
         raise ValueError("Malformed LOCUS or unsupported sequence units. GenBank requires DNA in bp.")
-    name, lengthText, declarationFields = match.groups()
+    rawName, lengthText, declarationFields = match.groups()
+    rawName = rawName.strip()
+    if any(ch.isspace() for ch in rawName):
+        name = re.sub(r"\s+", "_", rawName)
+        if warnings is not None:
+            warnings.append(
+                f"GenBank LOCUS name {rawName!r} contained whitespace and was normalized to {name!r}."
+            )
+    else:
+        name = rawName
     length = int(lengthText)
     if not length:
         raise ValueError("LOCUS declares an empty sequence.")
     fields = (declarationFields or "").split()
-    if not fields or fields[0] not in _GENBANK_DNA_DECLARATIONS:
+    if (
+        len(fields) >= 2
+        and fields[1].lower() == "dna"
+        and (multiMatch := _GENBANK_MULTIWORD_DNA_PREFIX.fullmatch(fields[0])) is not None
+    ):
+        prefix = f"{multiMatch.group(1).lower()}-" if multiMatch.group(1) else ""
+        declaration = f"{prefix}DNA"
+        rawDeclaration = f"{fields[0]} {fields[1]}"
+        del fields[:2]
+        if warnings is not None:
+            warnings.append(
+                f"GenBank LOCUS molecule declaration {rawDeclaration!r} was normalized to {declaration!r}."
+            )
+    elif fields and fields[0].lower() in _GENBANK_DNA_CANONICAL:
+        rawDeclaration = fields.pop(0)
+        declaration = _GENBANK_DNA_CANONICAL[rawDeclaration.lower()]
+        if rawDeclaration != declaration and warnings is not None:
+            warnings.append(
+                f"GenBank LOCUS molecule declaration {rawDeclaration!r} was normalized to {declaration!r}."
+            )
+    else:
         raise ValueError(
             "LOCUS requires a supported DNA molecule declaration (DNA, ds-DNA, ss-DNA, or ms-DNA)."
         )
-    declaration = fields.pop(0)
-    date = fields.pop() if fields and _GENBANK_DATE.fullmatch(fields[-1]) else None
-    division = fields.pop() if fields and fields[-1] in _GENBANK_DIVISIONS else None
-    if fields not in ([], ["linear"], ["circular"]):
+    if fields and (dateMatch := _GENBANK_DATE.fullmatch(fields[-1])) is not None:
+        rawDate = fields.pop()
+        day, month, year = dateMatch.groups()
+        date = f"{int(day):02d}-{month.upper()}-{year}"
+        if rawDate != date and warnings is not None:
+            warnings.append(f"GenBank LOCUS date {rawDate!r} was normalized to {date!r}.")
+    else:
+        date = None
+
+    def _consumeDivision(token: str) -> str | None:
+        if token in _GENBANK_DIVISIONS:
+            return token
+        if token in _GENBANK_DIVISION_ALIASES:
+            mapped = _GENBANK_DIVISION_ALIASES[token]
+            if warnings is not None:
+                warnings.append(f"GenBank LOCUS division {token!r} was normalized to {mapped!r}.")
+            return mapped
+        return None
+
+    if fields and (mappedDiv := _consumeDivision(fields[-1])) is not None:
+        fields.pop()
+        division = mappedDiv
+    elif (
+        len(fields) >= 2
+        and fields[1].lower() in ("linear", "circular")
+        and (mappedDiv := _consumeDivision(fields[0])) is not None
+    ):
+        fields.pop(0)
+        division = mappedDiv
+        if warnings is not None:
+            warnings.append("GenBank LOCUS division and topology order was normalized.")
+    else:
+        division = None
+
+    if not fields:
+        topology = None
+    elif len(fields) == 1 and fields[0].lower() in ("linear", "circular"):
+        rawTopology = fields[0]
+        topology = rawTopology.lower()
+        if rawTopology != topology and warnings is not None:
+            warnings.append(f"GenBank LOCUS topology {rawTopology!r} was normalized to {topology!r}.")
+    else:
         raise ValueError(
             f"LOCUS has an invalid explicit topology or unrecognized fields: {' '.join(fields)!r}."
         )
-    return name, length, declaration, fields[0] if fields else None, division, date
+    return name, length, declaration, topology, division, date
 
 
-def _genbankSections(lines: list[str]) -> tuple[list[str], slice, list[str]]:
-    """Find the header fields, feature table slice and ORIGIN lines in one frame."""
+def _formatCanonicalGenbankLocus(
+    name: str,
+    length: int,
+    declaration: str,
+    topology: str | None,
+    division: str | None,
+    date: str | None,
+) -> str:
+    """Format a normalized LOCUS line compatible with Biopython's fixed-column and token scanners."""
+    mol = declaration.rjust(6).ljust(10) if "-" in declaration else f"   {declaration:<7}"
+    divToken = f"{division or 'UNK':<3}"
+    dateToken = date or "01-JAN-1980"
+    if len(name) + 1 + len(str(length)) <= 28:
+        nameLength = f"{name}{str(length).rjust(28 - len(name))}"
+        return f"LOCUS       {nameLength} bp {mol} {topology or '':<8} {divToken} {dateToken}"
+    if topology is not None:
+        return f"LOCUS       {name} {length} bp {mol} {topology:<8} {divToken} {dateToken}"
+    return f"LOCUS       {name} {length} bp {declaration} {divToken} {dateToken}"
+
+
+def _genbankSections(lines: list[str]) -> tuple[list[str], slice, list[str], int]:
+    """Find the header fields, feature table slice, ORIGIN lines, and ORIGIN line index in one frame."""
     headers = []
     featureStart = None
     featureEnd = None
@@ -153,7 +319,7 @@ def _genbankSections(lines: list[str]) -> tuple[list[str], slice, list[str]]:
         if key == "ORIGIN":
             featureStart = index if featureStart is None else featureStart
             featureEnd = index if featureEnd is None else featureEnd
-            return headers, slice(featureStart, featureEnd), lines[index + 1:-1]
+            return headers, slice(featureStart, featureEnd), lines[index + 1:-1], index
         if line.strip().split() == ["FEATURES", "Location/Qualifiers"] or line.startswith(
             "FEATURES"
         ):
@@ -173,21 +339,69 @@ def _genbankSections(lines: list[str]) -> tuple[list[str], slice, list[str]]:
     raise ValueError("Defined ORIGIN bases are required.")
 
 
-def _genbankOrigin(lines: list[str], length: int) -> str:
+def _formatGenbankOriginLines(letters: str) -> list[str]:
+    """Format sequence letters into canonical numbered 60-bp GenBank ORIGIN lines."""
+    formatted = []
+    for offset in range(0, len(letters), 60):
+        chunk = letters[offset:offset + 60]
+        groups = " ".join(chunk[idx:idx + 10] for idx in range(0, len(chunk), 10))
+        formatted.append(f"{offset + 1:>9} {groups}")
+    return formatted
+
+
+def _genbankOrigin(
+    lines: list[str],
+    length: int,
+    *,
+    warnings: list[str] | None = None,
+    allowLengthMismatch: bool = False,
+) -> tuple[str, int, bool]:
     chunks = []
     offset = 0
+    rawOffsetWithGaps = 0
+    sawGaps = False
+    sawUnnumbered = False
     for line in lines:
         match = _GENBANK_SEQUENCE_LINE.fullmatch(line)
-        if match is None:
-            raise ValueError("Invalid ORIGIN sequence line.")
-        if int(match[1]) != offset + 1:
-            raise ValueError(f"Invalid ORIGIN line coordinate. Expected {offset + 1}.")
-        letters = match[2].replace(" ", "")
+        if match is not None:
+            coordinate = int(match[1])
+            if coordinate not in (offset + 1, rawOffsetWithGaps + 1):
+                raise ValueError(f"Invalid ORIGIN line coordinate. Expected {offset + 1}.")
+            rawTokens = match[2].replace(" ", "")
+        else:
+            unnumberedMatch = _GENBANK_UNNUMBERED_SEQUENCE_LINE.fullmatch(line)
+            if unnumberedMatch is None:
+                raise ValueError("Invalid ORIGIN sequence line.")
+            sawUnnumbered = True
+            rawTokens = unnumberedMatch[1].replace(" ", "")
+        rawOffsetWithGaps += len(rawTokens)
+        if "-" in rawTokens:
+            sawGaps = True
+            letters = rawTokens.replace("-", "")
+        else:
+            letters = rawTokens
         chunks.append(letters)
         offset += len(letters)
+    if sawGaps and warnings is not None:
+        warnings.append(
+            "GenBank ORIGIN gaps ('-') were stripped during import; verify coordinates and length."
+        )
+    if sawUnnumbered and warnings is not None:
+        warnings.append(
+            "GenBank ORIGIN sequence lines lacked numbering and coordinates were inferred by order."
+        )
+    resolvedLength = length
     if offset != length:
-        raise ValueError(f"LOCUS declared length {length} does not match {offset} ORIGIN bases.")
-    return "".join(chunks)
+        if allowLengthMismatch and offset > 0:
+            if warnings is not None:
+                warnings.append(
+                    f"LOCUS declared length {length} did not match {offset} ORIGIN bases; "
+                    f"recovered using {offset} bp."
+                )
+            resolvedLength = offset
+        else:
+            raise ValueError(f"LOCUS declared length {length} does not match {offset} ORIGIN bases.")
+    return "".join(chunks), resolvedLength, sawGaps or sawUnnumbered
 
 
 def _genbankFeatureLines(lines: list[str]) -> Iterator[tuple[str, list[str]]]:
@@ -252,7 +466,102 @@ def _genbankQualifierLayout(lines: list[str]) -> list[str]:
     return parserLines
 
 
-def _checkedGenbankLocation(text: str, length: int, topology: str | None) -> Location:
+def _normalizeGenbankFeatureTable(
+    lines: list[str], warnings: list[str],
+) -> tuple[list[str], dict[int, str]]:
+    """Normalize tab indentation, >15-char feature keys, and ApE unescaped internal quotes for parsing."""
+    if not lines:
+        return lines, {}
+    normalized = [lines[0]]
+    tabQualifierWarned = False
+    tabFeatureWarned = False
+    for line in lines[1:]:
+        if re.match(r"^[ \t]*\t[ \t]*/", line):
+            line = _GENBANK_FEATURE_INDENT + line.lstrip(" \t")
+            tabQualifierWarned = True
+        elif line.startswith("\t"):
+            body = line.lstrip(" \t")
+            match = re.match(r"^(\S+)[ \t]+(.+?)[ \t]*\Z", body)
+            if match is not None:
+                line = f"     {match.group(1):<15} {match.group(2)}"
+                tabFeatureWarned = True
+        elif line.startswith(" " * 5) and not line.startswith(" " * 21) and "\t" in line[5:]:
+            match = re.match(r"^ {5}(\S+)\t+(.+?)[ \t]*\Z", line)
+            if match is not None:
+                line = f"     {match.group(1):<15} {match.group(2)}"
+                tabFeatureWarned = True
+        normalized.append(line)
+    if tabFeatureWarned:
+        warnings.append("GenBank tab-indented feature lines were normalized.")
+    if tabQualifierWarned:
+        warnings.append("GenBank tab-indented feature qualifier lines were normalized.")
+
+    featureOrdinal = 0
+    longKeyByOrdinal: dict[int, str] = {}
+    for index in range(1, len(normalized)):
+        line = normalized[index]
+        if not line.strip():
+            continue
+        if line.startswith(" " * 5) and not line.startswith(" " * 21) and len(line) > 21:
+            if not line[20].isspace():
+                candidateKey, sep, rest = line[5:].partition(" ")
+                if (
+                    sep
+                    and len(candidateKey) > 15
+                    and _GENBANK_FEATURE_NAME.fullmatch(candidateKey) is not None
+                    and rest.strip()
+                ):
+                    featureOrdinal += 1
+                    longKeyByOrdinal[featureOrdinal] = candidateKey
+                    normalized[index] = f"     {'misc_feature':<15} {rest.lstrip()}"
+                    warnings.append(
+                        f"Feature {featureOrdinal}: GenBank feature key {candidateKey!r} exceeds the "
+                        "15-character INSDC limit."
+                    )
+                    continue
+            if line[5:21].strip():
+                featureOrdinal += 1
+            continue
+        if line.startswith(_GENBANK_FEATURE_INDENT):
+            payload = line[21:].strip()
+            if payload.startswith("/") and "=" in payload:
+                qualKey, _, rawValue = payload[1:].partition("=")
+                value = rawValue.strip()
+                if (
+                    len(value) >= 2
+                    and value.startswith('"')
+                    and value.endswith('"')
+                    and '"' in value[1:-1].replace('""', "")
+                ):
+                    nextNonBlank = next(
+                        (candidate for candidate in normalized[index + 1:] if candidate.strip()), "",
+                    )
+                    nextPayload = (
+                        nextNonBlank[21:].strip()
+                        if nextNonBlank.startswith(_GENBANK_FEATURE_INDENT)
+                        else ""
+                    )
+                    trailingQuotes = len(value) - len(value.rstrip('"'))
+                    isWrappedContinuation = bool(nextPayload) and (
+                        nextPayload.startswith('"')
+                        or (trailingQuotes % 2 == 0 and nextPayload.count('"') % 2 == 1)
+                    )
+                    if not isWrappedContinuation:
+                        fixedInner = re.sub(
+                            r'"+',
+                            lambda m: m[0] if len(m[0]) % 2 == 0 else m[0] + '"',
+                            value[1:-1],
+                        )
+                        normalized[index] = f'{_GENBANK_FEATURE_INDENT}/{qualKey}="{fixedInner}"'
+                        warnings.append(
+                            f"Feature {max(featureOrdinal, 1)}: normalized unescaped internal quotes in /{qualKey}."
+                        )
+    return normalized, longKeyByOrdinal
+
+
+def _checkedGenbankLocation(text: str, length: int, topology: str | None) -> Location | None:
+    if _GENBANK_GAP_LOCATION.fullmatch(text) is not None:
+        return None
     expression = text
     if text.startswith("complement(") and text.endswith(")"):
         expression = text.removeprefix("complement(").removesuffix(")")
@@ -291,20 +600,32 @@ def _checkedGenbankLocation(text: str, length: int, topology: str | None) -> Loc
 
 
 def _genbankFeatures(
-    lines: list[str], length: int, topology: str | None,
-) -> Iterator[tuple[str, Location, list[tuple[str, str | None]]]]:
+    lines: list[str],
+    length: int,
+    topology: str | None,
+    *,
+    warnings: list[str] | None = None,
+    longKeyByOrdinal: dict[int, str] | None = None,
+) -> Iterator[tuple[str, Location | None, list[tuple[str, str | None]]]]:
     scanner = GenBankScanner()
     for index, (key, linesForFeature) in enumerate(_genbankFeatureLines(lines), start=1):
+        effectiveKey = longKeyByOrdinal.get(index, key) if longKeyByOrdinal else key
         try:
-            if _GENBANK_FEATURE_NAME.fullmatch(key) is None:
-                raise ValueError(f"Invalid feature key {key!r}.")
+            if _GENBANK_FEATURE_NAME.fullmatch(effectiveKey) is None:
+                raise ValueError(f"Invalid feature key {effectiveKey!r}.")
             _, locationText, qualifiers = scanner.parse_feature(key, linesForFeature)
             location = _checkedGenbankLocation(
                 re.sub(r"(?<=,)[ \t]+", "", locationText), length, topology,
             )
             for qualifier, value in qualifiers:
                 if _GENBANK_FEATURE_NAME.fullmatch(qualifier) is None:
-                    raise ValueError(f"Invalid qualifier key {qualifier!r}.")
+                    if _GENBANK_SPACED_QUALIFIER_NAME.fullmatch(qualifier) is not None:
+                        if warnings is not None:
+                            warnings.append(
+                                f"Feature {index}: qualifier key /{qualifier} contains spaces (SnapGene extension)."
+                            )
+                    else:
+                        raise ValueError(f"Invalid qualifier key {qualifier!r}.")
                 if value is not None and '"' in value and (
                     len(value) < 2 or value[0] != '"' or value[-1] != '"'
                     or '"' in value[1:-1].replace('""', "")
@@ -312,7 +633,7 @@ def _genbankFeatures(
                     raise ValueError(f"Qualifier /{qualifier} has malformed double quotes.")
         except (ValueError, AssertionError, IndexError) as error:
             raise ValueError(f"Feature {index}: invalid location or qualifier. {error}") from error
-        yield key, location, qualifiers
+        yield effectiveKey, location, qualifiers
 
 
 def _genbankQualifierFlags(
@@ -333,20 +654,35 @@ def _genbankQualifierFlags(
         parsed[key] = [None if isFlag else next(texts) for isFlag in flags] if len(flags) > 1 else None
 
 
-def _genbankRecord(lines: list[str], warnings: list[str]) -> SeqRecord:
-    name, length, declaration, topology, division, date = _genbankLocus(lines[0])
-    headers, featureSection, sequenceLines = _genbankSections(lines)
+def _genbankRecord(
+    lines: list[str], warnings: list[str], *, allowRecovery: bool = False,
+) -> SeqRecord:
+    name, length, declaration, topology, division, date = _genbankLocus(lines[0], warnings)
+    headers, featureSection, sequenceLines, originLineIndex = _genbankSections(lines)
     fields, links = _genbankHeaders(headers)
-    letters = _genbankOrigin(sequenceLines, length)
-    featureLines = _genbankQualifierLayout(lines[featureSection])
+    letters, length, rewrittenNeeded = _genbankOrigin(
+        sequenceLines, length, warnings=warnings, allowLengthMismatch=allowRecovery,
+    )
+    normalizedFeatures, longKeyByOrdinal = _normalizeGenbankFeatureTable(lines[featureSection], warnings)
+    featureLines = _genbankQualifierLayout(normalizedFeatures)
     # The frame is a parser view. SourceArtifact and captureBytes retain the original bytes.
+    if rewrittenNeeded:
+        lines[originLineIndex + 1:-1] = _formatGenbankOriginLines(letters)
+    lines[0] = _formatCanonicalGenbankLocus(name, length, declaration, topology, division, date)
     lines[featureSection] = featureLines
     with captureBioWarnings(Bio.BiopythonParserWarning) as notices:
-        features = list(_genbankFeatures(featureLines, length, topology))
+        features = list(
+            _genbankFeatures(
+                featureLines, length, topology, warnings=warnings, longKeyByOrdinal=longKeyByOrdinal,
+            )
+        )
         try:
             record = SeqIO.read(StringIO("\n".join(lines) + "\n"), "genbank")
         except AttributeError as error:
             raise ValueError("The parser could not read the GenBank record header or features.") from error
+    for ordinal, longKey in longKeyByOrdinal.items():
+        if 1 <= ordinal <= len(record.features):
+            record.features[ordinal - 1].type = longKey
     warnings.extend(str(notice.message) for notice in notices)
     if record.name != name or str(record.seq) != letters.upper():
         raise ValueError("The parser did not preserve the LOCUS name or ORIGIN letters.")
@@ -514,17 +850,27 @@ def _genbankMetadata(
 
 def readGenbankBytes(
     sourcePath: Path, resolvedPath: Path, raw: bytes, maxRecords: int = MAX_RECORDS,
+    *, allowRecovery: bool = False,
 ) -> SequenceImportResult:
     """Parse captured GenBank bytes into validated immutable DNA revisions."""
     validateRecordLimit(maxRecords)
     source = SourceArtifact.fromCapture(sourcePath.name, raw)
     records = []
-    warnings = []
-    text = decodeFormatText(raw, "GenBank")
-    for ordinal, lines in enumerate(_genbankFrames(text, maxRecords), start=1):
+    warnings: list[str] = []
+    text, encodingWarning = _decodeGenbankText(raw)
+    if encodingWarning is not None:
+        warnings.append(encodingWarning)
+    framingWarnings: list[str] = []
+    for ordinal, lines in enumerate(
+        _genbankFrames(text, maxRecords, allowRecovery=allowRecovery, recoveryWarnings=framingWarnings),
+        start=1,
+    ):
+        if framingWarnings:
+            warnings.extend(framingWarnings)
+            framingWarnings.clear()
         recordWarnings: list[str] = []
         try:
-            record = _genbankRecord(lines, recordWarnings)
+            record = _genbankRecord(lines, recordWarnings, allowRecovery=allowRecovery)
             revision = SequenceRevision.fromSeqRecord(
                 record, moleculeType="DNA", sourceArtifactId=source.artifactId,
                 sourceOrdinal=ordinal, sourcePath=resolvedPath, sourceFormat="genbank",
@@ -546,13 +892,14 @@ def readGenbankBytes(
 
 def readGenbank(
     path: str | Path, *, maxBytes: int = MAX_FILE_BYTES, maxRecords: int = MAX_RECORDS,
+    allowRecovery: bool = False,
 ) -> SequenceImportResult:
     """Read fully defined GenBank DNA in file order and retain the exact source bytes.
 
     Malformed records, unsupported declarations, or a breached limit raise ValueError
     for the entire intake. An unreadable path raises OSError.
     """
-    return readGenbankBytes(*captureSourcePaths(path, maxBytes), maxRecords)
+    return readGenbankBytes(*captureSourcePaths(path, maxBytes), maxRecords, allowRecovery=allowRecovery)
 
 
 def _genbankLocusName(name: str) -> str:
@@ -569,24 +916,44 @@ def sanitizeGenbankIdentifier(raw: str, fallback: str = "Construct", *, maxLengt
     return sanitizeAsciiRecordIdentifier(raw, fallback, maxLength=maxLength)
 
 
+def _mapLongGenbankFeatureKey(feature: SeqFeature) -> tuple[str, str] | None:
+    """Map feature keys exceeding 15 characters to INSDC-compliant keys and preserve the original key in /note."""
+    if len(feature.type) <= 15:
+        return None
+    originalType = feature.type
+    mappedType = _LONG_FEATURE_KEY_MAP.get(originalType.lower(), "misc_feature")
+    feature.type = mappedType
+    existingNotes = feature.qualifiers.get("note", ())
+    notes = (
+        list(existingNotes)
+        if isinstance(existingNotes, (list, tuple))
+        else ([existingNotes] if existingNotes is not None else [])
+    )
+    notes.append(f"Original feature key: {originalType}")
+    feature.qualifiers["note"] = notes
+    return originalType, mappedType
+
+
 def coerceGenbankCompatibleRevision(
     revision: SequenceRevision,
     fallback: str = "Construct",
     *,
-    maxLength: int = 64,
+    maxLength: int = 16,
 ) -> SequenceRevision:
     """Return ``revision`` unchanged if GenBank-compatible, or a normalized copy for automated exports."""
     locusValid = (
         revision.name != "<unknown name>"
+        and len(revision.name) <= maxLength
         and revision.name.isascii()
-        and all(ch.isprintable() for ch in revision.name)
+        and all(ch.isprintable() and not ch.isspace() for ch in revision.name)
         and any(ch.isalnum() for ch in revision.name)
     )
     candidateId = revision.name.replace(" ", "_") if revision.sourceId == "<unknown id>" else revision.sourceId
     idValid = _isGenbankIdentifier(candidateId)
     descLines = revision.description.splitlines()
     descValid = descLines in ([], [revision.description]) and "\x00" not in revision.description
-    if locusValid and idValid and descValid:
+    featuresValid = all(len(feature.type) <= 15 for feature in revision.features)
+    if locusValid and idValid and descValid and featuresValid:
         return revision
     record = revision.toSeqRecord()
     safeLocus = sanitizeGenbankIdentifier(revision.name, fallback, maxLength=maxLength)
@@ -600,6 +967,13 @@ def coerceGenbankCompatibleRevision(
         record.description = " ".join(
             line.strip() for line in revision.description.replace("\x00", "").splitlines() if line.strip()
         )
+    if not locusValid and record.description in ("", ".", "<unknown description>"):
+        preservedName = " ".join(revision.name.replace("\x00", "").split())
+        if preservedName and preservedName != "<unknown name>":
+            record.description = preservedName
+    if not featuresValid:
+        for feature in record.features:
+            _mapLongGenbankFeatureKey(feature)
     return SequenceRevision.fromStoredRecord(
         record,
         moleculeType=revision.moleculeType,
@@ -720,6 +1094,18 @@ def buildGenbankExchangeRecord(
             continue
         setExchangeCdsLocation(feature, view.label, isProduct=revision.outputReference is not None)
         retainedIdx = len(retained) + 1
+        if (mapped := _mapLongGenbankFeatureKey(feature)) is not None:
+            originalType, mappedType = mapped
+            warnings.append(
+                f"GenBank mapped feature {retainedIdx} key {originalType!r} (>15 characters) "
+                f"to {mappedType!r} and recorded the original key in /note."
+            )
+        if (
+            isFeatureColor(view.color)
+            and not any(key in feature.qualifiers for key in ("ApEinfo_fwdcolor", "ApEinfo_revcolor", "color"))
+        ):
+            apeKey = "ApEinfo_revcolor" if view.strand == -1 else "ApEinfo_fwdcolor"
+            feature.qualifiers[apeKey] = [view.color]
         for key, rawVal in list(feature.qualifiers.items()):
             cleanedVal, changed = _collapseQualifierNewlines(rawVal)
             if changed:
@@ -740,14 +1126,29 @@ def buildGenbankExchangeRecord(
 
 
 def writeGenbankRecord(
-    handle: TextIO, revision: SequenceRevision, expected: SeqRecord,
+    handle: TextIO,
+    revision: SequenceRevision,
+    expected: SeqRecord,
+    *,
+    maxLocusLength: int | None = None,
 ) -> tuple[str, tuple[str, ...]]:
     """Serialize one prepared GenBank exchange record and return its LOCUS name and warnings."""
+    if maxLocusLength is not None and (type(maxLocusLength) is not int or maxLocusLength < 1):
+        raise ValueError("maxLocusLength must be a positive integer.")
     record = deepcopy(expected)
     if revision.sourceFormat == "snapgene":
         normalizeSnapgeneCommentLabels(record)
         discardEmptyQualifiers(record)
     record.name = _genbankLocusName(record.name)
+    extraWarnings: list[str] = []
+    if maxLocusLength is not None and len(record.name) > maxLocusLength:
+        fullLocus = record.name
+        record.name = sanitizeGenbankIdentifier(fullLocus, "Construct", maxLength=maxLocusLength)
+        if record.description in ("", ".", "<unknown description>"):
+            record.description = fullLocus
+        extraWarnings.append(
+            f"GenBank truncated LOCUS name {fullLocus!r} to {record.name!r} (max {maxLocusLength} chars)."
+        )
     if revision.topology is None:
         record.annotations.pop("topology", None)
     if record.description.splitlines() not in ([], [record.description]):
@@ -783,7 +1184,7 @@ def writeGenbankRecord(
             if primary not in written:
                 raise ValueError("GenBank export did not emit the expected primary accession.")
             handle.write(written.replace(primary, f"\n{_wrapGenbankAccessions(accessions)}\n", 1))
-    return record.name, tuple(f"Biopython: {item.message}" for item in capturedWarnings)
+    return record.name, (*extraWarnings, *(f"Biopython: {item.message}" for item in capturedWarnings))
 
 
 def _qualifierValues(value: object) -> tuple[str | None, ...]:
