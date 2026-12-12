@@ -61,7 +61,7 @@ from openplasmid.operations.primer_structures import (
     assessIsothermalCrossHybridization,
     assessIsothermalHairpin,
     assessIsothermalOverlap,
-    assessPrimerStructures,
+    assessHeterodimer,
 )
 from openplasmid.operations.restriction import digestRestriction
 
@@ -1119,13 +1119,14 @@ def _designPartOligos(
             taC = recommendedAnnealingC(fwdTm, revTm, opts.chemistry)
             extSec = _extensionSecondsForLength(len(preparedSeq), opts.chemistry)
 
-            pairChecks = assessPrimerStructures(
+            het = assessHeterodimer(
                 PrimerEntry("Forward", fwdCore, lTail),
                 PrimerEntry("Reverse", revCore, revTail5to3),
                 opts.chemistry,
                 isCanceled=canceled,
             )
-            het = pairChecks[-1]
+            if het is None:
+                raise InterruptedError("Gibson calculation canceled.")
             pairWarn: list[str] = []
             if len(fwdCore) + len(revCore) > len(core.coreSequence):
                 overlapBp = len(fwdCore) + len(revCore) - len(core.coreSequence)
