@@ -22,6 +22,7 @@ from openplasmid.io.atomic_io import (
     checkExportDestinationVersion,
     publishStagedExport,
     resolveExportDestination,
+    restoreWindowsInheritedDacl,
 )
 from openplasmid.io.file_sync import syncDirectory, syncFile
 from openplasmid.io.formats import writeSequence
@@ -271,6 +272,7 @@ def writeWholePlasmidDeliverables(
                 try:
                     if backupTarget is not None and backupTarget.exists():
                         os.replace(backupTarget, dest)
+                        restoreWindowsInheritedDacl(dest)
                     else:
                         dest.unlink(missing_ok=True)
                 except OSError:

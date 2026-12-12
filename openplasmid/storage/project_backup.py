@@ -21,6 +21,7 @@ from typing import BinaryIO, Protocol, TypeVar
 from openplasmid.domain.features import SnapgeneFeatureEvidence, canonicalFeature
 from openplasmid.domain.provenance import OutputReference
 from openplasmid.domain.sequence import SequenceRevision
+from openplasmid.io.atomic_io import restoreWindowsInheritedDacl
 from openplasmid.io.file_sync import syncDescriptor, syncDirectory, syncFilePath
 from openplasmid.operations.conversion import GeneticCodePreference
 from openplasmid.storage.project_assembly import loadAssemblyRun, verifyAssemblyRuns
@@ -646,6 +647,7 @@ def backupProject(
         if os.name == "nt":
             # Windows cannot replace an existing directory, and os.rename fails if target exists.
             os.rename(stage, target)
+            restoreWindowsInheritedDacl(target)
         else:
             # rename(2) may replace an empty directory. Reserve the name exclusively
             # so a preexisting empty destination is preserved as well.

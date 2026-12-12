@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
+import ctypes
 from dataclasses import dataclass, replace
 import errno
 import os
@@ -14,6 +15,58 @@ from threading import RLock
 import time
 from typing import BinaryIO, Literal
 import warnings as parserWarnings
+
+if sys.platform == "win32":
+    from ctypes import wintypes
+
+    _WIN32_SE_FILE_OBJECT = 1
+    _WIN32_DACL_SECURITY_INFORMATION = 0x00000004
+    _WIN32_UNPROTECTED_DACL_SECURITY_INFORMATION = 0x20000000
+    _WIN32_ACL_REVISION = 2
+
+    class _Win32Acl(ctypes.Structure):
+        _fields_ = [
+            ("AclRevision", wintypes.BYTE),
+            ("Sbz1", wintypes.BYTE),
+            ("AclSize", wintypes.WORD),
+            ("AceCount", wintypes.WORD),
+            ("Sbz2", wintypes.WORD),
+        ]
+
+    _win32Advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    _win32InitializeAcl = _win32Advapi32.InitializeAcl
+    _win32InitializeAcl.argtypes = [ctypes.POINTER(_Win32Acl), wintypes.DWORD, wintypes.DWORD]
+    _win32InitializeAcl.restype = wintypes.BOOL
+    _win32SetNamedSecurityInfoW = _win32Advapi32.SetNamedSecurityInfoW
+    _win32SetNamedSecurityInfoW.argtypes = [
+        wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD,
+        wintypes.LPVOID, wintypes.LPVOID, ctypes.POINTER(_Win32Acl), wintypes.LPVOID,
+    ]
+    _win32SetNamedSecurityInfoW.restype = wintypes.DWORD
+
+
+def restoreWindowsInheritedDacl(path: Path) -> None:
+    """Restore parent-inherited NTFS DACLs after moving/linking out of a 0o700 TemporaryDirectory."""
+    if sys.platform != "win32":
+        return
+    target = Path(path)
+    if target.is_symlink() or not target.exists():
+        return
+    try:
+        acl = _Win32Acl()
+        if not _win32InitializeAcl(ctypes.byref(acl), ctypes.sizeof(acl), _WIN32_ACL_REVISION):
+            return
+        _win32SetNamedSecurityInfoW(
+            str(target.absolute()),
+            _WIN32_SE_FILE_OBJECT,
+            _WIN32_DACL_SECURITY_INFORMATION | _WIN32_UNPROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            ctypes.byref(acl),
+            None,
+        )
+    except OSError:
+        pass
 
 from openplasmid.domain.chromatogram import ChromatogramTrace
 from openplasmid.domain.provenance import SourceArtifact
@@ -239,6 +292,7 @@ def retryWindowsReplace(
             checkExportDestinationVersion(destination, expectedVersion)
         try:
             os.replace(source, destination)
+            restoreWindowsInheritedDacl(destination)
             return
         except PermissionError as error:
             delay = next(delays, None)
@@ -257,6 +311,7 @@ def publishFileNoReplace(
     linkFn = os.link if link is None else link
     try:
         linkFn(source, destination)
+        restoreWindowsInheritedDacl(destination)
         return
     except FileExistsError:
         raise
@@ -318,8 +373,10 @@ def publishStagedExport(
                 publishFileNoReplace(stagedPath, destination, link=os.link)
             elif sys.platform == "win32":
                 os.rename(stagedPath, destination)
+                restoreWindowsInheritedDacl(destination)
             else:
                 os.link(stagedPath, destination)
+                restoreWindowsInheritedDacl(destination)
         except FileExistsError as error:
             raise ExportDestinationChangedError(destination) from error
         except OSError as error:

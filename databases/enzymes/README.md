@@ -1,6 +1,6 @@
 # Restriction enzyme catalogue
 
-Choose the setup that matches your installation. Installed desktop apps and wheels build the catalogue in the user cache on first use (`enzymes-open-v1-2026-12-05.2/`). A source checkout uses the database under `databases/enzymes/`. [Installation and retry steps](../../docs/installation/README.md#reference-data)
+Choose the setup that matches your installation. Compiled desktop installers bundle `restriction_enzymes.sqlite3` read-only directly; Python wheel installs build the catalogue in the user cache on first use (`enzymes-open-v1-2026-12-05.2/`). A source checkout uses the database under `databases/enzymes/`. [Installation and retry steps](../../docs/installation/README.md#reference-data)
 
 The **OpenPlasmid Open Restriction Enzyme Catalogue (`release 2026-12-05.2`)** contains **260** curated canonical commercial restriction enzymes plus **395** searchable aliases (**321** active vendor exact isoschizomers and **74** discontinued/legacy names), compiled from open, permissively licensed sources: **TeselaGen Biotechnology, Inc.** (`@teselagen/sequence-utils`, MIT License, [TESELAGEN-LICENSE.txt](TESELAGEN-LICENSE.txt)), **UniProtKB** (`EC 3.1.21.4`, CC BY 4.0), **BRENDA** (`EC 3.1.21.4`, CC BY 4.0), and primary peer-reviewed biochemical characterizations. Methylation- and base-modification-distinct exact isoschizomers (such as `HpaII`/`MspI`, `DpnII`/`Sau3AI`, `BstYI`/`MflI`, `NgoMIV`/`KroI`, and `Fnu4HI`/`BisI`) remain separate canonical entries. **This catalogue is an independent open compilation and is not New England Biolabs' REBASE database.** [Scientific data index](../README.md)
 
@@ -12,7 +12,7 @@ The **OpenPlasmid Open Restriction Enzyme Catalogue (`release 2026-12-05.2`)** c
 | [TESELAGEN-LICENSE.txt](TESELAGEN-LICENSE.txt) | MIT License notice for TeselaGen `@teselagen/sequence-utils` | Checkout, desktop installers, wheel, and source distribution |
 | `restriction_enzymes.sqlite3` | Active read-only lookup database | Generated from `references.json`, excluded from Git |
 
-In a source checkout, the native **Enzymes** chooser and new digests load `restriction_enzymes.sqlite3` from this directory. Installed desktop apps and wheels build the same catalogue on first use from the bundled `references.json` in the user's cache, under `openplasmid/enzymes-open-v1-2026-12-05.2/`.
+In a source checkout or compiled desktop installer, the native **Enzymes** chooser and new digests load `restriction_enzymes.sqlite3` directly (bundled read-only in compiled installers, or from `databases/enzymes/` in a checkout). Python wheel installs build the same catalogue on first use from the bundled `references.json` in the user's cache, under `openplasmid/enzymes-open-v1-2026-12-05.2/`.
 
 ## Query the database
 
