@@ -1,11 +1,12 @@
 """Versioned native JSON for the supported immutable sequence snapshot."""
 
+from collections.abc import Callable
 from dataclasses import asdict
 from datetime import date, datetime, timezone
 from hashlib import sha256
 import json
 import math
-from typing import Callable, TypeVar
+from typing import TypeVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from Bio.Seq import Seq

@@ -49,9 +49,23 @@ class MapSession(Protocol):
     def selection(self) -> SequenceSelection | None: ...
 
 
+def _validateMapSelection(selection: SequenceSelection | None, revision: SequenceRevision) -> None:
+    if selection is None:
+        return
+    if selection.revisionId != revision.revisionId:
+        raise ValueError("Map selection belongs to a different sequence revision.")
+    seqLen = len(revision)
+    if selection.anchor > seqLen or selection.caret > seqLen:
+        raise ValueError("Map selection caret or anchor exceeds the sequence length.")
+    for segStart, segEnd in selection.segments:
+        if not (0 <= segStart <= segEnd <= seqLen):
+            raise ValueError("Map selection segment exceeds the sequence length.")
+
+
 def _selectionSummaryLabel(
     selection: SequenceSelection | None, revision: SequenceRevision, unit: str,
 ) -> str:
+    _validateMapSelection(selection, revision)
     if selection is None or not len(selection):
         return "No selection"
     endpoints = selection.displayRange(len(revision), circular=revision.topology == "circular")
@@ -76,6 +90,8 @@ def overviewSvg(
     revision = session.current
     if revision is None or width < 300:
         raise ValueError("Open a sequence and use a width of at least 300 pixels.")
+    selected = session.selection
+    _validateMapSelection(selected, revision)
     geometry = OverviewLayout(len(revision), 32, width - 64)
     unit = sequenceUnit(revision.moleculeType)
     subtitle = f"{revision.moleculeType} · {len(revision):,} {unit} · stored coordinate overview"
@@ -86,7 +102,6 @@ def overviewSvg(
         svgText(subtitle, 32, 58, fill=colors.MUTED, pixels=12),
         f'<rect x="32" y="87" width="{width - 64}" height="16" rx="8" fill="{colors.LINE}"/>',
     ])
-    selected = session.selection
     if selected is not None and len(selected):
         for segmentStart, segmentEnd in selected.segments:
             x = geometry.positionX(segmentStart)
@@ -143,6 +158,13 @@ class MapFigureSource:
     frameTranslation: FrameTranslation | None = None
     mapFeatureTypes: frozenset[str] | None = LANDMARK_TYPES
     printLabels: bool = False
+
+    def __post_init__(self) -> None:
+        _validateMapSelection(self.selection, self.revision)
+        if self.visibleInterval is not None:
+            start, end = self.visibleInterval
+            if not (0 <= start <= end <= len(self.revision)):
+                raise ValueError("Map visibleInterval exceeds the sequence length.")
 
     @property
     def selectedFeatureId(self) -> str | None:
@@ -838,7 +860,7 @@ def _linearSelectionLabel(
     shapes: list[str], source: MapFigureSource,
     geometry: OverviewLayout, height: int,
 ) -> None:
-    if source.selection is None:
+    if source.selection is None or not len(source.selection):
         return
     summary = _selectionSummaryLabel(source.selection, source.revision, source.unit)
     shapes.append(_text(summary, geometry.left, height - 12, cssClass="selection-summary", fill=colors.ACCENT_INK))

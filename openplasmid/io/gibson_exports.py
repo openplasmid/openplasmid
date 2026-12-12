@@ -44,6 +44,29 @@ def sanitizeVendorIdentifierCell(value: str, fallback: str = "Oligo") -> str:
     return cleaned or fallback
 
 
+def deduplicateSanitizedOrderNames(
+    rawNames: Sequence[str],
+    *,
+    fallback: str = "Oligo",
+) -> tuple[str, ...]:
+    """Sanitize vendor identifiers FIRST, normalize FASTA-unsafe separators, then deduplicate deterministically."""
+    sanitizedBases = [
+        _FASTA_ID_SEPARATORS.sub("_", sanitizeVendorIdentifierCell(raw, fallback)).strip("_") or fallback
+        for raw in rawNames
+    ]
+    usedLower: set[str] = set()
+    unique: list[str] = []
+    for base in sanitizedBases:
+        candidate = base
+        counter = 2
+        while candidate.casefold() in usedLower:
+            candidate = f"{base}_{counter}"
+            counter += 1
+        usedLower.add(candidate.casefold())
+        unique.append(candidate)
+    return tuple(unique)
+
+
 def sanitizeSpreadsheetTextCell(value: str) -> str:
     """Keep prose table cells single-line and neutralize Excel/Calc formula prefixes."""
     cleaned = singleLineText(value).strip()
@@ -112,13 +135,14 @@ def formatOligoOrderDelimited(
 ) -> str:
     """Serialize Gibson primers, ssDNA bridges, dsDNA Blocks, and Sanger primers as CSV or TSV."""
     filtered = _requireFilteredVendorItems(items, vendor)
+    dedupNames = deduplicateSanitizedOrderNames([item.name for item in filtered])
     buffer = StringIO()
     writer = csv.writer(buffer, delimiter=delimiter, lineterminator="\n")
     if vendor == "idt":
         writer.writerow(["Name", "Sequence", "Scale", "Purification", "Role", "Notes"])
-        for item in filtered:
+        for safeName, item in zip(dedupNames, filtered, strict=True):
             writer.writerow([
-                sanitizeVendorIdentifierCell(item.name),
+                safeName,
                 singleLineText(item.sequence).strip(),
                 _idtScale(item),
                 _idtPurification(item),
@@ -127,26 +151,26 @@ def formatOligoOrderDelimited(
             ])
     elif vendor == "idt_oligos":
         writer.writerow(["Name", "Sequence", "Scale", "Purification"])
-        for item in filtered:
+        for safeName, item in zip(dedupNames, filtered, strict=True):
             writer.writerow([
-                sanitizeVendorIdentifierCell(item.name),
+                safeName,
                 singleLineText(item.sequence).strip(),
                 _idtScale(item),
                 _idtPurification(item),
             ])
     elif vendor in ("idt_blocks", "idt_gblocks"):
         writer.writerow(["Name", "Sequence"])
-        for item in filtered:
-            writer.writerow([sanitizeVendorIdentifierCell(item.name), singleLineText(item.sequence).strip()])
+        for safeName, item in zip(dedupNames, filtered, strict=True):
+            writer.writerow([safeName, singleLineText(item.sequence).strip()])
     elif vendor == "twist":
         writer.writerow(["Name", "Sequence"])
-        for item in filtered:
-            writer.writerow([sanitizeVendorIdentifierCell(item.name), singleLineText(item.sequence).strip()])
+        for safeName, item in zip(dedupNames, filtered, strict=True):
+            writer.writerow([safeName, singleLineText(item.sequence).strip()])
     elif vendor == "azenta":
         writer.writerow(["Primer Name", "Sequence (5'->3')", "Length (nt)", "Purification", "Part", "Notes"])
-        for item in filtered:
+        for safeName, item in zip(dedupNames, filtered, strict=True):
             writer.writerow([
-                sanitizeVendorIdentifierCell(item.name),
+                safeName,
                 singleLineText(item.sequence).strip(),
                 item.lengthNt,
                 sanitizeSpreadsheetTextCell(item.purification),
@@ -158,9 +182,9 @@ def formatOligoOrderDelimited(
             "Name", "Role", "Part", "5' Tail", "3' Annealing", "Full Sequence (5'->3')",
             "Length (nt)", "Core Tm (C)", "Recommended Ta (C)", "Purification", "Notes",
         ])
-        for item in filtered:
+        for safeName, item in zip(dedupNames, filtered, strict=True):
             writer.writerow([
-                sanitizeVendorIdentifierCell(item.name),
+                safeName,
                 sanitizeSpreadsheetTextCell(item.role),
                 sanitizeSpreadsheetTextCell(item.partLabel),
                 singleLineText(item.tailSequence).strip(),
@@ -188,19 +212,13 @@ def formatOligoOrderFasta(
 ) -> str:
     """Serialize ordered Gibson oligos, synthesis fragments, and Sanger primers as multi-FASTA."""
     filtered = _requireFilteredVendorItems(items, vendor)
-    lines: list[str] = []
-    seenIds: set[str] = set()
-    for index, item in enumerate(filtered, start=1):
+    for item in filtered:
         checkedName = _checkFastaHeaderField(item.name, "name")
-        rawName = _FASTA_ID_SEPARATORS.sub("_", checkedName).strip("_")
-        if not rawName:
+        if not _FASTA_ID_SEPARATORS.sub("_", checkedName).strip("_"):
             raise ValueError("FASTA record requires a nonempty name.")
-        fastaId = rawName
-        suffix = index
-        while fastaId in seenIds:
-            fastaId = f"{rawName}_{suffix}"
-            suffix += 1
-        seenIds.add(fastaId)
+    dedupNames = deduplicateSanitizedOrderNames([item.name for item in filtered])
+    lines: list[str] = []
+    for fastaId, item in zip(dedupNames, filtered, strict=True):
         role = _checkFastaHeaderField(item.role, "role")
         partLabel = _checkFastaHeaderField(item.partLabel, "part label")
         purification = _checkFastaHeaderField(item.purification, "purification")

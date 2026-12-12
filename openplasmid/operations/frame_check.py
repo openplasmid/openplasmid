@@ -38,7 +38,9 @@ def extractCircularSlice(sequence: str, start: int, length: int) -> str:
     if start + length <= total:
         return sequence[start : start + length]
     first = sequence[start:]
-    return first + sequence[: length - len(first)]
+    remaining = length - len(first)
+    fullTurns, tail = divmod(remaining, total)
+    return first + (sequence * fullTurns) + sequence[:tail]
 
 
 def extractCodingBases(sequence: str, feat, *, defaultStrand: int | None = None) -> str:

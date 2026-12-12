@@ -20,6 +20,36 @@ RecordedRun = RestrictionDigest | PcrRun | AssemblyRun
 GibsonPedigree = tuple[tuple[SequenceRevision, tuple[SequenceRevision, ...]], ...]
 
 
+@dataclass(frozen=True, slots=True)
+class GoldenGatePedigreeParent:
+    """One recorded Golden Gate parent slot preserving explicit ordinal and role."""
+
+    slotOrdinal: int
+    partRole: Literal["backbone", "insert"]
+    revision: SequenceRevision
+
+
+@dataclass(frozen=True, slots=True)
+class GoldenGatePedigreeEntry:
+    """Recorded Golden Gate construct pedigree and design metadata for History and reports."""
+
+    product: SequenceRevision
+    parents: tuple[GoldenGatePedigreeParent, ...]
+    hasSavedDesign: bool = False
+    snapshotVersion: int | None = None
+    enzymeName: str | None = None
+    protocolMode: str | None = None
+    grammarPreset: str | None = None
+    discrepancies: tuple[str, ...] = ()
+
+    @property
+    def evidenceTier(self) -> Literal["Designed / In-silico", "User-reported"]:
+        return "Designed / In-silico" if (self.hasSavedDesign and not self.discrepancies) else "User-reported"
+
+
+GoldenGatePedigree = tuple[GoldenGatePedigreeEntry, ...]
+
+
 class HistoryCanceled(Exception):
     """Stop a history request before returning a partial view."""
 
@@ -95,6 +125,7 @@ class RecordedHistory:
     nodes: tuple[HistoryNode, ...]
     _verifier: Callable[..., None] | None = field(default=None, repr=False, compare=False)
     gibsonPedigree: GibsonPedigree = ()
+    goldenGatePedigree: GoldenGatePedigree = ()
 
     def gibsonSnapshots(self) -> dict[str, SequenceRevision]:
         """Index the named snapshots in user-reported Gibson parentage."""
@@ -103,6 +134,15 @@ class RecordedHistory:
             for product, parents in self.gibsonPedigree
             for revision in (product, *parents)
         }
+
+    def goldenGateSnapshots(self) -> dict[str, SequenceRevision]:
+        """Index the named snapshots in recorded Golden Gate parentage."""
+        snapshots: dict[str, SequenceRevision] = {}
+        for entry in self.goldenGatePedigree:
+            snapshots[entry.product.revisionId] = entry.product
+            for parent in entry.parents:
+                snapshots[parent.revision.revisionId] = parent.revision
+        return snapshots
 
     def node(self, revisionId: str) -> HistoryNode:
         """Look up an exact sequence snapshot; raise KeyError for an absent revision."""

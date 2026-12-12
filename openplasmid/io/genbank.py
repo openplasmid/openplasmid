@@ -1336,6 +1336,12 @@ def validateStagedGenbank(
             )
     _validateGenbankReferences(revision.references, reopened.references, warnings)
     _describeGenbankMetadata(originalRecord, reopenedRecord, details, warnings)
+    if revision.methylation is not None and (
+        revision.methylation.dam is not None
+        or revision.methylation.dcm is not None
+        or revision.methylation.cpg is not None
+    ):
+        warnings.append("GenBank omits DNA methylation metadata (Dam, Dcm, CpG).")
     warnings.append(
         "GenBank has no representation here for appearance beyond stored qualifiers, "
         "complete primer records, physical ends or project history."

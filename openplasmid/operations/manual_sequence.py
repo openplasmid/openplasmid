@@ -122,7 +122,7 @@ def allowedTransformsFor(moleculeType: MoleculeType) -> tuple[tuple[ManualTransf
     )
 
 
-def _extractFastaBodyWithCount(rawText: str) -> tuple[str, str | None, str | None, int, int]:
+def _extractFastaBodyWithCount(rawText: str) -> tuple[str, str | None, str | None, int, int, bool]:
     """Strip a single leading FASTA header, whitespace, NUL bytes, and invisible paste chars."""
     text = (rawText or "").replace("\x00", "")
     headerCount = 0
@@ -130,6 +130,8 @@ def _extractFastaBodyWithCount(rawText: str) -> tuple[str, str | None, str | Non
     headerDescription: str | None = None
     bodyLines: list[str] = []
     invisibleRemoved = 0
+    seenBodyLine = False
+    misplacedHeader = False
 
     for lineIdx, rawLine in enumerate(text.splitlines()):
         checkLine = rawLine.lstrip("\ufeff") if lineIdx == 0 else rawLine
@@ -141,22 +143,25 @@ def _extractFastaBodyWithCount(rawText: str) -> tuple[str, str | None, str | Non
             continue
         if stripped.startswith(">"):
             headerCount += 1
-            if headerCount == 1:
+            if seenBodyLine:
+                misplacedHeader = True
+            elif headerCount == 1:
                 headerPayload = stripped[1:].strip()
                 if headerPayload:
                     parts = headerPayload.split(None, 1)
                     headerName = parts[0] or None
                     headerDescription = (parts[1].strip() if len(parts) > 1 else None) or None
             continue
+        seenBodyLine = True
         bodyLines.append(noInvisible)
 
     cleaned = "".join(bodyLines).translate(_WHITESPACE_STRIP)
-    return cleaned, headerName, headerDescription, headerCount, invisibleRemoved
+    return cleaned, headerName, headerDescription, headerCount, invisibleRemoved, misplacedHeader
 
 
 def _extractFastaAndBody(rawText: str) -> tuple[str, str | None, str | None, int]:
     """Strip a single leading FASTA header (>name description) and count FASTA headers."""
-    cleaned, headerName, headerDescription, headerCount, _ = _extractFastaBodyWithCount(rawText)
+    cleaned, headerName, headerDescription, headerCount, _, _ = _extractFastaBodyWithCount(rawText)
     return cleaned, headerName, headerDescription, headerCount
 
 
@@ -172,11 +177,12 @@ def stripInvalidManualCharacters(rawText: str, moleculeType: MoleculeType) -> st
     alphabet = SEQUENCE_ALPHABETS.get(moleculeType)
     if alphabet is None:
         raise ValueError(f"Unsupported molecule type: {moleculeType!r}.")
-    cleaned, _, _, headerCount, _ = _extractFastaBodyWithCount(rawText)
-    if headerCount > 1:
-        # Keep only the first FASTA record when cleaning multi-FASTA paste.
+    cleaned, _, _, headerCount, _, misplacedHeader = _extractFastaBodyWithCount(rawText)
+    if headerCount > 1 or misplacedHeader:
+        # Keep only the first sequence block before any embedded or second FASTA header.
         lines: list[str] = []
         seenHeader = False
+        seenBody = False
         for lineIdx, rawLine in enumerate((rawText or "").replace("\x00", "").splitlines()):
             checkLine = rawLine.lstrip("\ufeff") if lineIdx == 0 else rawLine
             noInvisible = checkLine.translate(_INVISIBLE_SPACE_TABLE)
@@ -184,13 +190,14 @@ def stripInvalidManualCharacters(rawText: str, moleculeType: MoleculeType) -> st
             if not stripped:
                 continue
             if stripped.startswith(">"):
-                if seenHeader:
+                if seenHeader or seenBody:
                     break
                 seenHeader = True
                 continue
+            seenBody = True
             lines.append(noInvisible)
         cleaned = "".join(lines).translate(_WHITESPACE_STRIP)
-    return "".join(ch for ch in cleaned if ch != "\x00" and ch.upper() in alphabet)
+    return "".join(ch for ch in cleaned if ch.isascii() and ch != "\x00" and ch.upper() in alphabet)
 
 
 def validateManualSequenceInput(
@@ -203,7 +210,9 @@ def validateManualSequenceInput(
     alphabet = SEQUENCE_ALPHABETS.get(moleculeType)
     if alphabet is None:
         raise ValueError(f"Unsupported molecule type: {moleculeType!r}.")
-    cleaned, headerName, headerDescription, headerCount, invisibleRemoved = _extractFastaBodyWithCount(rawText)
+    cleaned, headerName, headerDescription, headerCount, invisibleRemoved, misplacedHeader = (
+        _extractFastaBodyWithCount(rawText)
+    )
     errors: list[str] = []
     warnings: list[str] = []
     notices: list[str] = []
@@ -218,6 +227,10 @@ def validateManualSequenceInput(
         errors.append(
             f"Detected {headerCount} FASTA headers ('>'). Enter one sequence at a time, "
             "or open a multi-record FASTA file with Open…."
+        )
+    elif misplacedHeader:
+        errors.append(
+            "FASTA header ('>') must appear on the first non-empty line, not inside or after sequence letters."
         )
     elif headerCount == 1:
         label = f"'>{headerName}'" if headerName else "'>'"
@@ -243,20 +256,28 @@ def validateManualSequenceInput(
             f"Sequence length ({len(cleaned):,}) exceeds the manual entry limit of {maxLetters:,} characters."
         )
 
-    upper = cleaned.upper()
-    uniqueChars = set(upper)
-    invalidSet = uniqueChars - alphabet
+    def _validSymbol(ch: str) -> bool:
+        return ch.isascii() and ch.upper() in alphabet
+
+    def _displayUpper(ch: str) -> str:
+        return ch.upper() if ch.isascii() else ch
+
+    invalidRaw = [ch for ch in cleaned if not _validSymbol(ch)]
+    invalidSet = {_displayUpper(ch) for ch in invalidRaw}
     invalidSorted = sorted(invalidSet)
-    canStripInvalid = False
+    uniqueChars = {_displayUpper(ch) for ch in cleaned}
+    upper = "".join(_displayUpper(ch) for ch in cleaned)
+    canStripInvalid = bool(misplacedHeader)
 
     if invalidSorted:
         nonAscii = [ch for ch in invalidSorted if not ch.isascii()]
         digits = [ch for ch in invalidSorted if ch.isdigit()]
         controls = [ch for ch in invalidSorted if ord(ch) < 32 or ord(ch) == 127]
         proteinOnly = sorted(invalidSet & _PROTEIN_ONLY_LETTERS)
-        allValidProtein = uniqueChars.issubset(PROTEIN_ALPHABET)
-        allValidRna = uniqueChars.issubset(RNA_ALPHABET)
-        allValidDna = uniqueChars.issubset(DNA_ALPHABET)
+        allAscii = all(ch.isascii() for ch in cleaned)
+        allValidProtein = allAscii and uniqueChars.issubset(PROTEIN_ALPHABET)
+        allValidRna = allAscii and uniqueChars.issubset(RNA_ALPHABET)
+        allValidDna = allAscii and uniqueChars.issubset(DNA_ALPHABET)
 
         if moleculeType in ("DNA", "RNA") and proteinOnly and allValidProtein:
             suggested = "protein"
@@ -270,7 +291,7 @@ def validateManualSequenceInput(
                 "Invalid DNA symbol 'U' (uracil). This looks like an RNA sequence — "
                 "switch Molecule type to RNA."
             )
-        elif moleculeType == "DNA" and "U" in invalidSet and "T" in uniqueChars and (uniqueChars - (DNA_ALPHABET | {"U"})) == set():
+        elif moleculeType == "DNA" and allAscii and "U" in invalidSet and "T" in uniqueChars and (uniqueChars - (DNA_ALPHABET | {"U"})) == set():
             errors.append(
                 "Sequence mixes DNA ('T') and RNA ('U') bases. Remove or replace one before loading."
             )
@@ -281,13 +302,13 @@ def validateManualSequenceInput(
                 "Invalid RNA symbol 'T' (thymine). This looks like a DNA sequence — "
                 "switch Molecule type to DNA."
             )
-        elif moleculeType == "RNA" and "T" in invalidSet and "U" in uniqueChars and (uniqueChars - (RNA_ALPHABET | {"T"})) == set():
+        elif moleculeType == "RNA" and allAscii and "T" in invalidSet and "U" in uniqueChars and (uniqueChars - (RNA_ALPHABET | {"T"})) == set():
             errors.append(
                 "Sequence mixes RNA ('U') and DNA ('T') bases. Remove or replace one before loading."
             )
             canStripInvalid = True
         else:
-            invalidCount = sum(1 for ch in upper if ch in invalidSet)
+            invalidCount = len(invalidRaw)
             detailParts: list[str] = []
             if controls:
                 detailParts.append("control characters")
@@ -300,7 +321,7 @@ def validateManualSequenceInput(
                 f"Invalid {moleculeType} symbols: {_formatCharSample(invalidSorted)} "
                 f"({invalidCount:,} character{'s' if invalidCount != 1 else ''}{hint})."
             )
-            canStripInvalid = any(ch in alphabet for ch in upper)
+            canStripInvalid = any(_validSymbol(ch) for ch in cleaned)
     else:
         # Alphabet is technically valid — check for likely biological mismatches.
         if moleculeType in ("DNA", "RNA"):

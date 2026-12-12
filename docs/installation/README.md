@@ -75,7 +75,7 @@ From the root of this repository or an unpacked source archive, run `python -m p
 
 ## Reference data
 
-The examples, feature catalogue, ladder catalogue, and distributable GenBank maps come with this repository. To run restriction digests in a source checkout, build the local SQLite enzyme catalogue offline from `databases/enzymes/references.json` and `databases/enzymes/TESELAGEN-LICENSE.txt` (independent of NEB REBASE and Biopython's `Restriction_Dictionary`):
+The examples, feature catalogue, 370-part plasmid feature library, Golden Gate ligase fidelity catalogue, ladder catalogue, and distributable GenBank maps come with this repository. To run restriction digests in a source checkout, build the local SQLite enzyme catalogue offline from `databases/enzymes/references.json` and `databases/enzymes/TESELAGEN-LICENSE.txt` (independent of NEB REBASE and Biopython's `Restriction_Dictionary`):
 
 ```sh
 python -m databases.enzymes.build_catalogue --output databases/enzymes/restriction_enzymes.sqlite3

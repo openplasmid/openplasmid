@@ -4,10 +4,13 @@ from collections.abc import Callable
 from dataclasses import replace
 
 from openplasmid.domain.fragments import DNAFragment
+from openplasmid.domain.golden_gate_record import reconcileGoldenGateDesignLineage
 from openplasmid.domain.primers import PrimerRevision, isSupportedPrimerModification
 from openplasmid.domain.sequence import MethylationState, SequenceRevision
 from openplasmid.operations.assembly import AssemblyRun
 from openplasmid.operations.history import (
+    GoldenGatePedigreeEntry,
+    GoldenGatePedigreeParent,
     HistoryCanceled,
     HistoryEvidenceChanged,
     HistoryInput,
@@ -450,6 +453,42 @@ def _inspectNode(
     return _projectNode(replace(node, checkStoredEvidence=isRunPersisted), run, isRunPersisted)
 
 
+def _expandReportedPedigreeGraphs(
+    project: ProjectRepository,
+    rootIds: tuple[str, ...],
+    checkpoint: Callable[[], None],
+) -> tuple[dict[str, object], dict[str, object]]:
+    """Expand mixed Gibson and Golden Gate parentage together to a fixed point."""
+    frontier = tuple(dict.fromkeys(rootIds))
+    queried: set[str] = set()
+    gibsonRecords: dict[str, object] = {}
+    ggRecords: dict[str, object] = {}
+    while frontier:
+        checkpoint()
+        queried.update(frontier)
+        gBatch = project.gibsonRecordGraph(frontier)
+        ggBatch = project.goldenGateRecordGraph(frontier)
+        nextFrontier: list[str] = []
+        for childId, record in gBatch.items():
+            if childId not in gibsonRecords:
+                gibsonRecords[childId] = record
+            if childId not in queried:
+                nextFrontier.append(childId)
+            for parentId in record.parentRevisionIds:
+                if parentId not in queried:
+                    nextFrontier.append(parentId)
+        for childId, ggRecord in ggBatch.items():
+            if childId not in ggRecords:
+                ggRecords[childId] = ggRecord
+            if childId not in queried:
+                nextFrontier.append(childId)
+            for parentId in ggRecord.parentRevisionIds:
+                if parentId not in queried:
+                    nextFrontier.append(parentId)
+        frontier = tuple(dict.fromkeys(nextFrontier))
+    return gibsonRecords, ggRecords
+
+
 def _verifyStoredEvidence(
     history: RecordedHistory,
     project: ProjectRepository,
@@ -462,7 +501,7 @@ def _verifyStoredEvidence(
 
     if project is not None:
         roots = tuple(node.revision.revisionId for node in history.nodes if node.isPersisted and node.canOpenSnapshot)
-        current = project.gibsonRecordGraph(roots) if roots else {}
+        current, ggCurrent = _expandReportedPedigreeGraphs(project, roots, checkpoint) if roots else ({}, {})
         expected = {
             child.revisionId: tuple(parent.revisionId for parent in parents)
             for child, parents in history.gibsonPedigree
@@ -471,6 +510,28 @@ def _verifyStoredEvidence(
             raise HistoryEvidenceChanged("Reported Gibson parentage changed. Refresh History.")
         if expected:
             project.verifyRevisionSnapshots(tuple(history.gibsonSnapshots().values()))
+
+        ggExpected = {
+            entry.product.revisionId: tuple(
+                (parent.slotOrdinal, parent.partRole, parent.revision.revisionId)
+                for parent in entry.parents
+            )
+            for entry in history.goldenGatePedigree
+        }
+        ggActual = {
+            key: tuple((p.slotOrdinal, p.partRole, p.parentRevisionId) for p in record.parents)
+            for key, record in ggCurrent.items()
+        }
+        if ggActual != ggExpected:
+            raise HistoryEvidenceChanged("Golden Gate parentage changed. Refresh History.")
+        for entry in history.goldenGatePedigree:
+            design = project.goldenGateDesign(entry.product.revisionId)
+            hasDesign = design is not None
+            snapVer = design.snapshotVersion if design is not None else None
+            if hasDesign != entry.hasSavedDesign or snapVer != entry.snapshotVersion:
+                raise HistoryEvidenceChanged("Golden Gate design snapshot changed. Refresh History.")
+        if ggExpected:
+            project.verifyRevisionSnapshots(tuple(history.goldenGateSnapshots().values()))
 
     for node in history.nodes:
         checkpoint()
@@ -551,12 +612,50 @@ def resolveHistory(
     checkpoint()
     snapshots = {node.revision.revisionId: node.revision for node in ordered if node.isPersisted and node.canOpenSnapshot}
     pedigree = []
+    ggPedigree = []
     if project is not None and snapshots:
-        records = project.gibsonRecordGraph(tuple(snapshots))
+        records, ggRecords = _expandReportedPedigreeGraphs(project, tuple(snapshots), checkpoint)
         for childId, record in records.items():
             for revisionId in (childId, *record.parentRevisionIds):
                 checkpoint()
                 if revisionId not in snapshots:
                     snapshots[revisionId] = project.getRevision(revisionId)
             pedigree.append((snapshots[childId], tuple(snapshots[key] for key in record.parentRevisionIds)))
-    return RecordedHistory(rootRevisionId, tuple(ordered), _verifier=_verifyStoredEvidence, gibsonPedigree=tuple(pedigree))
+        if ggRecords:
+            namedDnaIds = set(project.namedRevisionNames(moleculeType="DNA"))
+        else:
+            namedDnaIds = set()
+        for childId, ggRecord in ggRecords.items():
+            for revisionId in (childId, *ggRecord.parentRevisionIds):
+                checkpoint()
+                if revisionId not in snapshots:
+                    snapshots[revisionId] = project.getRevision(revisionId)
+            ggDesign = project.goldenGateDesign(childId)
+            discrepancies = reconcileGoldenGateDesignLineage(
+                ggRecord, ggDesign, knownRevisionIds=namedDnaIds,
+            )
+            ggParents = tuple(
+                GoldenGatePedigreeParent(
+                    slotOrdinal=parent.slotOrdinal,
+                    partRole=parent.partRole,
+                    revision=snapshots[parent.parentRevisionId],
+                )
+                for parent in ggRecord.parents
+            )
+            ggPedigree.append(GoldenGatePedigreeEntry(
+                product=snapshots[childId],
+                parents=ggParents,
+                hasSavedDesign=ggDesign is not None,
+                snapshotVersion=ggDesign.snapshotVersion if ggDesign is not None else None,
+                enzymeName=ggDesign.enzymeName if ggDesign is not None else None,
+                protocolMode=ggDesign.protocolMode if ggDesign is not None else None,
+                grammarPreset=ggDesign.grammarPreset if ggDesign is not None else None,
+                discrepancies=discrepancies,
+            ))
+    return RecordedHistory(
+        rootRevisionId,
+        tuple(ordered),
+        _verifier=_verifyStoredEvidence,
+        gibsonPedigree=tuple(pedigree),
+        goldenGatePedigree=tuple(ggPedigree),
+    )

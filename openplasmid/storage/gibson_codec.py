@@ -85,6 +85,8 @@ def _decodeNamedFloat(raw: object) -> tuple[str, float]:
 
 def encodeGibsonDesignPayload(snapshot: GibsonDesignSnapshot) -> str:
     """Serialize a GibsonDesignSnapshot into canonical deterministic JSON."""
+    if type(snapshot) is not GibsonDesignSnapshot:
+        raise ValueError("Expected a GibsonDesignSnapshot.")
     payload = {
         "schema": GIBSON_DESIGN_CODEC_SCHEMA,
         "design_id": snapshot.designId,
@@ -110,7 +112,11 @@ def encodeGibsonDesignPayload(snapshot: GibsonDesignSnapshot) -> str:
         "primer_count": snapshot.primerCount,
         "junction_count": snapshot.junctionCount,
     }
-    return encodeCanonicalJson(payload)
+    encoded = encodeCanonicalJson(payload)
+    decoded = decodeGibsonDesignPayload(encoded)
+    if decoded != snapshot or type(decoded.designSangerPrimers) is not type(snapshot.designSangerPrimers) or type(decoded.annotateJunctions) is not type(snapshot.annotateJunctions):
+        raise ValueError("Gibson design snapshot failed strict round-trip validation.")
+    return encoded
 
 
 def decodeGibsonDesignPayload(payloadJson: str) -> GibsonDesignSnapshot:

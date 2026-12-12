@@ -47,7 +47,7 @@ The native **Enzymes** chooser shows each definition’s recorded cut pairs, the
 | Operation | Evidence and limits for Open Catalogue `2026-12-05.2` |
 | --- | --- |
 | Read-only lookup | Release checks cover all 260 canonical commercial records, 395 searchable aliases, commercial category tags (`STD` / `LIT`), paired-strand geometry, retained source discrepancy (`TspRI`), literal search and pagination. See [Query the database](#query-the-database). |
-| Virtual digestion | Engine 8 models 252 canonical entries on ordinary sequence inputs, including the 11 commercial enzymes with two cut pairs. `DpnI` (alias `MalI`) has an explicit Dam-methylated model; 7 additional modification-dependent enzymes retain substrate diagnostics. The reader keeps the original database values for every entry. |
+| Virtual digestion | Engine 10 models 252 canonical entries on ordinary sequence inputs, including the 11 commercial enzymes with two cut pairs. `DpnI` (alias `MalI`) has an explicit Dam-methylated model; 7 additional modification-dependent enzymes retain substrate diagnostics. Historical replay remains supported for recorded engines 1–9, and the reader keeps the original database values for every entry. |
 
 ## Sources and distribution
 
@@ -55,9 +55,9 @@ Of **260** canonical commercial enzymes in `2026-12-05.2`, all **260** have know
 
 ### Digest evidence
 
-The default model checks each captured definition against its pinned cleavage fingerprint. For `TspRI` (alias `TscAI`), technical datasheet `MAN0012378` documents a 9-nt 3′ overhang matching the recorded cut offsets `(7, -2)`, while retaining the legacy 10-nt discrepancy flag. Engine 8 uses the 9-nt geometry from the cut offsets and discloses the discrepancy in the result.
+The default model checks each captured definition against its pinned cleavage fingerprint (introduced in engine 7). For `TspRI` (alias `TscAI`), technical datasheet `MAN0012378` documents a 9-nt 3′ overhang matching the recorded cut offsets `(7, -2)`, while retaining the legacy 10-nt discrepancy flag. Engine 10 uses the 9-nt geometry from the cut offsets and discloses the discrepancy in the result.
 
-Eight commercial entries with ≥4-bp effective specificity require modified DNA bases (`AoxI`, `BisI`, `BlsI`, `DpnI`, `GlaI`, `KroI`, `MteI`, `PcsI`) per published biochemical characterizations (SibEnzyme Type IIM papers and primary literature). The Dam option applies to the characterized GATC cutter `DpnI` (alias `MalI`). Other modification-dependent enzymes retain their substrate diagnostics. Engine 8 also preserves its safety guards for `PabI`, `HauII`, `SnaI`, and retired Type IIM entries when opening custom or historical catalogues.
+Eight commercial entries with ≥4-bp effective specificity require modified DNA bases (`AoxI`, `BisI`, `BlsI`, `DpnI`, `GlaI`, `KroI`, `MteI`, `PcsI`) per published biochemical characterizations (SibEnzyme Type IIM papers and primary literature). The Dam option applies to the characterized GATC cutter `DpnI` (alias `MalI`). Other modification-dependent enzymes retain their substrate diagnostics. Engine 10 also preserves its safety guards for `PabI`, `HauII`, `SnaI`, and retired Type IIM entries and symmetric Dcm/host-methylation diagnostics when opening current, custom, or historical catalogues.
 
 ### Corroboration against historical snapshot
 

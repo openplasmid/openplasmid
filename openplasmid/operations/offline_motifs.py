@@ -422,7 +422,7 @@ def scanPeptideTags(
         forwardLetters = revision.sequence.upper()
         reverseLetters = forwardLetters.translate(_COMPLEMENT_TABLE)
         table = CodonTable.unambiguous_dna_by_id[tableId]
-        codonMap = {**table.forward_table, **{stop: "*" for stop in table.stop_codons}}
+        codonMap = {**table.forward_table, **dict.fromkeys(table.stop_codons, "*")}
         for candidate in orfCandidates:
             if isCanceled():
                 raise InterruptedError("Motif scan was canceled.")

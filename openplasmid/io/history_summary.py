@@ -363,8 +363,13 @@ def _formatIntegrityAndNotes(
         for note in node.notes
     ]
     declaredCount = sum(1 for parents in (declaredParents or {}).values() if parents)
+    ggDiscrepancies = [
+        (entry.product.name, msg)
+        for entry in history.goldenGatePedigree
+        for msg in entry.discrepancies
+    ]
     lines = ["## Integrity & Notes", ""]
-    if not gaps and not unrecordedNotes and not declaredCount:
+    if not gaps and not unrecordedNotes and not declaredCount and not ggDiscrepancies:
         lines.append("- **Evidence gaps**: 0 (all recorded revisions and sources verified).")
         return lines
     lines.append(f"- **Evidence gaps**: {len(gaps)}")
@@ -381,6 +386,8 @@ def _formatIntegrityAndNotes(
         )
     for name, note in unrecordedNotes:
         lines.append(f"- **Note ({markdownInline(name)})**: {markdownInline(note)}")
+    for name, msg in ggDiscrepancies:
+        lines.append(f"- **Golden Gate lineage note ({markdownInline(name)})**: {markdownInline(msg)}")
     return lines
 
 
@@ -414,6 +421,24 @@ def formatCloningSummaryMarkdown(
                 role = "Backbone" if index == 0 else f"Insert {index}"
                 lines.append(f"| {label} | {role} | {_escapeCell(parent.name)} (`{parent.revisionId}`) |")
         sections.append(lines)
+    if history.goldenGatePedigree:
+        ggLines = [
+            "## Golden Gate parentage", "",
+            "| Construct | Evidence tier | Enzyme | Slot | Part role | Parent snapshot |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
+        for entry in history.goldenGatePedigree:
+            label = f"{_escapeCell(entry.product.name)} (`{entry.product.revisionId}`)"
+            enz = _escapeCell(entry.enzymeName or "—")
+            if not entry.parents:
+                ggLines.append(f"| {label} | {entry.evidenceTier} | {enz} | — | — | Synthetic / oligo duplexes only |")
+            for parent in entry.parents:
+                roleLabel = "Backbone" if parent.partRole == "backbone" else f"Insert (slot {parent.slotOrdinal})"
+                ggLines.append(
+                    f"| {label} | {entry.evidenceTier} | {enz} | {parent.slotOrdinal} | {roleLabel} | "
+                    f"{_escapeCell(parent.revision.name)} (`{parent.revision.revisionId}`) |"
+                )
+        sections.append(ggLines)
     sections.append(_formatIntegrityAndNotes(history, declaredParents=declaredParents))
     return "\n\n".join("\n".join(section) for section in sections) + "\n"
 

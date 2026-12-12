@@ -25,8 +25,10 @@ from openplasmid.operations.gel import GelMarker, GelSettings
 from openplasmid.operations.gibson import GibsonDesignResult
 from openplasmid.operations.gibson_reference import recordedGibsonJunctions, referenceFeatureLocation
 from openplasmid.operations.gibson_stoichiometry import GibsonReactionMix
+from openplasmid.operations.golden_gate import GoldenGateDesignResult
+from openplasmid.operations.golden_gate_stoichiometry import GoldenGateReactionMix
 from openplasmid.operations.history import (
-    GibsonPedigree, HistoryNode, RecordedHistory, formatAssemblyRoleLabel, formatFivePrimeStatus,
+    GibsonPedigree, GoldenGatePedigree, HistoryNode, RecordedHistory, formatAssemblyRoleLabel, formatFivePrimeStatus,
     formatFragmentEndText, isLinearAssemblyNode, sequenceUnit,
 )
 from openplasmid.operations.pcr import PcrRun, bindingMismatchPositions, effectiveRunPrimerSpecs
@@ -38,7 +40,8 @@ from openplasmid.operations.restriction import DAM_METHYLATED_GATC_MODEL, Restri
 from openplasmid.operations.restriction_requirements import isDamBlockedSite
 from openplasmid.rendering.experiment_figures import (
     ampliconSvg, assemblyGelSvg, assemblyMapSvg, assemblySchematicSvg, constructMapSvg, digestGelSvg, digestMapSvg,
-    genealogySvgs, gibsonDesignGelSvg, gibsonDesignMapSvg, gibsonSchematicSvg, historySnapshotMapSvg,
+    genealogySvgs, gibsonDesignGelSvg, gibsonDesignMapSvg, gibsonSchematicSvg,
+    goldenGateDesignGelSvg, goldenGateDesignMapSvg, historySnapshotMapSvg,
     illustrationAttributionSvg, pcrGelSvg, pcrTemplateSvg,
     reportedParentSvgs,
 )
@@ -1006,6 +1009,169 @@ def buildGibsonDesignReport(
     return ExperimentReport("Gibson / HiFi assembly", product.name, subtitle, tuple(blocks))
 
 
+def buildGoldenGateDesignReport(
+    result: GoldenGateDesignResult,
+    stoichiometry: GoldenGateReactionMix | None = None,
+    *,
+    marker: GelMarker | None = None,
+    gelSettings: GelSettings | None = None,
+) -> ExperimentReport:
+    """Build a complete US Letter bench protocol for a designed Golden Gate / Type IIS assembly."""
+    if result.productRevision is None:
+        raise ValueError("A Golden Gate bench report requires an assembled construct.")
+    product = result.productRevision
+    mix = stoichiometry if stoichiometry is not None else result.stoichiometry
+    fidelity = result.fidelityReport
+    if fidelity.overallFidelity is not None:
+        fidelityText = f"{fidelity.overallFidelity * 100.0:.1f}%"
+        if fidelity.isProxy and fidelity.proxyDisclosure:
+            fidelityText = f"{fidelityText} ({fidelity.proxyDisclosure})"
+    else:
+        fidelityText = fidelity.statusMessage
+
+    protocolLabel = "One-pot cycling" if result.settings.protocolMode == "one_pot" else "Two-step digest + heat-kill"
+    summaryFields = (
+        ("Construct", product.name),
+        ("Length / Topology", f"{_length(product)} · {_topology(product)}"),
+        ("Type IIS Enzyme", f"{result.enzyme.displayName} ({result.enzyme.recognitionMotif}, {result.enzyme.overhangLength}-bp 5')"),
+        ("Protocol Mode", protocolLabel),
+        ("Grammar Preset", result.settings.grammarPreset),
+        ("5' Protective Cap", f"{result.settings.flankCapBp} bp"),
+        (fidelity.metricLabel, fidelityText),
+        ("Assembly Status", f"Computational checks passed ({protocolLabel.lower()}; experimental verification not recorded)" if result.ready else "Blocked (see errors)"),
+    )
+    blocks: list[ReportBlock] = [
+        ReportCard("Golden Gate / Type IIS assembly summary", summaryFields),
+        ReportFigure(
+            "Assembled Golden Gate construct map",
+            goldenGateDesignMapSvg(result),
+            maxHeight=340,
+        ),
+    ]
+
+    if result.blockingErrors:
+        blocks.append(ReportText(
+            "Blocking equilibrium / design hazards",
+            "\n".join(f"• {err}" for err in result.blockingErrors),
+        ))
+
+    if result.preparedParts:
+        partRows = []
+        for idx, part in enumerate(result.preparedParts):
+            wasteText = (
+                ", ".join(f"{bp:,} bp" for bp in part.wasteStufferLengthsBp)
+                if part.wasteStufferLengthsBp
+                else "—"
+            )
+            partRows.append((
+                f"{idx + 1}. {part.label}",
+                "Backbone" if part.role == "backbone" else "Insert",
+                part.mode,
+                f"{part.leftOverhang or '—'} / {part.rightOverhang or '—'}",
+                f"{part.payloadLengthBp:,} bp",
+                wasteText,
+            ))
+        blocks.append(ReportTable(
+            "Prepared parts & excised stuffer/cap fragments",
+            ("Slot / Part", "Role", "Mode", "5' Overhangs (L / R)", "Retained", "Excised stuffer/stubs"),
+            tuple(partRows),
+            (1.6, 0.85, 1.35, 1.1, 0.85, 1.25),
+        ))
+
+    if result.junctions:
+        jRows = []
+        for j in result.junctions:
+            jRows.append((
+                f"J{j.junctionIndex}: {j.leftPartLabel} → {j.rightPartLabel}",
+                j.overhang5to3,
+                j.fidelityStatusLabel,
+                j.frameDisplayLabel,
+                j.nickStatus.replace("_", " "),
+            ))
+        blocks.append(ReportTable(
+            "Junction overhangs, Pryor 2020 fidelity & reading frames",
+            ("Junction", "5' Overhang", "Pryor F(o)", "Reading frame", "Ligation nick state"),
+            tuple(jRows),
+            (2.0, 0.85, 1.0, 1.15, 1.2),
+        ))
+
+    allOrders = (*result.orderItems, *result.sangerPrimers)
+    if allOrders:
+        orderRows = []
+        for item in allOrders:
+            tmText = f"{item.coreTmC:.1f} / {item.recommendedTaC:.1f} °C" if (item.coreTmC and item.recommendedTaC) else (
+                f"{item.coreTmC:.1f} °C" if item.coreTmC else "—"
+            )
+            seqDisplay = f"/5Phos/{item.sequence}" if item.fivePrimePhosphorylated else item.sequence
+            orderRows.append((
+                item.name,
+                item.partLabel,
+                f"{item.lengthNt} nt",
+                tmText,
+                "5'-Phos" if item.fivePrimePhosphorylated else item.purification,
+                seqDisplay,
+            ))
+        blocks.append(ReportTable(
+            "Primers, oligo duplexes, gene blocks & Sanger primers",
+            ("Name", "Part", "Length", "Tm / Ta", "Mod / Purif", "Sequence (5'→3')"),
+            tuple(orderRows),
+            (1.2, 1.1, 0.65, 1.0, 0.95, 2.3),
+            monoColumns=(5,),
+        ))
+
+    if mix is not None:
+        mixRows = [
+            (
+                row.label,
+                f"{row.lengthBp:,} bp",
+                f"{row.molarRatio:g}:1",
+                f"{row.targetPmol:.3f} pmol ({row.targetMassNg:.1f} ng)",
+                row.stockDisplay,
+                f"{row.volumeUl:.2f} µL",
+            )
+            for row in mix.rows
+        ]
+        mixRows.append(("10X T4 DNA Ligase Buffer", "—", "—", "1X final", "10X", f"{mix.bufferVolumeUl:.2f} µL"))
+        mixRows.append((f"{mix.enzymeName} / T4 Ligase", "—", "—", "Reaction mix", "Master", f"{mix.enzymeVolumeUl:.2f} µL"))
+        if mix.activatorVolumeUl > 0:
+            mixRows.append(("PaqCI Activator", "—", "—", "Equimolar to PaqCI", "20 µM", f"{mix.activatorVolumeUl:.2f} µL"))
+        mixRows.append(("Nuclease-free H2O", "Top-up", "—", "—", "—", f"{max(0.0, mix.waterVolumeUl):.2f} µL"))
+        blocks.append(ReportTable(
+            f"Golden Gate reaction mix ({mix.reactionVolumeUl:.0f} µL total · vector {mix.vectorMassNg:.0f} ng / {mix.vectorFmol:.1f} fmol)",
+            ("Component", "Size", "Ratio", "Target", "Stock", "Volume"),
+            tuple(mixRows),
+            (1.75, 0.85, 0.65, 1.35, 0.95, 0.8),
+        ))
+        schedRows = [
+            (step.phase, str(step.cycles), f"{step.temperatureC:.0f} °C", step.durationText, step.notes)
+            for step in mix.protocol.steps
+        ]
+        blocks.append(ReportTable(
+            f"Thermocycling protocol: {mix.protocol.summary}",
+            ("Step / Phase", "Cycles", "Temp", "Duration", "Notes"),
+            tuple(schedRows),
+            (1.4, 0.6, 0.65, 0.85, 2.5),
+        ))
+
+    activeMarker = _marker(marker)
+    blocks.append(ReportFigure(
+        "Simulated verification agarose gel",
+        goldenGateDesignGelSvg(result, activeMarker, gelSettings or GelSettings()),
+        caption="Expected assembled construct band and top diagnostic restriction digests.",
+        maxHeight=260,
+    ))
+
+    combinedNotes = tuple(dict.fromkeys((*result.notes, *result.warnings)))
+    if combinedNotes:
+        blocks.append(ReportText(
+            "Protocol notes & QC advisories",
+            "\n".join(f"• {note}" for note in combinedNotes),
+        ))
+
+    subtitle = f"{_length(product)} · {_topology(product)} · {len(result.preparedParts)} parts · {result.enzyme.displayName}"
+    return ExperimentReport("Golden Gate assembly", product.name, subtitle, tuple(blocks))
+
+
 def _historyNodeBlocks(node: HistoryNode, index: int, focal: bool) -> tuple[ReportBlock, ...]:
     revision = node.revision
     operation = _OPERATIONS.get(node.operation, "Source" if node.status == "source" else "Sequence")
@@ -1081,12 +1247,15 @@ def buildHistoryReport(
     attribution: IllustrationAttribution | None = None, parents: tuple[DeclaredParent, ...] = (),
     parentRevisions: tuple[SequenceRevision, ...] = (),
     gibsonPedigree: GibsonPedigree | None = None,
+    goldenGatePedigree: GoldenGatePedigree | None = None,
 ) -> ExperimentReport:
     """Snapshot ancestor-first recorded history, or attributed and reported relationships."""
     if history is not None and history.rootRevisionId != revision.revisionId:
         raise ValueError("The recorded history belongs to a different focal revision.")
     if gibsonPedigree is None:
         gibsonPedigree = history.gibsonPedigree if history is not None else ()
+    if goldenGatePedigree is None:
+        goldenGatePedigree = history.goldenGatePedigree if history is not None else ()
     if attribution is None:
         attribution = revision.illustrationAttribution
     nodes = history.nodes if history is not None else ()
@@ -1100,6 +1269,12 @@ def buildHistoryReport(
         status = "Reported parents"
     elif gibsonPedigree:
         status = "Self-reported Gibson / HiFi parentage"
+    elif goldenGatePedigree:
+        status = (
+            "Designed / In-silico Golden Gate assembly"
+            if any(entry.evidenceTier == "Designed / In-silico" for entry in goldenGatePedigree)
+            else "User-reported Golden Gate parentage"
+        )
     elif attribution is not None:
         status = "GenBank source attribution"
     else:
@@ -1176,5 +1351,33 @@ def buildHistoryReport(
             ("Assembled revision", "Declared role", "Declared parent revision"),
             tuple(pedigreeRows), (2.5, 1.15, 2.5),
         ))
+    if goldenGatePedigree:
+        ggRows = []
+        for entry in goldenGatePedigree:
+            childLabel = f"{entry.product.name}\n{entry.product.revisionId}"
+            if not entry.parents:
+                ggRows.append((childLabel, entry.evidenceTier, entry.enzymeName or _MISSING, _MISSING, "Synthetic / oligo duplexes only"))
+                continue
+            for p in entry.parents:
+                roleText = "Backbone" if p.partRole == "backbone" else f"Insert (slot {p.slotOrdinal})"
+                ggRows.append((
+                    childLabel,
+                    entry.evidenceTier,
+                    entry.enzymeName or _MISSING,
+                    roleText,
+                    f"{p.revision.name}\n{p.revision.revisionId}",
+                ))
+        blocks.append(ReportTable(
+            "Golden Gate parentage",
+            ("Assembled revision", "Evidence tier", "Enzyme", "Slot role", "Parent revision"),
+            tuple(ggRows), (2.0, 1.2, 0.85, 1.0, 2.0),
+        ))
+        ggNotes = [
+            f"{entry.product.name}: {msg}"
+            for entry in goldenGatePedigree
+            for msg in entry.discrepancies
+        ]
+        if ggNotes:
+            _notes(blocks, "Golden Gate lineage discrepancies", ggNotes)
     subtitle = f"{_length(revision)} · {_topology(revision)} · {status}"
     return ExperimentReport("Construct genealogy", revision.name, subtitle, tuple(blocks))

@@ -293,6 +293,28 @@ def _buildHistoryReportDocument(
             }
             for child, parents in history.gibsonPedigree
         ]
+    if history.goldenGatePedigree:
+        document["golden_gate_records"] = [
+            {
+                "construct": _describeRevision(entry.product),
+                "evidence_tier": entry.evidenceTier,
+                "has_saved_design": entry.hasSavedDesign,
+                "snapshot_version": entry.snapshotVersion,
+                "enzyme_name": entry.enzymeName,
+                "protocol_mode": entry.protocolMode,
+                "grammar_preset": entry.grammarPreset,
+                "lineage_discrepancies": list(entry.discrepancies),
+                "parents": [
+                    {
+                        "slot_ordinal": parent.slotOrdinal,
+                        "role": parent.partRole,
+                        **_describeRevision(parent.revision),
+                    }
+                    for parent in entry.parents
+                ],
+            }
+            for entry in history.goldenGatePedigree
+        ]
     return document
 
 
@@ -359,6 +381,7 @@ def exportVerifiedHistoryArtifact(
     automatic = {node.revision.revisionId: node.revision for node in history.nodes}
     originals = {revision.sourcePath for revision in automatic.values() if revision.sourcePath}
     originals.update(revision.sourcePath for revision in history.gibsonSnapshots().values() if revision.sourcePath)
+    originals.update(revision.sourcePath for revision in history.goldenGateSnapshots().values() if revision.sourcePath)
     storedSnapshots = {
         node.revision.revisionId: node.revision for node in history.nodes
         if node.isPersisted and node.canOpenSnapshot

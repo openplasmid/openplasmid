@@ -13,6 +13,7 @@ from Bio.Data.IUPACData import ambiguous_dna_letters, ambiguous_rna_letters
 from Bio.Seq import Seq
 from Bio.SeqRecord import SeqRecord
 
+from openplasmid.domain.features import SNAPGENE_DIRECTION
 from openplasmid.domain.provenance import SourceArtifact
 from openplasmid.domain.sequence import MoleculeType, SequenceRevision
 from openplasmid.io.abif import readAbifBytes
@@ -40,6 +41,7 @@ from openplasmid.io.genbank import (
     validateStagedGenbank, writeGenbankRecord,
 )
 from openplasmid.io.snapgene import (
+    expectedSnapgeneFeatureDirections,
     expectedSnapgeneFeatureSpans,
     missingLiteralAngleBracketTokens,
     readSnapgene as readSnapgene,
@@ -472,6 +474,12 @@ def _sequenceOnlyWarnings(
         "publication references, record cross-references, complete primer records, "
         "physical ends and project history."
     ]
+    if revision.methylation is not None and (
+        revision.methylation.dam is not None
+        or revision.methylation.dcm is not None
+        or revision.methylation.cpg is not None
+    ):
+        warnings.append(f"{label} omits DNA methylation metadata (Dam, Dcm, CpG).")
     if formatName == "text":
         warnings.append("Plain text omits the record name and header.")
         return warnings
@@ -525,6 +533,18 @@ def _validateStagedExport(
         ]
         if len(reopened.features) != len(expectedFeatures) or actualFeatures != expectedFeatures:
             raise ValueError("Staged SnapGene export changed feature count or coordinates.")
+        expectedDirs = expectedSnapgeneFeatureDirections(revision)
+        actualDirs = [
+            (
+                feature.strand,
+                next(iter(feature.qualifierValues(SNAPGENE_DIRECTION)), ""),
+            )
+            for feature in reopened.features
+        ]
+        if actualDirs != expectedDirs:
+            raise ValueError("Staged SnapGene export changed feature directionality.")
+        if reopened.methylation != revision.methylation and not any("methylation" in w.lower() for w in warnings):
+            raise ValueError("Staged SnapGene export changed DNA methylation metadata without disclosure.")
         if missingLiteralAngleBracketTokens(revision.description, reopened.description):
             raise ValueError("Staged SnapGene export changed literal angle-bracket description text.")
     else:

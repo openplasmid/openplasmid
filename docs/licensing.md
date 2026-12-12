@@ -39,4 +39,4 @@ To protect researchers from impersonation, modified installers, and false associ
 
 ## Third-Party Software & Data Notices
 
-Dynamically linked Qt 6 / PySide6 / Shiboken6 libraries in compiled desktop builds are distributed under **LGPLv3**, Kalign 4 (`kalign-python` / `kalign.exe`) is distributed under **Apache-2.0**, and the open scientific catalogues (`2026-12-05.2` restriction enzymes, DNA ladders, feature fingerprints, and example plasmids) retain their respective **MIT**, **CC BY 4.0**, and **CC0 1.0** attributions as documented in [DATA-NOTICES.md](installation/DATA-NOTICES.md).
+Dynamically linked Qt 6 / PySide6 / Shiboken6 libraries in compiled desktop builds are distributed under **LGPLv3**, Kalign 4 (`kalign-python` / `kalign.exe`) is distributed under **Apache-2.0**, and the open scientific catalogues (`2026-12-05.2` restriction enzymes, 370-part plasmid feature library, Pryor et al. (2020) Golden Gate ligase fidelity matrices, DNA ladders, feature fingerprints, and example plasmids) retain their respective **MIT**, **CC BY 4.0**, and **CC0 1.0** attributions as documented in [DATA-NOTICES.md](installation/DATA-NOTICES.md).

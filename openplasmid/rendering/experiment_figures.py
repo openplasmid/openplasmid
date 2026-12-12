@@ -7,16 +7,18 @@ from math import cos, sin, tau
 import re
 
 from openplasmid.domain.coordinates import SelectionSegment, SequenceSelection
+from openplasmid.domain.geometry import FragmentSpan
 from openplasmid.domain.map_features import LANDMARK_TYPES, isWholeRecordSource
 from openplasmid.domain.primers import PrimerBinding
 from openplasmid.domain.provenance import DeclaredParent, IllustrationAttribution
 from openplasmid.domain.sequence import SequenceRevision
 from openplasmid.operations.assembly import AssemblyRun
 from openplasmid.operations.gel import (
-    GelMarker, GelSettings, GelState, digestLane, linearizedPreviewLane, pcrLane, untreatedLane,
+    GelMarker, GelProduct, GelSettings, GelState, digestLane, linearizedPreviewLane, pcrLane, untreatedLane,
 )
 from openplasmid.operations.gibson import GibsonDesignResult
 from openplasmid.operations.gibson_reference import recordedGibsonJunctions, referenceFeatureLocation
+from openplasmid.operations.golden_gate import GoldenGateDesignResult
 from openplasmid.operations.history import (
     HistoryNode, RecordedHistory, formatAssemblyRoleLabel, formatFragmentEndText, isLinearAssemblyNode, sequenceUnit,
 )
@@ -496,6 +498,35 @@ def gibsonDesignMapSvg(result: GibsonDesignResult) -> str:
     return _contributionMap(result.product, tuple(parts), compact=not result.product.features)
 
 
+def goldenGateDesignMapSvg(result: GoldenGateDesignResult) -> str:
+    """Show the assembled Golden Gate construct with part contributions and scarless/fusion seams."""
+    if result.productRevision is None:
+        raise ValueError("A Golden Gate construct map requires an assembled product.")
+    product = result.productRevision
+    parts = []
+    cursor = 0
+    totalLen = len(product)
+    insertCount = sum(1 for item in result.preparedParts if item.role == "insert")
+    isLinear = product.topology == "linear"
+    for index, item in enumerate(result.preparedParts):
+        partLen = min(max(0, item.payloadLengthBp), max(0, totalLen - cursor))
+        if partLen > 0:
+            role = formatAssemblyRoleLabel(
+                item.role, index, isLinear=isLinear, insertCount=insertCount,
+            )
+            parts.append(_spanKey(
+                f"P{index + 1}", f"{role} · {item.label}", "part",
+                colors.PART_PROVENANCE_COLORS[index % len(colors.PART_PROVENANCE_COLORS)],
+                ((cursor, cursor + partLen),),
+            ))
+            cursor += max(0, item.payloadLengthBp - len(item.rightOverhang)) if len(result.preparedParts) > 1 else partLen
+            if cursor >= totalLen:
+                break
+    if not parts:
+        return constructMapSvg(product, compact=True)
+    return _contributionMap(product, tuple(parts), compact=not product.features)
+
+
 def historySnapshotMapSvg(node: HistoryNode) -> str:
     """Add the recorded contributions available for the historical snapshot."""
     revision = node.revision
@@ -960,6 +991,44 @@ def gibsonDesignGelSvg(result: GibsonDesignResult, marker: GelMarker, settings: 
         ))
     productLayout = layout.lanes[-1]
     columns.append(_GelColumn("Assembled construct", productLayout.bands, _gelNotes(productLayout.placements)))
+    return _gelSvg(layout, tuple(columns), circularReference=circular)
+
+
+def goldenGateDesignGelSvg(result: GoldenGateDesignResult, marker: GelMarker, settings: GelSettings) -> str:
+    """Render a simulated agarose verification gel for assembled Golden Gate product and top diagnostic digests."""
+    if result.productRevision is None:
+        raise ValueError("A Golden Gate verification gel requires an assembled product.")
+    product = result.productRevision
+    circular = product.topology == "circular"
+    productLane = (
+        linearizedPreviewLane(product)
+        if circular
+        else untreatedLane(product, laneId="gg-product")
+    )
+    layout = buildGelLayout(GelState(marker, settings, (productLane,)))
+    columns = [
+        _GelColumn("Assembled product", layout.lanes[0].bands, _gelNotes(layout.lanes[0].placements)),
+    ]
+    markerRange = marker.rangeBp
+    prodLen = max(1, len(product))
+    for diag in result.diagnosticDigests[:2]:
+        counts = Counter(bp for bp in diag.constructBandsBp if bp > 0)
+        bands = []
+        offScale = []
+        for bp, count in sorted(counts.items(), reverse=True):
+            pos = settings.position(bp)
+            if pos is None:
+                offScale.extend([bp] * count)
+                continue
+            prods = (GelProduct(bp, "linear", (FragmentSpan(0, min(bp, prodLen)),)),) * count
+            outsideMarker = markerRange is not None and not (markerRange[0] <= bp <= markerRange[1])
+            bands.append(GelBand(bp, pos, products=prods, outsideMarkerRange=outsideMarker))
+        notes: list[str] = []
+        if offScale:
+            notes.append(f"Outside display range (bp) · {_sizes(offScale)}")
+        if diag.summary:
+            notes.append(diag.summary)
+        columns.append(_GelColumn(diag.recipeLabel[:18], tuple(bands), tuple(notes)))
     return _gelSvg(layout, tuple(columns), circularReference=circular)
 
 

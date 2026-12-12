@@ -59,7 +59,9 @@ jobs:
           from openplasmid.application.session import DocumentSession
           from openplasmid.io.formats import readSequence
           from openplasmid.operations.orfs import scanOrfs
+          from openplasmid.operations.ligase_fidelity import LigaseFidelityCatalogue
           from openplasmid.operations.pcr import simulatePcr
+          from openplasmid.operations.plasmid_annotation import loadPlasmidFeatureLibrary
           from openplasmid.operations.primer_design import designPcrPrimers
           from openplasmid.operations.restriction import digestRestriction
           from openplasmid.rendering.maps import plasmidMapSvg
@@ -86,6 +88,9 @@ jobs:
 
           with FeatureCatalogue(Path("databases/features/features.sqlite3")) as features:
               assert len(list(features)) == 8
+          assert len(loadPlasmidFeatureLibrary(Path("databases/plasmid_features/plasmid_features.sqlite3"))) == 370
+          with LigaseFidelityCatalogue(Path("databases/ligase_fidelity/ligase_fidelity.sqlite3")) as fidelity:
+              assert len(fidelity.conditions()) == 4
 
           with TemporaryDirectory() as tmp:
               projectDir = Path(tmp) / "smoke_project"
@@ -108,7 +113,7 @@ jobs:
           "$WHEEL_VENV/bin/python" -m pip install --upgrade pip
           "$WHEEL_VENV/bin/python" -m pip install dist/openplasmid-*.whl
           "$WHEEL_VENV/bin/python" -m pip check
-          "$WHEEL_VENV/bin/python" -c "import openplasmid, openplasmid.operations.restriction, openplasmid.operations.pcr, openplasmid.rendering.maps; print(openplasmid.__version__)"
+          "$WHEEL_VENV/bin/python" -c "import openplasmid, openplasmid.operations.restriction, openplasmid.operations.pcr, openplasmid.operations.golden_gate, openplasmid.operations.ligase_fidelity, openplasmid.operations.plasmid_annotation, openplasmid.rendering.maps; print(openplasmid.__version__)"
 
   verify-windows:
     name: Windows runtime & storage checks

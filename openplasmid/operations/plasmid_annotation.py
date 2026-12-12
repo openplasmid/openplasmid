@@ -19,15 +19,20 @@ from uuid import uuid4
 
 from Bio import SeqIO
 from Bio.Align import PairwiseAligner
-from Bio.SeqFeature import CompoundLocation, SeqFeature, SimpleLocation
+from Bio.SeqFeature import CompoundLocation, SeqFeature, SimpleLocation, UnknownPosition
 
 from openplasmid.data import DATABASE_DIRECTORY
 from openplasmid.domain.features import (
     ANNOTATION_CURATION_QUALIFIER,
     OFFLINE_MOTIF_CURATION,
+    ORF_PREDICTION_CURATION,
 )
 from openplasmid.domain.primers import SavedPrimerPair
-from openplasmid.domain.sequence import SequenceRevision
+from openplasmid.domain.sequence import (
+    ANNOTATION_TRAVERSAL_QUALIFIER,
+    VALIDATED_ANNOTATION_TRAVERSAL,
+    SequenceRevision,
+)
 from openplasmid.io.atomic_io import MAX_FILE_BYTES
 from openplasmid.operations.alignment import runCancellableCommand
 from openplasmid.operations.annotation_support import (
@@ -41,6 +46,7 @@ from openplasmid.operations.annotation_support import (
 from openplasmid.operations.conversion import reverseComplementBases
 from openplasmid.operations.offline_motifs import scanOfflineMotifs
 from openplasmid.operations.orfs import OrfOptions, scanOrfs
+from openplasmid.storage.sqlite_uri import checkSqliteSidecars, sqliteFileUri
 
 
 DEFAULT_PLASMID_FEATURE_LIBRARY = DATABASE_DIRECTORY / "plasmid_features" / "plasmid_features.sqlite3"
@@ -133,41 +139,63 @@ def _sampleProbes(seq: str, k: int = _HOMOLOG_KMER_SIZE, maxProbes: int = _MAX_S
 
 def loadPlasmidFeatureLibrary(path: Path = DEFAULT_PLASMID_FEATURE_LIBRARY) -> tuple[PlasmidFeatureEntry, ...]:
     """Read curated permissive plasmid features from SQLite."""
-    resolved = Path(path)
-    if not resolved.is_file():
+    sourcePath = Path(path).resolve()
+    if not sourcePath.exists():
         return ()
-    rawUri = resolved.resolve().as_uri()
-    if rawUri.startswith("file://") and not rawUri.startswith("file:///"):
-        rawUri = "file:////" + rawUri.removeprefix("file://")
-    uri = f"{rawUri}?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True)) as conn:
-        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(plasmid_features)").fetchall()}
-        hasExpanded = {"family", "match_mode", "min_identity"}.issubset(cols)
-        if hasExpanded:
+    if not sourcePath.is_file():
+        raise ValueError("The plasmid feature library path must identify a file.")
+    if sourcePath.stat().st_size > MAX_FILE_BYTES:
+        raise ValueError(f"The plasmid feature library exceeds the {MAX_FILE_BYTES // (1024 * 1024)} MiB file limit.")
+    checkSqliteSidecars(sourcePath)
+    try:
+        with closing(sqlite3.connect(sqliteFileUri(sourcePath, "ro"), uri=True)) as conn:
+            conn.execute("PRAGMA trusted_schema = OFF")
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("BEGIN")
+            userVersion = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if userVersion not in (0, 1):
+                raise ValueError(f"Unsupported plasmid feature library schema version {userVersion}.")
+            for objType, objName, rootpage in conn.execute("SELECT type, name, rootpage FROM sqlite_master"):
+                if objType in ("table", "index") and not (
+                    objType == "table" and (rootpage is None or rootpage == 0)
+                ):
+                    continue
+                raise ValueError(f"Unsupported plasmid feature library schema object ({objType} {objName!r}).")
+            pageCount = int(conn.execute("PRAGMA page_count").fetchone()[0])
+            pageSize = int(conn.execute("PRAGMA page_size").fetchone()[0])
+            if pageCount * pageSize > MAX_FILE_BYTES:
+                raise ValueError(
+                    f"The plasmid feature library exceeds the {MAX_FILE_BYTES // (1024 * 1024)} MiB database limit."
+                )
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(plasmid_features)").fetchall()}
+            hasExpanded = {"family", "match_mode", "min_identity"}.issubset(cols)
+            if hasExpanded:
+                rows = conn.execute(
+                    "SELECT feature_key, name, feature_type, category, sequence, license, source_attribution, "
+                    "family, match_mode, min_identity "
+                    "FROM plasmid_features ORDER BY length_bp DESC, feature_key"
+                ).fetchall()
+                return tuple(
+                    PlasmidFeatureEntry(
+                        featureKey=str(r[0]),
+                        name=str(r[1]),
+                        featureType=str(r[2]),
+                        category=str(r[3]),
+                        sequence=str(r[4]).upper(),
+                        license=str(r[5]),
+                        sourceAttribution=str(r[6]),
+                        family=str(r[7] or ""),
+                        matchMode=str(r[8] or "homolog"),
+                        minIdentity=float(r[9]) if r[9] is not None else 0.90,
+                    )
+                    for r in rows
+                )
             rows = conn.execute(
-                "SELECT feature_key, name, feature_type, category, sequence, license, source_attribution, "
-                "family, match_mode, min_identity "
+                "SELECT feature_key, name, feature_type, category, sequence, license, source_attribution "
                 "FROM plasmid_features ORDER BY length_bp DESC, feature_key"
             ).fetchall()
-            return tuple(
-                PlasmidFeatureEntry(
-                    featureKey=str(r[0]),
-                    name=str(r[1]),
-                    featureType=str(r[2]),
-                    category=str(r[3]),
-                    sequence=str(r[4]).upper(),
-                    license=str(r[5]),
-                    sourceAttribution=str(r[6]),
-                    family=str(r[7] or ""),
-                    matchMode=str(r[8] or "homolog"),
-                    minIdentity=float(r[9]) if r[9] is not None else 0.90,
-                )
-                for r in rows
-            )
-        rows = conn.execute(
-            "SELECT feature_key, name, feature_type, category, sequence, license, source_attribution "
-            "FROM plasmid_features ORDER BY length_bp DESC, feature_key"
-        ).fetchall()
+    except (sqlite3.Error, ValueError) as error:
+        raise ValueError(f"Invalid plasmid feature library: {error}") from error
     return tuple(
         PlasmidFeatureEntry(
             featureKey=str(r[0]),
@@ -724,6 +752,24 @@ def _normalizePartsSpan(parts: Sequence[tuple[int, int]], origLen: int) -> tuple
     return min(s for s, _ in parts), max(e for _, e in parts), False
 
 
+def _exactLocationKey(
+    featureType: str,
+    location,
+) -> tuple[str, tuple[tuple[int, int], ...], int | None] | None:
+    """Return a hashable exact coordinate key for deduplication, or None for unresolved bounds."""
+    if location is None:
+        return None
+    coords: list[tuple[int, int]] = []
+    for part in location.parts:
+        if isinstance(part.start, UnknownPosition) or isinstance(part.end, UnknownPosition):
+            return None
+        try:
+            coords.append((int(part.start), int(part.end)))
+        except TypeError:
+            return None
+    return (featureType, tuple(coords), location.strand)
+
+
 def _tryPlannotateCli(
     revision: SequenceRevision,
     timeoutSeconds: float = 120.0,
@@ -786,8 +832,55 @@ def _tryPlannotateCli(
             rec.name = revision.name
             rec.id = revision.recordId
             rec.annotations["topology"] = revision.topology or "circular"
-            rec.annotations["molecule_type"] = "DNA"
-            return SequenceRevision.fromSeqRecord(rec, moleculeType="DNA")
+            if revision.moleculeDeclaration is None:
+                rec.annotations.pop("molecule_type", None)
+            else:
+                rec.annotations["molecule_type"] = revision.moleculeDeclaration
+            if revision.duplexGeometry is not None:
+                filteredFeatures = []
+                for feat in rec.features:
+                    loc = feat.location
+                    if loc is None:
+                        filteredFeatures.append(feat)
+                        continue
+                    parts = []
+                    validBounds = True
+                    for part in loc.parts:
+                        if isinstance(part.start, UnknownPosition) or isinstance(part.end, UnknownPosition):
+                            validBounds = False
+                            break
+                        try:
+                            parts.append((int(part.start), int(part.end)))
+                        except TypeError:
+                            validBounds = False
+                            break
+                    if not validBounds or loc.strand not in (1, -1) or revision.containsStrandParts(tuple(parts), loc.strand):
+                        filteredFeatures.append(feat)
+                rec.features = filteredFeatures
+            existingRec = revision.toSeqRecord(preserveTraversalEvidence=True, resolveSnapgeneDirection=True)
+            if existingRec.features:
+                extKeys = {
+                    k for f in rec.features
+                    if (k := _exactLocationKey(f.type, f.location)) is not None
+                }
+                preserved = [
+                    f for f in existingRec.features
+                    if (k := _exactLocationKey(f.type, f.location)) is None or k not in extKeys
+                ]
+                if preserved:
+                    rec.features = [*preserved, *rec.features]
+            if isCanceled is not None and isCanceled():
+                raise InterruptedError("Plasmid annotation canceled.")
+            return SequenceRevision.fromSeqRecord(
+                rec,
+                moleculeType="DNA",
+                sourceArtifactId=revision.sourceArtifactId,
+                sourceOrdinal=revision.sourceOrdinal,
+                sourcePath=revision.sourcePath,
+                sourceFormat=revision.sourceFormat,
+                duplexGeometry=revision.duplexGeometry,
+                methylation=revision.methylation,
+            )
     except InterruptedError:
         raise
     except subprocess.TimeoutExpired:
@@ -921,89 +1014,93 @@ def annotatePlasmid(
 
     acceptedHits = _deduplicateLibraryHits(rawLibraryHits, origLen)
 
+    if canceled():
+        raise InterruptedError("Plasmid annotation canceled.")
     precomputedOrfs: tuple = ()
-    if not canceled():
-        try:
-            precomputedOrfs = scanOrfs(
-                revision,
-                options=OrfOptions(minimumAa=20, includeNoStop=True),
-                isCanceled=canceled,
-            ).candidates
-        except (ValueError, RuntimeError) as error:
-            logging.getLogger("openplasmid").warning("ORF scan skipped during plasmid annotation: %s", error)
-            warnings.append(f"ORF scan skipped: {error}")
+    try:
+        precomputedOrfs = scanOrfs(
+            revision,
+            options=OrfOptions(minimumAa=20, includeNoStop=True),
+            isCanceled=canceled,
+        ).candidates
+    except (ValueError, RuntimeError) as error:
+        logging.getLogger("openplasmid").warning("ORF scan skipped during plasmid annotation: %s", error)
+        warnings.append(f"ORF scan skipped: {error}")
 
     # Supplement with offline motif scanner (epitope tags, recombination sites, saved primers).
-    if not canceled():
-        useDefaultLib = Path(libraryPath).resolve() == DEFAULT_PLASMID_FEATURE_LIBRARY.resolve()
-        try:
-            motifHits = scanOfflineMotifs(
-                revision,
-                savedPrimerPairs=tuple(savedPrimers),
-                includeDnaMotifs=not useDefaultLib,
-                precomputedOrfs=precomputedOrfs,
-                isCanceled=canceled,
-            ).hits
-        except (ValueError, RuntimeError) as error:
-            logging.getLogger("openplasmid").warning("Offline motif scan skipped during plasmid annotation: %s", error)
-            warnings.append(f"Offline motif scan skipped: {error}")
-            motifHits = ()
-        for mHit in motifHits:
-            if not mHit.parts:
-                continue
-            mStart, mEnd, mWrap = _normalizePartsSpan(mHit.parts, origLen)
-            mStrand = mHit.strand if mHit.strand in (1, -1) else 1
-            if isSingleStrand and mStrand == -1:
-                continue
-            mParts = tuple(mHit.parts) if len(mHit.parts) > 2 or (len(mHit.parts) == 2 and not mWrap) else ()
-            if mHit.category == "peptide_tag" or mHit.featureType == "sig_peptide":
-                overlapsExisting = any(
-                    (
-                        ex.category == "peptide_tag"
-                        or ex.featureType == "sig_peptide"
-                        or (ex.category == "tag" and _hitSpanLength(ex, origLen) < 150)
-                    )
-                    and _overlapsSignificantly(
-                        ex.start, ex.end, ex.wrapsOrigin, mStart, mEnd, mWrap, origLen,
-                        aParts=ex.parts, bParts=tuple(mHit.parts), threshold=0.60,
-                    )
-                    for ex in acceptedHits
+    if canceled():
+        raise InterruptedError("Plasmid annotation canceled.")
+    useDefaultLib = Path(libraryPath).resolve() == DEFAULT_PLASMID_FEATURE_LIBRARY.resolve()
+    try:
+        motifHits = scanOfflineMotifs(
+            revision,
+            savedPrimerPairs=tuple(savedPrimers),
+            includeDnaMotifs=not useDefaultLib,
+            precomputedOrfs=precomputedOrfs,
+            isCanceled=canceled,
+        ).hits
+    except (ValueError, RuntimeError) as error:
+        logging.getLogger("openplasmid").warning("Offline motif scan skipped during plasmid annotation: %s", error)
+        warnings.append(f"Offline motif scan skipped: {error}")
+        motifHits = ()
+    for mHit in motifHits:
+        if not mHit.parts:
+            continue
+        mStart, mEnd, mWrap = _normalizePartsSpan(mHit.parts, origLen)
+        mStrand = mHit.strand if mHit.strand in (1, -1) else 1
+        if isSingleStrand and mStrand == -1:
+            continue
+        mParts = tuple(mHit.parts) if len(mHit.parts) > 2 or (len(mHit.parts) == 2 and not mWrap) else ()
+        if mHit.category == "peptide_tag" or mHit.featureType == "sig_peptide":
+            overlapsExisting = any(
+                (
+                    ex.category == "peptide_tag"
+                    or ex.featureType == "sig_peptide"
+                    or (ex.category == "tag" and _hitSpanLength(ex, origLen) < 150)
                 )
-            elif mHit.featureType == "primer_bind":
-                overlapsExisting = any(
-                    ex.featureType == "primer_bind"
-                    and ex.strand == mStrand
-                    and _overlapsSignificantly(
-                        ex.start, ex.end, ex.wrapsOrigin, mStart, mEnd, mWrap, origLen,
-                        aParts=ex.parts, bParts=tuple(mHit.parts), threshold=0.70,
-                    )
-                    for ex in acceptedHits
+                and _overlapsSignificantly(
+                    ex.start, ex.end, ex.wrapsOrigin, mStart, mEnd, mWrap, origLen,
+                    aParts=ex.parts, bParts=tuple(mHit.parts), threshold=0.60,
                 )
-            else:
-                overlapsExisting = any(
-                    _overlapsSignificantly(
-                        ex.start, ex.end, ex.wrapsOrigin, mStart, mEnd, mWrap, origLen,
-                        aParts=ex.parts, bParts=tuple(mHit.parts), threshold=0.70,
-                    )
-                    for ex in acceptedHits
+                for ex in acceptedHits
+            )
+        elif mHit.featureType == "primer_bind":
+            overlapsExisting = any(
+                ex.featureType == "primer_bind"
+                and ex.strand == mStrand
+                and _overlapsSignificantly(
+                    ex.start, ex.end, ex.wrapsOrigin, mStart, mEnd, mWrap, origLen,
+                    aParts=ex.parts, bParts=tuple(mHit.parts), threshold=0.70,
                 )
-            if not overlapsExisting:
-                acceptedHits.append(PlasmidFeatureHit(
-                    name=mHit.label,
-                    featureType=mHit.featureType,
-                    category=mHit.category,
-                    start=mStart,
-                    end=mEnd,
-                    strand=mStrand,
-                    identity=1.0,
-                    wrapsOrigin=mWrap,
-                    source="OpenPlasmid offline motifs",
-                    note=f"Offline motif match ({mHit.category})",
-                    parts=mParts,
-                ))
+                for ex in acceptedHits
+            )
+        else:
+            overlapsExisting = any(
+                _overlapsSignificantly(
+                    ex.start, ex.end, ex.wrapsOrigin, mStart, mEnd, mWrap, origLen,
+                    aParts=ex.parts, bParts=tuple(mHit.parts), threshold=0.70,
+                )
+                for ex in acceptedHits
+            )
+        if not overlapsExisting:
+            acceptedHits.append(PlasmidFeatureHit(
+                name=mHit.label,
+                featureType=mHit.featureType,
+                category=mHit.category,
+                start=mStart,
+                end=mEnd,
+                strand=mStrand,
+                identity=1.0,
+                wrapsOrigin=mWrap,
+                source="OpenPlasmid offline motifs",
+                note=f"Offline motif match ({mHit.category})",
+                parts=mParts,
+            ))
 
     # Fallback: add non-overlapping coding ORFs >= 300 bp (>= 100 aa).
-    if includeOrfs and not canceled():
+    if canceled():
+        raise InterruptedError("Plasmid annotation canceled.")
+    if includeOrfs:
         orfs = tuple(orf for orf in precomputedOrfs if orf.lengthAa >= 100)
         for orfIdx, orf in enumerate(orfs, 1):
             if isSingleStrand and orf.strand == -1:
@@ -1032,43 +1129,71 @@ def annotatePlasmid(
                 parts=tuple(orf.parts) if len(orf.parts) > 2 or (len(orf.parts) == 2 and not oWrap) else (),
             ))
 
-    # Build annotated SeqRecord preserving existing metadata and appending discovered features.
-    baseRec = revision.toSeqRecord()
+    if canceled():
+        raise InterruptedError("Plasmid annotation canceled.")
+
+    # Build annotated SeqRecord preserving existing metadata, traversal safeguards, and physical geometry.
+    baseRec = revision.toSeqRecord(preserveTraversalEvidence=True, resolveSnapgeneDirection=True)
+    if revision.moleculeDeclaration is None:
+        baseRec.annotations.pop("molecule_type", None)
     existingKeys = {
-        (f.type, tuple((int(p.start), int(p.end)) for p in f.location.parts), f.location.strand)
+        key
         for f in baseRec.features
-        if f.location is not None
+        if (key := _exactLocationKey(f.type, f.location)) is not None
     }
     for hit in sorted(acceptedHits, key=lambda h: (h.start, h.name)):
         if len(hit.parts) >= 2:
+            hitParts = tuple((pStart, max(pStart + 1, pEnd)) for pStart, pEnd in hit.parts)
             loc = CompoundLocation([
-                SimpleLocation(pStart, max(pStart + 1, pEnd), strand=hit.strand)
-                for pStart, pEnd in hit.parts
+                SimpleLocation(pStart, pEnd, strand=hit.strand)
+                for pStart, pEnd in hitParts
             ])
         elif hit.wrapsOrigin and circular:
             if hit.strand == -1:
-                loc = CompoundLocation([
-                    SimpleLocation(0, hit.end, strand=-1),
-                    SimpleLocation(hit.start, origLen, strand=-1),
-                ])
+                hitParts = ((0, hit.end), (hit.start, origLen))
             else:
-                loc = CompoundLocation([
-                    SimpleLocation(hit.start, origLen, strand=hit.strand),
-                    SimpleLocation(0, hit.end, strand=hit.strand),
-                ])
+                hitParts = ((hit.start, origLen), (0, hit.end))
+            loc = CompoundLocation([
+                SimpleLocation(pStart, pEnd, strand=hit.strand)
+                for pStart, pEnd in hitParts
+            ])
         else:
-            loc = SimpleLocation(hit.start, max(hit.start + 1, hit.end), strand=hit.strand)
-        key = (hit.featureType, tuple((int(p.start), int(p.end)) for p in loc.parts), loc.strand)
+            hitParts = ((hit.start, max(hit.start + 1, hit.end)),)
+            loc = SimpleLocation(hitParts[0][0], hitParts[0][1], strand=hit.strand)
+        if hit.strand in (1, -1) and not revision.containsStrandParts(hitParts, hit.strand):
+            continue
+        key = _exactLocationKey(hit.featureType, loc)
+        assert key is not None
         if key in existingKeys:
             continue
         existingKeys.add(key)
+        curationKind = ORF_PREDICTION_CURATION if hit.category == "orf" else OFFLINE_MOTIF_CURATION
+        qualifiers: dict[str, list[str]] = {
+            "label": [hit.name],
+            ANNOTATION_CURATION_QUALIFIER: [curationKind],
+            "note": [hit.note],
+        }
+        if circular and hit.strand == -1 and len(loc.parts) > 1:
+            qualifiers[ANNOTATION_TRAVERSAL_QUALIFIER] = [VALIDATED_ANNOTATION_TRAVERSAL]
         baseRec.features.append(SeqFeature(
             location=loc,
             type=hit.featureType,
-            qualifiers={"label": [hit.name], "note": [hit.note]},
+            qualifiers=qualifiers,
         ))
 
-    annotated = SequenceRevision.fromSeqRecord(baseRec, moleculeType="DNA")
+    if canceled():
+        raise InterruptedError("Plasmid annotation canceled.")
+
+    annotated = SequenceRevision.fromSeqRecord(
+        baseRec,
+        moleculeType="DNA",
+        sourceArtifactId=revision.sourceArtifactId,
+        sourceOrdinal=revision.sourceOrdinal,
+        sourcePath=revision.sourcePath,
+        sourceFormat=revision.sourceFormat,
+        duplexGeometry=revision.duplexGeometry,
+        methylation=revision.methylation,
+    )
     return PlasmidAnnotationResult(
         annotatedRevision=annotated,
         hits=tuple(acceptedHits),
@@ -1084,6 +1209,7 @@ def autoAnnotatePlasmidEdit(
     libraryPath: Path = DEFAULT_PLASMID_FEATURE_LIBRARY,
     savedPrimers: Sequence[SavedPrimerPair] = (),
     includeOrfs: bool = False,
+    isCanceled: Callable[[], bool] | None = None,
 ) -> AnnotationEdit:
     """Compute an undoable AnnotationEdit adding newly discovered offline plasmid features."""
     result = annotatePlasmid(
@@ -1091,17 +1217,18 @@ def autoAnnotatePlasmidEdit(
         libraryPath=libraryPath,
         savedPrimers=savedPrimers,
         includeOrfs=includeOrfs,
+        isCanceled=isCanceled,
     )
     if not result.hits:
         return AnnotationEdit(revision)
 
     origLen = len(revision)
     circular = revision.topology == "circular"
-    payload = revision.toSeqRecord(resolveSnapgeneDirection=True)
+    payload = revision.toSeqRecord(preserveTraversalEvidence=True, resolveSnapgeneDirection=True)
     existingKeys = {
-        (f.type, tuple((int(p.start), int(p.end)) for p in f.location.parts), f.location.strand)
+        key
         for f in payload.features
-        if f.location is not None
+        if (key := _exactLocationKey(f.type, f.location)) is not None
     }
     featureIds = revisionFeatureIds(revision)
     firstId: str | None = None

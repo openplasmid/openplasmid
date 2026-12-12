@@ -9,7 +9,7 @@
 <p><strong>Free, offline desktop software &amp; open Python engine for plasmid design, cloning, and sequence verification</strong></p>
 
 <p>
-  Design constructs, simulate restriction digests and PCR, plan ligation or Gibson assemblies,
+  Design constructs, simulate restriction digests and PCR, plan ligation, Gibson, or Golden Gate assemblies,
   verify sequencing reads, and export publication figures and lab-ready reports.<br>
   <strong>100% local and free</strong> — zero accounts, license keys, or cloud uploads.
 </p>
@@ -42,7 +42,7 @@
 </p>
 
 <a href="docs/images/openplasmid-tour.gif">
-  <img src="docs/images/openplasmid-tour.gif" alt="Walkthrough of OpenPlasmid desktop tools including plasmid maps, restriction digests, PCR primer design, virtual gels, Gibson assembly, sequencing verification, and construct history" width="820">
+  <img src="docs/images/openplasmid-tour.gif" alt="Walkthrough of OpenPlasmid desktop tools including plasmid maps, restriction digests, PCR primer design, virtual gels, Gibson and Golden Gate assembly, sequencing verification, and construct history" width="820">
 </a>
 
 <p><sub>One integrated desktop workspace for everyday cloning experiments — 100% local on macOS and Windows, with optional update checks you can turn off.</sub></p>
@@ -59,7 +59,7 @@
 
 ## Capabilities & bench tools
 
-OpenPlasmid brings together eight dedicated workspaces in a single window so sequences, designs, and validation results stay connected from cloning plan to sequencing confirmation:
+OpenPlasmid brings together nine dedicated workspaces in a single window so sequences, designs, and validation results stay connected from cloning plan to sequencing confirmation:
 
 | Workspace | Experiments &amp; GUI tools available |
 | :--- | :--- |
@@ -67,7 +67,8 @@ OpenPlasmid brings together eight dedicated workspaces in a single window so seq
 | [**PCR**](#pcr) | Automated primer pair design, 5′ cloning and homology tails, site-directed mutagenesis primers, template binding inspection, amplicon prediction, and oligo quality checks (`Tm`, `ΔTm`, hairpins, and primer dimers). |
 | [**Gel**](#gel) | Multi-lane virtual agarose gel simulations comparing restriction digests, PCR amplicons, and untreated DNA side-by-side against **12 built-in DNA ladders**, with interactive band inspection. |
 | [**Assembly**](#assembly) | Circular and linear restriction–ligation cloning with automatic insert orientation, sticky/blunt overhang junction validation, live product preview, and inherited annotations. |
-| [**Gibson**](#gibson) | Seamless Gibson / NEBuilder HiFi cloning across PCR fragments, digested vectors, synthetic dsDNA fragments, and bridging oligos — complete with junction overlap &amp; reading-frame checks, oligo order tables, diagnostic digests, and reaction mix volumes. |
+| [**Gibson**](#gibson) | Seamless Gibson / HiFi cloning across PCR fragments, digested vectors, synthetic dsDNA fragments, and bridging oligos — complete with junction overlap &amp; reading-frame checks, oligo order tables, diagnostic digests, and reaction mix volumes. |
+| [**Golden Gate**](#golden-gate) | One-pot Type IIS Golden Gate cloning across circular entry plasmids, PCR amplicons, synthetic dsDNA parts, and annealed oligo duplexes — with empirical Pryor et al. (2020) T4 ligase overhang fidelity scoring, internal-site domestication checks, oligo order sheets, and cycling reaction mix setup. |
 | [**Sequencing**](#sequencing) | Sanger chromatogram (`.ab1`/`.abi`) alignment with four-color peak traces, base-quality profiles, coverage maps, and discrepancy navigation, alongside FASTQ read-quality summaries and whole-plasmid consensus assembly. |
 | [**Alignment**](#alignment) | Pairwise and multi-sequence alignment across DNA, RNA, and protein records with coding-frame mismatch inspection and aligned FASTA export. |
 | [**History**](#history) | Automatic multi-parent construct ancestry graphs linking cloned plasmids back to their parent digests, PCR products, and source vectors, plus reproducible run records and portable local project storage. |
@@ -139,7 +140,7 @@ Explore circular or linear topology alongside synchronized DNA sequences, readin
 <a id="assembly"></a>
 <a id="history"></a>
 
-### 4. Restriction–ligation cloning, construct history & Gibson assembly
+### 4. Restriction–ligation, Gibson & Golden Gate cloning, and construct history
 
 <table>
   <tr>
@@ -159,12 +160,13 @@ Explore circular or linear topology alongside synchronized DNA sequences, readin
 </table>
 
 <a id="gibson"></a>
+<a id="golden-gate"></a>
 
 <table>
   <tr>
     <td width="58%" valign="top">
       <a href="docs/images/gibson-workspace.png">
-        <img src="docs/images/gibson-workspace.png" width="100%" alt="Gibson and NEBuilder HiFi assembly workspace showing staged fragments, circular construct preview, and double-stranded overlap seam inspection.">
+        <img src="docs/images/gibson-workspace.png" width="100%" alt="Gibson / HiFi assembly workspace showing staged fragments, circular construct preview, and double-stranded overlap seam inspection.">
       </a>
       <p><strong>Gibson / HiFi assembly workbench</strong><br><sub>Stage PCR amplicons, digested backbones, synthetic dsDNA fragments, or bridging oligos; inspect overlap thermodynamics and double-stranded junction pairing, export oligo sheets, and calculate reaction mix volumes.</sub></p>
     </td>
@@ -227,6 +229,7 @@ Generate formatted **US Letter experiment PDF reports** for lab notebooks and cl
         <li><strong>PCR</strong> — Template and primer details, binding coordinates, product sizes, oligo metrics, and gel preview.</li>
         <li><strong>Assembly</strong> — Part orientations, junction overhang validation, source provenance, construct map, and verification gel.</li>
         <li><strong>Gibson</strong> — Part-colored construct map, junction &amp; reading-frame audit, oligo order tables, mix setup, and gel preview.</li>
+        <li><strong>Golden Gate</strong> — Type IIS construct map, overhang fidelity &amp; internal-site audit, oligo order tables, cycling mix setup, and gel preview.</li>
         <li><strong>History</strong> — Multi-parent construct genealogy diagram, source snapshots, and recorded cloning lineage.</li>
       </ul>
     </td>
@@ -297,6 +300,8 @@ Early `0.0.1` installers ship unsigned while signing certificates are finalized.
 | **OpenPlasmid Projects** | Local project folder | Self-contained portable folders storing sequence revisions, captured originals, primer pairs, and construct lineage. |
 
 - **Open Restriction Catalogue (`2026-12-05.2`):** **260** curated commercial enzymes + **395** active aliases built independently from open sources ([provenance &amp; limits](databases/enzymes/README.md)).
+- **Offline Plasmid Feature Library:** **370** curated cloning landmarks compiled from permissive public-domain, CC0 1.0, and MIT sources ([feature library](databases/plasmid_features/README.md)).
+- **Golden Gate Ligase Fidelity Catalogue:** Empirical Pryor et al. (2020) T4 DNA Ligase overhang matrices (`BsaI-HFv2`, `BsmBI-v2`, `BbsI-HF`, `SapI`, CC BY 4.0; [fidelity reference](databases/ligase_fidelity/README.md)).
 - **12 Built-in DNA Ladders (`2026-11-17.1`):** 4 Penn State size standards plus 8 classic `pBR322`, `ΦX174`, `pUC19`, and `λ` digest markers ([ladder reference](databases/ladders/README.md#supported-size-previews)).
 - **Bundled Examples:** [`pUC19.gb`](databases/plasmids/maps/pUC19.gb), `SB2CL GFP reporter`, `pBH4-His-SUMO-GFP-LPETGG`, `pBH4-MBP-TeCH`, linear phage `λ` (`J02459.1`), HIV-1 `HXB2`, and `pReporter_demo` ([examples index](databases/plasmids/README.md)).
 

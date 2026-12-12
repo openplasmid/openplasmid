@@ -8,7 +8,8 @@ APPLICATION_ID = 0x5647454E  # VGEN
 PROJECT_TABLE_VERSION = 9
 GIBSON_SCHEMA_VERSION = 14
 GIBSON_DESIGN_SCHEMA_VERSION = 15
-SCHEMA_VERSION = GIBSON_DESIGN_SCHEMA_VERSION
+GOLDEN_GATE_SCHEMA_VERSION = 16
+SCHEMA_VERSION = GOLDEN_GATE_SCHEMA_VERSION
 READABLE_SCHEMA_VERSIONS = tuple(range(1, SCHEMA_VERSION + 1))
 
 PREFERRED_NAME_COLUMN = (
@@ -315,6 +316,30 @@ GIBSON_DESIGN_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS gibson_designs (
         design_id TEXT PRIMARY KEY NOT NULL,
         product_revision_id TEXT NOT NULL UNIQUE REFERENCES named_records(revision_id),
+        construct_name TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+    )""",
+)
+
+
+GOLDEN_GATE_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS golden_gate_records (
+        revision_id TEXT PRIMARY KEY NOT NULL REFERENCES named_records(revision_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS golden_gate_record_parents (
+        revision_id TEXT NOT NULL REFERENCES golden_gate_records(revision_id),
+        slot_ordinal INTEGER NOT NULL CHECK (typeof(slot_ordinal) = 'integer' AND slot_ordinal >= 0),
+        part_role TEXT NOT NULL CHECK (part_role IN ('backbone', 'insert')),
+        parent_revision_id TEXT NOT NULL REFERENCES named_records(revision_id),
+        PRIMARY KEY (revision_id, slot_ordinal),
+        CHECK (revision_id <> parent_revision_id)
+    )""",
+    "CREATE INDEX IF NOT EXISTS golden_gate_record_parents_by_parent ON golden_gate_record_parents (parent_revision_id)",
+    """CREATE TABLE IF NOT EXISTS golden_gate_designs (
+        design_id TEXT PRIMARY KEY NOT NULL,
+        product_revision_id TEXT NOT NULL UNIQUE REFERENCES golden_gate_records(revision_id),
+        snapshot_version INTEGER NOT NULL CHECK (typeof(snapshot_version) = 'integer' AND snapshot_version >= 1),
         construct_name TEXT NOT NULL,
         created_at TEXT NOT NULL,
         payload_json TEXT NOT NULL

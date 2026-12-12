@@ -7,6 +7,7 @@ from bisect import bisect_left
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from hashlib import sha256
 import heapq
 import logging
 from math import isfinite, log10
@@ -29,7 +30,12 @@ from openplasmid.domain.primers import SavedPrimerPair
 from openplasmid.domain.sequence import SequenceRevision
 from openplasmid.domain.validation import DNA_ALPHABET, sanitizeAsciiRecordIdentifier
 from openplasmid.io.abif import synthesizePileupChromatogram
-from openplasmid.io.atomic_io import MAX_FILE_BYTES
+from openplasmid.io.atomic_io import (
+    MAX_FILE_BYTES,
+    checkExportDestination,
+    openRegularInput,
+    resolveExportDestination,
+)
 from openplasmid.io.fastq import PHRED_OFFSET, iterFastq
 from openplasmid.io.formats import readSequence
 from openplasmid.io.markdown_text import singleLineText
@@ -50,7 +56,8 @@ from openplasmid.operations.plasmid_annotation import (
 
 PipelineTopology = Literal["circular", "linear"]
 PipelineEngineMode = Literal["builtin", "auto_external"]
-QcStatus = Literal["verified", "variants_detected", "low_coverage"]
+QcStatus = Literal["verified", "assembled_no_reference", "variants_detected", "low_coverage"]
+ReferenceComparisonStatus = Literal["absent", "matched", "variants_detected"]
 VariantKind = Literal["substitution", "insertion", "deletion"]
 
 _BASE_INDEX = {"A": 0, "C": 1, "G": 2, "T": 3}
@@ -118,6 +125,20 @@ class SequencingQcReport:
     variants: tuple[SequencingVariant, ...]
     status: QcStatus
     warnings: tuple[str, ...] = ()
+    referenceStatus: ReferenceComparisonStatus | None = None
+    referenceRevisionId: str | None = None
+    referenceContentSha256: str | None = None
+    referencePath: Path | None = None
+    sourceSha256: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.referenceStatus is None:
+            inferred: ReferenceComparisonStatus = (
+                "absent"
+                if self.referenceName is None
+                else ("variants_detected" if self.variants else "matched")
+            )
+            object.__setattr__(self, "referenceStatus", inferred)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1000,6 +1021,27 @@ def _findHomopolymerAlerts(consensus: str, pileup: Sequence[PileupBaseStats]) ->
     return tuple(alerts)
 
 
+def _stripFastqStem(sourcePath: Path) -> str:
+    rawStem = sourcePath.name
+    for suffix in (".fastq.gz", ".fq.gz", ".fastq", ".fq"):
+        if rawStem.lower().endswith(suffix):
+            return rawStem[: -len(suffix)]
+    return rawStem
+
+
+def _deriveSampleName(explicitName: str, sourcePath: Path) -> str:
+    rawSample = singleLineText(explicitName).strip()
+    return rawSample or singleLineText(_stripFastqStem(sourcePath)).strip() or "plasmid_consensus"
+
+
+def _sha256RegularFile(path: Path) -> str:
+    hasher = sha256()
+    with openRegularInput(path) as handle:
+        while chunk := handle.read(65_536):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
 def runWholePlasmidPipeline(
     fastqPath: str | Path,
     *,
@@ -1012,13 +1054,8 @@ def runWholePlasmidPipeline(
     """Process Nanopore FASTQ reads into polished FASTA, annotated GBK, synthetic AB1, and QC report."""
     opts = settings if settings is not None else PlasmidPipelineSettings()
     sourcePath = Path(fastqPath).resolve()
-    rawStem = sourcePath.name
-    for suffix in (".fastq.gz", ".fq.gz", ".fastq", ".fq"):
-        if rawStem.lower().endswith(suffix):
-            rawStem = rawStem[: -len(suffix)]
-            break
-    rawSample = singleLineText(opts.sampleName).strip()
-    sampleName = rawSample or singleLineText(rawStem).strip() or "plasmid_consensus"
+    sampleName = _deriveSampleName(opts.sampleName, sourcePath)
+    sourceSha256 = _sha256RegularFile(sourcePath)
     circular = opts.topology == "circular"
 
     # 1. Stream FASTQ reads into a bounded quality heap to cap memory on large files.
@@ -1138,8 +1175,16 @@ def runWholePlasmidPipeline(
         status: QcStatus = "low_coverage"
     elif variants or mixed:
         status = "variants_detected"
+    elif reference is None:
+        status = "assembled_no_reference"
     else:
         status = "verified"
+
+    referenceStatus: ReferenceComparisonStatus = (
+        "absent"
+        if reference is None
+        else ("variants_detected" if variants else "matched")
+    )
 
     qc = SequencingQcReport(
         sampleName=sampleName,
@@ -1162,6 +1207,11 @@ def runWholePlasmidPipeline(
         variants=variants,
         status=status,
         warnings=tuple(dict.fromkeys(warnings)),
+        referenceStatus=referenceStatus,
+        referenceRevisionId=reference.revisionId if reference is not None else None,
+        referenceContentSha256=reference.contentDigest if reference is not None else None,
+        referencePath=reference.sourcePath if reference is not None else None,
+        sourceSha256=sourceSha256,
     )
     return WholePlasmidRunResult(
         consensusRevision=consensusRev,
@@ -1185,9 +1235,30 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     refRev = None
+    protectedList: list[Path] = [args.fastq]
     if args.reference is not None:
         imported = readSequence(args.reference)
-        refRev = imported.records[0] if hasattr(imported, "records") else imported.revision
+        if len(imported.records) != 1:
+            raise ValueError(
+                f"Expected a single reference record in {args.reference}, found {len(imported.records)}."
+            )
+        refRev = imported.records[0]
+        if refRev.moleculeType != "DNA":
+            raise ValueError(
+                f"Expected a DNA reference record in {args.reference}, got {refRev.moleculeType}."
+            )
+        for path in (args.reference, imported.sourcePath, imported.sourceOrigin):
+            if path is not None:
+                protectedList.append(path)
+    protected = tuple(dict.fromkeys(protectedList))
+
+    rawOutdir = Path(args.outdir)
+    if rawOutdir.is_symlink() or (rawOutdir.exists() and not rawOutdir.is_dir()):
+        raise ValueError(f"Output directory must be a regular directory: {rawOutdir}")
+    resolvedOutdir = rawOutdir.resolve() if rawOutdir.exists() else resolveExportDestination(rawOutdir / "probe").parent
+    predictedSample = _deriveSampleName(args.name, Path(args.fastq).resolve())
+    for target in wpsDeliverablePaths(resolvedOutdir, predictedSample).values():
+        checkExportDestination(resolveExportDestination(target), protected)
 
     settings = PlasmidPipelineSettings(
         sampleName=args.name,
@@ -1196,7 +1267,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         engine=args.engine,
     )
     result = runWholePlasmidPipeline(args.fastq, reference=refRev, settings=settings)
-    outputs = writeWholePlasmidDeliverables(result, args.outdir)
+    outputs = writeWholePlasmidDeliverables(result, args.outdir, protectedPaths=protected)
     print(f"Completed WPS pipeline ({result.qcReport.status}): {result.qcReport.plasmidLengthBp:,} bp")
     for kind, path in outputs.items():
         print(f"  {kind}: {path}")

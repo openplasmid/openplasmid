@@ -9,6 +9,7 @@ import sqlite3
 from openplasmid.domain.gibson_record import GibsonDesignSnapshot, GibsonRecord
 from openplasmid.storage.gibson_codec import decodeGibsonDesignPayload, encodeGibsonDesignPayload
 from openplasmid.storage.project_core import ProjectError, projectHeader, requireSequencingReader
+from openplasmid.storage.project_parents import verifyCrossTableLineageAcyclic
 from openplasmid.storage.project_schema import (
     GIBSON_DESIGN_SCHEMA,
     GIBSON_DESIGN_SCHEMA_VERSION,
@@ -149,6 +150,10 @@ def saveGibsonRecord(
             ((childId, ordinal, parentId) for ordinal, parentId in enumerate(record.parentRevisionIds)),
         )
         _verifyAcyclic(_readRecords(connection))
+        verifyCrossTableLineageAcyclic(
+            connection,
+            errorMessage="Gibson parent records would form an ancestry cycle.",
+        )
 
 
 def verifyGibsonDesigns(connection: sqlite3.Connection, version: int) -> None:
@@ -217,8 +222,16 @@ def listGibsonDesigns(connection: sqlite3.Connection) -> tuple[GibsonDesignSnaps
 def saveGibsonDesign(
     openWrite: Callable[[], AbstractContextManager[sqlite3.Connection]],
     snapshot: GibsonDesignSnapshot,
+    *,
+    expected: GibsonDesignSnapshot | None = None,
 ) -> None:
-    """Persist a reconstructable Gibson design snapshot, lazily upgrading to schema v15."""
+    """Persist a reconstructable Gibson design snapshot with optimistic concurrency and lazy schema v15 upgrade."""
+    if type(snapshot) is not GibsonDesignSnapshot:
+        raise ProjectError("Supply a valid GibsonDesignSnapshot.")
+    if expected is not None and (
+        type(expected) is not GibsonDesignSnapshot or expected.productRevisionId != snapshot.productRevisionId
+    ):
+        raise ProjectError("Supply expected Gibson designs for the same product revision.")
     payloadJson = encodeGibsonDesignPayload(snapshot)
     with openWrite() as connection:
         named = connection.execute(
@@ -231,6 +244,12 @@ def saveGibsonDesign(
             raise KeyError(f"No named project revision {snapshot.productRevisionId!r}.")
         if named[0] != "DNA":
             raise ProjectError(f"Gibson designs require a named DNA product revision ({snapshot.productRevisionId!r}).")
+        current = getGibsonDesign(connection, snapshot.productRevisionId)
+        if current == snapshot:
+            connection.rollback()
+            return
+        if current != expected:
+            raise ProjectError("The Gibson design has changed. Reload it before saving.")
         version = projectHeader(connection)
         if version < GIBSON_SCHEMA_VERSION:
             requireSequencingReader(connection)
@@ -242,19 +261,28 @@ def saveGibsonDesign(
             for statement in GIBSON_DESIGN_SCHEMA:
                 connection.execute(statement)
             connection.execute(f"PRAGMA user_version = {GIBSON_DESIGN_SCHEMA_VERSION}")
-        connection.execute(
-            "INSERT INTO gibson_designs (design_id, product_revision_id, construct_name, created_at, payload_json) "
-            "VALUES (?, ?, ?, ?, ?) "
-            "ON CONFLICT(product_revision_id) DO UPDATE SET "
-            "design_id = excluded.design_id, "
-            "construct_name = excluded.construct_name, "
-            "created_at = excluded.created_at, "
-            "payload_json = excluded.payload_json",
-            (
-                snapshot.designId,
-                snapshot.productRevisionId,
-                snapshot.constructName,
-                snapshot.createdAt,
-                payloadJson,
-            ),
-        )
+        if current is None:
+            connection.execute(
+                "INSERT INTO gibson_designs (design_id, product_revision_id, construct_name, created_at, payload_json) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    snapshot.designId,
+                    snapshot.productRevisionId,
+                    snapshot.constructName,
+                    snapshot.createdAt,
+                    payloadJson,
+                ),
+            )
+        else:
+            connection.execute(
+                "UPDATE gibson_designs "
+                "SET design_id = ?, construct_name = ?, created_at = ?, payload_json = ? "
+                "WHERE product_revision_id = ?",
+                (
+                    snapshot.designId,
+                    snapshot.constructName,
+                    snapshot.createdAt,
+                    payloadJson,
+                    snapshot.productRevisionId,
+                ),
+            )

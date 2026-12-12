@@ -16,7 +16,11 @@ _REFERENCE_RANK = {
 }
 _COMPANION_EXTENSIONS = frozenset((*_REFERENCE_RANK, *ABIF_EXTENSIONS))
 _REFERENCE_SUFFIX = re.compile(r"[-_. ]consensus$", re.IGNORECASE)
-_READ_SUFFIX = re.compile(r"[-_. ](?:fwd|forward|rev|reverse|read[-_ ]?\d+)$", re.IGNORECASE)
+_READ_SUFFIX = re.compile(
+    r"(?:[-_. ](?:synthetic(?:[-_. ]?pileup)?))?[-_. ](?:fwd|forward|rev|reverse|read[-_ ]?\d+)$"
+    r"|[-_. ]synthetic(?:[-_. ]?pileup)?$",
+    re.IGNORECASE,
+)
 _MAX_FOLDER_ENTRIES = 8192
 
 

@@ -1066,7 +1066,7 @@ def _readSnapgeneRecordWithExtras(
 
     methylation: MethylationState | None = None
     if dnaFlags & (0x04 | 0x08):
-        methylation = MethylationState(dam=bool(dnaFlags & 0x04), dcm=bool(dnaFlags & 0x08), cpg=False)
+        methylation = MethylationState(dam=bool(dnaFlags & 0x04), dcm=bool(dnaFlags & 0x08), cpg=None)
     if dnaFlags & 0x10:
         notices.add("SnapGene EcoKI methylation flag (0x10) is not modeled in MethylationState.")
 
@@ -1366,7 +1366,10 @@ def _encodeSnapgeneFeaturesXml(
             and rawOperator != "join"
         ):
             nonJoinOperatorLabels.append(f"{displayName} ({rawOperator})")
+        rawQualMap = dict(rawFeat.qualifiers)
         partStrands = {p.strand for p in validParts}
+        nativeDirections = feat.qualifierValues(SNAPGENE_DIRECTION)
+        strandEdited = bool(feat.qualifierValues(SNAPGENE_STRAND_EDIT)) or SNAPGENE_STRAND_EDIT in rawQualMap
         if len(partStrands) > 1:
             if mixedStrandLabels is not None:
                 mixedStrandLabels.append(displayName)
@@ -1377,16 +1380,18 @@ def _encodeSnapgeneFeaturesXml(
             onlyStrand = next(iter(partStrands))
             effStrand = feat.strand if feat.strand in (1, -1, 0) else onlyStrand
             if effStrand is None:
-                if unstrandedLabels is not None:
-                    unstrandedLabels.append(displayName)
-                strand = 0
-                directionality = "0"
+                if not strandEdited and nativeDirections == ("bidirectional",):
+                    strand = None
+                    directionality = "3"
+                else:
+                    if unstrandedLabels is not None:
+                        unstrandedLabels.append(displayName)
+                    strand = 0
+                    directionality = "0"
             else:
                 strand = effStrand
                 directionality = "1" if strand == 1 else ("2" if strand == -1 else "0")
             orderedParts = list(reversed(validParts)) if (strand == -1 and len(validParts) > 1) else validParts
-
-        rawQualMap = dict(rawFeat.qualifiers)
         color = _normalizeSnapgeneHexColor(feat.color)
         if color is None:
             colorKeys = (
@@ -1660,7 +1665,7 @@ def expectedSnapgeneFeatureSpans(
     """Return expected (type, ((start, end), ...)) entries for reopened SnapGene features."""
     seqLen = len(revision.sequence)
     circular = revision.topology == "circular"
-    sourceRecord = revision.toSeqRecord(preserveTraversalEvidence=True)
+    sourceRecord = revision.toSeqRecord(preserveTraversalEvidence=True, resolveSnapgeneDirection=True)
     featureSpans: list[tuple[str, tuple[tuple[int, int], ...]]] = []
     primerSpans: list[tuple[str, tuple[tuple[int, int], ...]]] = []
     for feat, rawFeat in zip(revision.features, sourceRecord.features, strict=True):
@@ -1688,6 +1693,55 @@ def expectedSnapgeneFeatureSpans(
                 tuple((part.start, part.end) for part in validParts if part.start is not None and part.end is not None),
             ))
     return featureSpans + primerSpans
+
+
+def expectedSnapgeneFeatureDirections(
+    revision: SequenceRevision,
+) -> list[tuple[int | None, str]]:
+    """Return expected (strand, direction) entries matching expectedSnapgeneFeatureSpans."""
+    seq = revision.sequence
+    seqLen = len(seq)
+    circular = revision.topology == "circular"
+    sourceRecord = revision.toSeqRecord(preserveTraversalEvidence=True, resolveSnapgeneDirection=True)
+    featureDirs: list[tuple[int | None, str]] = []
+    primerDirs: list[tuple[int | None, str]] = []
+    for feat, rawFeat in zip(revision.features, sourceRecord.features, strict=True):
+        validParts, _hadFuzzy, _hadOmitted = _representableFeatureParts(feat, rawFeat, seqLen)
+        if not validParts:
+            continue
+        if feat.type == "primer_bind" and not _isBiologicalReverseOriginWrapPrimer(
+            revision, feat, validParts, seqLen,
+        ):
+            strand = feat.strand if feat.strand in (1, -1) else (validParts[0].strand or 1)
+            footprints = _primerSiteFootprint(seq, validParts, strand, circular=circular)
+            for _loc, _oligo, siteStrand in footprints:
+                primerDirs.append((siteStrand, "primer site"))
+        else:
+            partStrands = {p.strand for p in validParts}
+            if len(partStrands) > 1:
+                expectedDir = "bidirectional" if {1, -1} <= partStrands else "nondirectional"
+                featureDirs.append((None, expectedDir))
+            else:
+                onlyStrand = next(iter(partStrands))
+                effStrand = feat.strand if feat.strand in (1, -1, 0) else onlyStrand
+                if effStrand is None:
+                    rawQualMap = dict(rawFeat.qualifiers)
+                    nativeDirections = feat.qualifierValues(SNAPGENE_DIRECTION)
+                    strandEdited = (
+                        bool(feat.qualifierValues(SNAPGENE_STRAND_EDIT))
+                        or SNAPGENE_STRAND_EDIT in rawQualMap
+                    )
+                    if not strandEdited and nativeDirections == ("bidirectional",):
+                        featureDirs.append((None, "bidirectional"))
+                    else:
+                        featureDirs.append((0, "nondirectional"))
+                elif effStrand == 1:
+                    featureDirs.append((1, "forward"))
+                elif effStrand == -1:
+                    featureDirs.append((-1, "reverse"))
+                else:
+                    featureDirs.append((0, "nondirectional"))
+    return featureDirs + primerDirs
 
 
 def missingLiteralAngleBracketTokens(sourceDescription: str | None, reopenedDescription: str) -> tuple[str, ...]:
@@ -1795,7 +1849,7 @@ def _buildSnapgeneExportPayload(revision: SequenceRevision) -> tuple[bytes, tupl
         if revision.methylation.dcm is True:
             dnaFlags |= 0x08
     dnaPayload = bytes((dnaFlags,)) + seqBytes
-    sourceRecord = revision.toSeqRecord(preserveTraversalEvidence=True)
+    sourceRecord = revision.toSeqRecord(preserveTraversalEvidence=True, resolveSnapgeneDirection=True)
     fuzzyLabels: list[str] = []
     omittedLabels: list[str] = []
     mixedStrandLabels: list[str] = []
@@ -1842,10 +1896,20 @@ def _buildSnapgeneExportPayload(revision: SequenceRevision) -> tuple[bytes, tupl
     if sourceIdChanged:
         warnings.append("SnapGene sanitized or replaced the original record identifier during export.")
     if revision.methylation is not None:
-        if revision.methylation.cpg is True:
+        meth = revision.methylation
+        if meth.cpg is not None:
             warnings.append("SnapGene DNA flags only encode Dam and Dcm methylation; CpG methylation state was omitted.")
-        if revision.methylation.dam is False and revision.methylation.dcm is False:
-            warnings.append("SnapGene DNA flags do not distinguish explicitly unmethylated Dam/Dcm state from unspecified methylation on re-import.")
+        if (meth.dam is True or meth.dcm is True) and (meth.dam is None or meth.dcm is None):
+            unknownKinds = " and ".join(name for name, value in (("Dam", meth.dam), ("Dcm", meth.dcm)) if value is None)
+            warnings.append(
+                f"SnapGene DNA flags cannot represent unknown {unknownKinds} state alongside an active methylation flag; "
+                f"exported unknown {unknownKinds} state as unmethylated."
+            )
+        elif not (meth.dam is True or meth.dcm is True) and (meth.dam is False or meth.dcm is False):
+            warnings.append(
+                "SnapGene DNA flags do not distinguish explicitly unmethylated Dam/Dcm state from unspecified "
+                "methylation on re-import."
+            )
     if mixedStrandLabels:
         warnings.append(
             "SnapGene cannot encode per-segment mixed strands within one feature; exported unresolved directionality for: "

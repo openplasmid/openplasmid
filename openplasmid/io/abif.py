@@ -12,7 +12,12 @@ from tempfile import TemporaryDirectory
 from Bio import SeqIO
 import numpy as np
 
-from openplasmid.domain.chromatogram import ChromatogramTrace, PileupBaseStats, TraceChannelBuffers
+from openplasmid.domain.chromatogram import (
+    ChromatogramTrace,
+    PileupBaseStats,
+    TraceChannelBuffers,
+    TraceOrigin,
+)
 from openplasmid.io.atomic_io import (
     CAPTURE_EXPORT_VERSION,
     MAX_FILE_BYTES,
@@ -48,6 +53,11 @@ _RAW_WARNING = (
     "whose peaks may not align with the base-call locations."
 )
 _MISSING_QUALITIES = "ABIF per-base quality values are missing."
+_SYNTHETIC_CMNT_PREFIX = "OpenPlasmid synthetic chromatogram"
+SYNTHETIC_PILEUP_TRACE_WARNING = (
+    "OpenPlasmid synthetic chromatogram derived from whole-plasmid read pileup "
+    "(not an independent Sanger read)."
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,7 +124,9 @@ def _readIntegers(entry: _Entry, label: str, limit: int) -> np.ndarray:
     return np.frombuffer(entry.checkedData(int(encoding[-1]), limit, label), dtype=encoding)
 
 
-def _readCalls(directory: dict[tuple[bytes, int], _Entry], warnings: list[str]) -> tuple[str, bytes, tuple[int, ...]]:
+def _readCalls(
+    directory: dict[tuple[bytes, int], _Entry], warnings: list[str],
+) -> tuple[str, bytes, tuple[int, ...], tuple[str, ...]]:
     # The two base-call sets may differ if the instrument calls were edited.
     # Only pair tags across sets if the other base-call string is absent or identical.
     bases = {}
@@ -150,6 +162,7 @@ def _readCalls(directory: dict[tuple[bytes, int], _Entry], warnings: list[str]) 
             warnings.append("ABIF peak locations used unsigned 16-bit offsets in a signed SHORT tag (>32,767 scans).")
         peaks = tuple(rawPeaks.tolist())
         qualities = b""
+        usedQualTag: int | None = None
         for qualityTag in candidates:
             entry = directory.get((b"PCON", qualityTag))
             if entry is not None and entry.data:
@@ -159,8 +172,25 @@ def _readCalls(directory: dict[tuple[bytes, int], _Entry], warnings: list[str]) 
                 data = entry.checkedData(1, _MAX_BASE_CALLS, label)
                 if entry.count == callCount:
                     qualities = bytes(data)
+                    usedQualTag = qualityTag
                     break
-        return sequence, qualities, peaks
+        if number == 1 and 2 in bases:
+            if bases[2].upper() != bases[1].upper():
+                warnings.append(
+                    "ABIF preferred base-call set PBAS2 lacked matching PLOC2 peak locations and differed "
+                    "from PBAS1; displaying coherent call set PBAS1/PLOC1."
+                )
+            elif bases[2] != bases[1]:
+                warnings.append(
+                    "ABIF preferred base-call set PBAS2 lacked matching PLOC2 peak locations and differed "
+                    "in letter case from PBAS1; displaying PBAS1/PLOC1."
+                )
+        sourceTags = (
+            f"PBAS{number}",
+            f"PLOC{peakTag}",
+            *((f"PCON{usedQualTag}",) if usedQualTag is not None else ()),
+        )
+        return sequence, qualities, peaks, sourceTags
     raise ValueError("ABIF peak locations matching the base calls are missing (PLOC2/PLOC1).")
 
 
@@ -221,7 +251,7 @@ def readAbifView(raw: memoryview, *, allowEqualPeaks: bool = False) -> Chromatog
     checkCaptureSize(len(raw), MAX_FILE_BYTES)
     directory = _readDirectory(raw)
     warnings: list[str] = []
-    sequence, qualities, peaks = _readCalls(directory, warnings)
+    sequence, qualities, peaks, callSourceTags = _readCalls(directory, warnings)
     if not qualities:
         warnings.append(_MISSING_QUALITIES)
     elif len(qualities) >= 2 and max(qualities) <= 1:
@@ -241,10 +271,27 @@ def readAbifView(raw: memoryview, *, allowEqualPeaks: bool = False) -> Chromatog
     if not sampleName.strip():
         sampleName = "Unnamed sample"
         warnings.append("ABIF sample name is missing.")
+    origin: TraceOrigin = "unknown"
+    if (commentEntry := directory.get((b"CMNT", 1))) is not None:
+        commentData = _readText(commentEntry, "CMNT1", _MAX_TEXT_BYTES)
+        commentText = commentData.decode("utf-8", errors="replace")
+        if commentText.startswith(_SYNTHETIC_CMNT_PREFIX):
+            origin = "synthetic_pileup"
+            if SYNTHETIC_PILEUP_TRACE_WARNING not in warnings:
+                warnings.append(SYNTHETIC_PILEUP_TRACE_WARNING)
     channels = _readChannels(directory, warnings)
     if allowEqualPeaks:
         peaks = _resolveEqualPeaks(peaks, channels.scanCount, warnings)
-    return ChromatogramTrace(sampleName, sequence, qualities, peaks, channels, tuple(warnings))
+    return ChromatogramTrace(
+        sampleName,
+        sequence,
+        qualities,
+        peaks,
+        channels,
+        tuple(warnings),
+        origin=origin,
+        callSourceTags=callSourceTags,
+    )
 
 
 def readAbifBytes(raw: bytes, *, allowEqualPeaks: bool = False) -> ChromatogramTrace:
@@ -297,6 +344,10 @@ def writeAbifBytes(trace: ChromatogramTrace) -> bytes:
         (b"SMPL", 1, sampleType, 1, sampleName),
         (b"FWO_", 1, _CHAR, 1, b"ACGT"),
     ]
+    if trace.origin == "synthetic_pileup":
+        entries.append(
+            (b"CMNT", 1, _CSTRING, 1, SYNTHETIC_PILEUP_TRACE_WARNING.encode("ascii") + b"\x00")
+        )
     sequence = trace.sequence.encode("ascii")
     peakData = _packIntegers(np.asarray(trace.peakLocations, dtype="<i4"))
     for number in (1, 2):
@@ -368,8 +419,9 @@ def writeAbif(
         raw = captureBoundedFile(staged, min(maxBytes, MAX_FILE_BYTES))
         reopened = readAbifBytes(raw)
         if (reopened.sampleName, reopened.sequence, reopened.qualities,
-                reopened.peakLocations, reopened.channels) != (
-                    trace.sampleName, trace.sequence, trace.qualities, trace.peakLocations, trace.channels,
+                reopened.peakLocations, reopened.channels, reopened.origin) != (
+                    trace.sampleName, trace.sequence, trace.qualities, trace.peakLocations,
+                    trace.channels, trace.origin,
                 ):
             raise ValueError("Native ABIF validation found different calls or measured samples.")
         _checkBiopython(trace, raw)
@@ -498,6 +550,7 @@ def synthesizePileupChromatogram(
     )
     sequence = "".join(s.consensusBase for s in stats)
     qualities = bytes(min(93, max(0, s.phred)) for s in stats)
+    warnings = (*warnings, SYNTHETIC_PILEUP_TRACE_WARNING)
     return ChromatogramTrace(
         sampleName=sampleName.strip() or "consensus",
         sequence=sequence,
@@ -505,6 +558,7 @@ def synthesizePileupChromatogram(
         peakLocations=tuple(int(x) for x in peakCenters.tolist()),
         channels=channels,
         warnings=warnings,
+        origin="synthetic_pileup",
     )
 
 

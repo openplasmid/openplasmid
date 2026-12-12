@@ -52,6 +52,7 @@ from openplasmid.storage.project_core import (
 from openplasmid.storage.project_edits import validateAnnotationStep
 from openplasmid.storage.project_exports import verifyExportRows
 from openplasmid.storage.project_gibson import verifyGibsonDesigns, verifyGibsonRecords
+from openplasmid.storage.project_golden_gate import verifyGoldenGateDesigns, verifyGoldenGateRecords
 from openplasmid.storage.project_parents import verifyDeclaredParents
 from openplasmid.storage.project_pcr import loadPcrRun, verifyPcrRuns
 from openplasmid.storage.project_runs import (
@@ -526,6 +527,8 @@ def verifyProject(
             verifyDeclaredParents(connection)
         verifyGibsonRecords(connection, version)
         verifyGibsonDesigns(connection, version)
+        verifyGoldenGateRecords(connection, version)
+        verifyGoldenGateDesigns(connection, version)
         if version >= 2:
             for recordId, preferredName in connection.execute(
                 "SELECT record_id, preferred_name FROM records WHERE preferred_name IS NOT NULL"

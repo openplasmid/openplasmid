@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping
 from dataclasses import replace
 import json
+import os
 from pathlib import Path, PureWindowsPath
 import re
+import shutil
 import sys
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 from openplasmid.io.abif import writeAbif
 from openplasmid.io.atomic_io import (
+    CAPTURE_EXPORT_VERSION,
+    ExpectedExportVersion,
+    captureExportDestinationVersion,
     checkExportDestination,
-    exportDestinationVersion,
+    checkExportDestinationVersion,
     publishStagedExport,
     resolveExportDestination,
 )
@@ -54,6 +59,11 @@ def formatQcReportJson(report: SequencingQcReport) -> str:
         "mixed_peak_positions": list(report.mixedPeakPositions),
         "homopolymer_alert_positions": list(report.homopolymerAlertPositions),
         "reference_name": report.referenceName,
+        "reference_status": report.referenceStatus,
+        "reference_revision_id": report.referenceRevisionId,
+        "reference_content_sha256": report.referenceContentSha256,
+        "source_sha256": report.sourceSha256,
+        "chromatogram_origin": "synthetic_pileup",
         "variants": [
             {
                 "position": v.position,
@@ -85,9 +95,13 @@ def formatQcReportMarkdown(report: SequencingQcReport) -> str:
         f"- **Mean Phred quality**: Q{report.meanPhred:.1f}",
         f"- **Mixed-peak loci (>=10% minor allele)**: {len(report.mixedPeakPositions)}",
         f"- **Low-quality loci (Q < 20)**: {len(report.lowQualityPositions)}",
+        "- **Chromatogram**: Synthetic 4-channel AB1 derived from read pileup (not an independent Sanger read)",
     ]
     if report.referenceName:
-        lines.append(f"- **Expected reference**: {markdownInline(report.referenceName)}")
+        refDigest = f" (`{report.referenceContentSha256[:12]}`)" if report.referenceContentSha256 else ""
+        lines.append(f"- **Expected reference**: {markdownInline(report.referenceName)}{refDigest}")
+    else:
+        lines.append("- **Expected reference**: None supplied (consensus not compared against an expected sequence)")
     lines.append("")
     if report.variants:
         lines.extend([
@@ -114,21 +128,12 @@ def formatQcReportMarkdown(report: SequencingQcReport) -> str:
     return "\n".join(lines)
 
 
-def _atomicWriteText(destination: Path, text: str, *, protectedPaths: Sequence[Path]) -> Path:
-    resolved = resolveExportDestination(destination)
-    checkExportDestination(resolved, protectedPaths)
-    version = exportDestinationVersion(resolved)
+def _stageTextFile(destination: Path, text: str) -> Path:
     payload = text.encode("utf-8")
-    with TemporaryDirectory(
-        prefix=".openplasmid-wps-", dir=resolved.parent, ignore_cleanup_errors=(sys.platform == "win32"),
-    ) as tmpDir:
-        staged = Path(tmpDir) / resolved.name
-        with staged.open("xb") as handle:
-            handle.write(payload)
-            syncFile(handle)
-        publishStagedExport(staged, resolved, version, requireAtomic=True)
-    syncDirectory(resolved.parent)
-    return resolved
+    with destination.open("xb") as handle:
+        handle.write(payload)
+        syncFile(handle)
+    return destination
 
 
 def sanitizeWpsDeliverableStem(raw: str, fallback: str = "plasmid_consensus") -> str:
@@ -171,36 +176,106 @@ def writeWholePlasmidDeliverables(
     *,
     stem: str | None = None,
     protectedPaths: Iterable[str | Path] = (),
+    expectedVersions: Mapping[str, ExpectedExportVersion] | None = None,
 ) -> dict[str, Path]:
-    """Atomically write .fasta, .gbk, .ab1, _qc.json, and _qc.md deliverables to outputDirectory."""
+    """Stage, verify, and atomically publish .fasta, .gbk, .ab1, _qc.json, and _qc.md deliverables."""
     rawDir = Path(outputDirectory)
     if rawDir.is_symlink() or (rawDir.exists() and not rawDir.is_dir()):
         raise ValueError(f"Output directory must be a regular directory: {rawDir}")
+    protectedList = [result.qcReport.sourcePath]
+    if result.qcReport.referencePath is not None:
+        protectedList.append(result.qcReport.referencePath)
+    protectedList.extend(Path(p) for p in protectedPaths)
+    protected = tuple(dict.fromkeys(protectedList))
+
+    probedOutDir = rawDir.resolve() if rawDir.exists() else resolveExportDestination(rawDir / "probe").parent
+    probedPaths = wpsDeliverablePaths(probedOutDir, result.qcReport.sampleName, stem=stem)
+    for target in probedPaths.values():
+        checkExportDestination(resolveExportDestination(target), protected)
+
     outDir = rawDir.resolve()
     outDir.mkdir(parents=True, exist_ok=True)
     paths = wpsDeliverablePaths(outDir, result.qcReport.sampleName, stem=stem)
-    protected = (result.qcReport.sourcePath, *(Path(p) for p in protectedPaths))
-    for target in paths.values():
-        checkExportDestination(resolveExportDestination(target), protected)
+    resolvedTargets = {key: resolveExportDestination(target) for key, target in paths.items()}
+    versions: dict[str, tuple[int, ...] | None] = {}
+    for key, dest in resolvedTargets.items():
+        checkExportDestination(dest, protected)
+        expected = (
+            expectedVersions[key]
+            if expectedVersions is not None and key in expectedVersions
+            else CAPTURE_EXPORT_VERSION
+        )
+        versions[key] = captureExportDestinationVersion(dest, expected)
 
     fastaHeader = singleLineText(result.consensusRevision.name).strip() or "plasmid_consensus"
     gbkRevision = coerceGenbankCompatibleRevision(result.annotatedRevision, "plasmid_consensus")
     safeAbifName = singleLineText(result.chromatogram.sampleName).strip() or "plasmid_consensus"
+    if result.chromatogram.origin == "synthetic_pileup" and "synthetic" not in safeAbifName.casefold():
+        suffix = " [synthetic pileup]"
+        maxPrefixBytes = 4095 - len(suffix.encode("utf-8"))
+        prefixBytes = safeAbifName.encode("utf-8")[:maxPrefixBytes]
+        abifSampleName = prefixBytes.decode("utf-8", errors="ignore").rstrip() + suffix
+    else:
+        abifSampleName = safeAbifName
     abifTrace = (
         result.chromatogram
-        if result.chromatogram.sampleName == safeAbifName
-        else replace(result.chromatogram, sampleName=safeAbifName)
+        if result.chromatogram.sampleName == abifSampleName
+        else replace(result.chromatogram, sampleName=abifSampleName)
     )
 
-    writeSequence(
-        result.consensusRevision, paths["fasta"], formatName="fasta", header=fastaHeader,
-        protectedPaths=protected, confirm=lambda _report: True,
-    )
-    writeSequence(
-        gbkRevision, paths["gbk"], formatName="genbank",
-        protectedPaths=protected, confirm=lambda _report: True, omitUnstrandedFeatures=True,
-    )
-    writeAbif(abifTrace, paths["ab1"], protectedPaths=protected)
-    _atomicWriteText(paths["qc_json"], formatQcReportJson(result.qcReport), protectedPaths=protected)
-    _atomicWriteText(paths["qc_md"], formatQcReportMarkdown(result.qcReport), protectedPaths=protected)
+    with TemporaryDirectory(
+        prefix=".openplasmid-wps-bundle-",
+        dir=outDir,
+        ignore_cleanup_errors=(sys.platform == "win32"),
+    ) as tmpDir:
+        stagedDir = Path(tmpDir) / "staged"
+        backupDir = Path(tmpDir) / "backup"
+        stagedDir.mkdir()
+        backupDir.mkdir()
+
+        stagedPaths = {key: stagedDir / dest.name for key, dest in resolvedTargets.items()}
+        writeSequence(
+            result.consensusRevision, stagedPaths["fasta"], formatName="fasta", header=fastaHeader,
+            protectedPaths=protected, confirm=lambda _report: True,
+        )
+        writeSequence(
+            gbkRevision, stagedPaths["gbk"], formatName="genbank",
+            protectedPaths=protected, confirm=lambda _report: True, omitUnstrandedFeatures=True,
+        )
+        writeAbif(abifTrace, stagedPaths["ab1"], protectedPaths=protected)
+        _stageTextFile(stagedPaths["qc_json"], formatQcReportJson(result.qcReport))
+        _stageTextFile(stagedPaths["qc_md"], formatQcReportMarkdown(result.qcReport))
+
+        for key, dest in resolvedTargets.items():
+            checkExportDestination(dest, protected)
+            checkExportDestinationVersion(dest, versions[key])
+
+        backupPaths: dict[str, Path] = {}
+        for key, dest in resolvedTargets.items():
+            if versions[key] is not None:
+                backupTarget = backupDir / dest.name
+                with dest.open("rb") as src, backupTarget.open("xb") as dst:
+                    shutil.copyfileobj(src, dst)
+                    syncFile(dst)
+                backupPaths[key] = backupTarget
+
+        publishedKeys: list[str] = []
+        try:
+            for key in ("fasta", "gbk", "ab1", "qc_json", "qc_md"):
+                publishStagedExport(stagedPaths[key], resolvedTargets[key], versions[key], requireAtomic=True)
+                publishedKeys.append(key)
+        except BaseException:
+            for key in reversed(publishedKeys):
+                dest = resolvedTargets[key]
+                backupTarget = backupPaths.get(key)
+                try:
+                    if backupTarget is not None and backupTarget.exists():
+                        os.replace(backupTarget, dest)
+                    else:
+                        dest.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+
+    syncDirectory(outDir)
     return paths

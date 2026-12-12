@@ -83,6 +83,72 @@ def _readParentGraph(
     return graph
 
 
+def _tableExists(connection: sqlite3.Connection, tableName: str) -> bool:
+    return (
+        connection.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?",
+            (tableName,),
+        ).fetchone()
+        is not None
+    )
+
+
+def verifyCrossTableLineageAcyclic(
+    connection: sqlite3.Connection,
+    *,
+    errorMessage: str = "Parent lineage would form an ancestry cycle.",
+) -> None:
+    """Reject ancestry cycles across declared, Gibson, Golden Gate, and recorded operation tables."""
+    edges: dict[str, list[str]] = {}
+
+    def _addEdge(child: str, parent: str) -> None:
+        edges.setdefault(child, []).append(parent)
+
+    if _tableExists(connection, "golden_gate_record_parents"):
+        for childId, parentId in connection.execute(
+            "SELECT revision_id, parent_revision_id FROM golden_gate_record_parents"
+        ):
+            _addEdge(childId, parentId)
+    if _tableExists(connection, "gibson_record_parents"):
+        for childId, parentId in connection.execute(
+            "SELECT revision_id, parent_revision_id FROM gibson_record_parents"
+        ):
+            _addEdge(childId, parentId)
+    if _tableExists(connection, "declared_parents"):
+        for childId, parentId in connection.execute(
+            "SELECT child_revision_id, parent_revision_id FROM declared_parents"
+        ):
+            _addEdge(childId, parentId)
+    if _tableExists(connection, "restriction_outputs") and _tableExists(connection, "restriction_runs"):
+        for childId, parentId in connection.execute(
+            "SELECT o.revision_id, r.template_revision_id FROM restriction_outputs o "
+            "JOIN restriction_runs r USING (operation_id)"
+        ):
+            _addEdge(childId, parentId)
+    if _tableExists(connection, "pcr_outputs") and _tableExists(connection, "pcr_runs"):
+        for childId, parentId in connection.execute(
+            "SELECT o.revision_id, r.template_revision_id FROM pcr_outputs o "
+            "JOIN pcr_runs r USING (operation_id)"
+        ):
+            _addEdge(childId, parentId)
+    if _tableExists(connection, "assembly_outputs") and _tableExists(connection, "assembly_inputs"):
+        for childId, parentId in connection.execute(
+            "SELECT o.revision_id, i.input_revision_id FROM assembly_outputs o "
+            "JOIN assembly_inputs i USING (operation_id)"
+        ):
+            _addEdge(childId, parentId)
+    if _tableExists(connection, "annotation_steps"):
+        for childId, parentId in connection.execute(
+            "SELECT child_revision_id, parent_revision_id FROM annotation_steps"
+        ):
+            _addEdge(childId, parentId)
+
+    try:
+        TopologicalSorter(edges).prepare()
+    except CycleError as error:
+        raise ProjectError(errorMessage) from error
+
+
 def verifyDeclaredParents(connection: sqlite3.Connection) -> None:
     """Check all reported links during project open and independent backup verification."""
     children = connection.execute("SELECT DISTINCT child_revision_id FROM declared_parents")
@@ -161,3 +227,7 @@ def saveDeclaredParents(
                  *(parent.productSpan or (None, None)), parent.orientation),
             )
         _readParentGraph(connection, (childRevisionId,))
+        verifyCrossTableLineageAcyclic(
+            connection,
+            errorMessage="Reported parent links would form an ancestry cycle.",
+        )

@@ -1,11 +1,16 @@
 """Measured Sanger calls and fluorescence in acquisition order."""
 
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import pairwise
 from struct import unpack_from
+from typing import Literal
 
 from openplasmid.domain.validation import DNA_ALPHABET
+
+
+TraceOrigin = Literal["unknown", "measured", "synthetic_pileup"]
+_VALID_TRACE_ORIGINS = frozenset(("unknown", "measured", "synthetic_pileup"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +45,8 @@ class ChromatogramTrace:
     peakLocations: tuple[int, ...]
     channels: TraceChannelBuffers
     warnings: tuple[str, ...] = ()
+    origin: TraceOrigin = "unknown"
+    callSourceTags: tuple[str, ...] = field(default=(), compare=False)
 
     def __post_init__(self) -> None:
         if (type(self.sampleName) is not str or not self.sampleName.strip()
@@ -60,6 +67,13 @@ class ChromatogramTrace:
             raise ValueError("Trace peak locations must be strictly increasing.")
         if type(self.warnings) is not tuple or any(type(warning) is not str for warning in self.warnings):
             raise ValueError("Trace warnings must be an immutable tuple of strings.")
+        if self.origin not in _VALID_TRACE_ORIGINS:
+            raise ValueError(f"Unsupported chromatogram origin: {self.origin!r}.")
+        if (
+            type(self.callSourceTags) is not tuple
+            or any(type(tag) is not str or not tag for tag in self.callSourceTags)
+        ):
+            raise ValueError("Trace callSourceTags must be an immutable tuple of tag names.")
 
     @property
     def scanCount(self) -> int:

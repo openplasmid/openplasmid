@@ -67,7 +67,7 @@ jobs:
           "$WHEEL_VENV/bin/python" -m pip install --upgrade pip
           "$WHEEL_VENV/bin/python" -m pip install dist/openplasmid-*.whl
           "$WHEEL_VENV/bin/python" -m pip check
-          "$WHEEL_VENV/bin/python" -c "import openplasmid, openplasmid.operations.restriction, openplasmid.operations.pcr, openplasmid.rendering.maps; print(openplasmid.__version__)"
+          "$WHEEL_VENV/bin/python" -c "import openplasmid, openplasmid.operations.restriction, openplasmid.operations.pcr, openplasmid.operations.golden_gate, openplasmid.operations.ligase_fidelity, openplasmid.operations.plasmid_annotation, openplasmid.rendering.maps; print(openplasmid.__version__)"
 
       - name: Upload distribution artifacts
         uses: actions/upload-artifact@v4

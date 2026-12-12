@@ -82,6 +82,15 @@ from openplasmid.storage.project_gibson import (
     saveGibsonDesign,
     saveGibsonRecord,
 )
+from openplasmid.storage.project_golden_gate import (
+    UNSET_EXPECTED_RECORD,
+    getGoldenGateDesign,
+    getGoldenGateRecord,
+    getGoldenGateRecordGraph,
+    listGoldenGateDesigns,
+    saveGoldenGateRecord,
+    writeGoldenGateConstructOnConnection,
+)
 from openplasmid.storage.project_parents import (
     getDeclaredParentGraph,
     getDeclaredParents,
@@ -123,6 +132,11 @@ from openplasmid.storage.revision_codec import (
 
 if TYPE_CHECKING:
     from openplasmid.domain.gibson_record import GibsonDesignSnapshot, GibsonRecord
+    from openplasmid.domain.golden_gate_record import (
+        GoldenGateDesignSnapshot,
+        GoldenGateRecord,
+        GoldenGateRecordParent,
+    )
     from openplasmid.domain.primers import SavedPrimerPair
     from openplasmid.domain.provenance import DeclaredParent
     from openplasmid.io.digestion import SavedDigestion
@@ -1401,9 +1415,142 @@ class ProjectRepository(
         with self._read() as connection:
             return listGibsonDesigns(connection)
 
-    def saveGibsonDesign(self, snapshot: "GibsonDesignSnapshot") -> None:
+    def saveGibsonDesign(
+        self,
+        snapshot: "GibsonDesignSnapshot",
+        *,
+        expected: "GibsonDesignSnapshot | None" = None,
+    ) -> None:
         """Store a reconstructable Gibson design snapshot linked to its saved construct."""
-        saveGibsonDesign(self._write, snapshot)
+        saveGibsonDesign(self._write, snapshot, expected=expected)
+
+    def goldenGateRecord(self, revisionId: str) -> "GoldenGateRecord | None":
+        """Return the Golden Gate lineage record for a saved revision, if present."""
+        with self._read() as connection:
+            return getGoldenGateRecord(connection, revisionId)
+
+    def goldenGateRecordGraph(self, revisionIds: tuple[str, ...]) -> "dict[str, GoldenGateRecord]":
+        """Read reachable Golden Gate records from `revisionIds` in one snapshot."""
+        with self._read() as connection:
+            return getGoldenGateRecordGraph(connection, revisionIds)
+
+    def saveGoldenGateRecord(
+        self,
+        record: "GoldenGateRecord",
+        *,
+        expected: "GoldenGateRecord | None",
+    ) -> None:
+        """Store Golden Gate parent lineage if the reviewed record is still current."""
+        saveGoldenGateRecord(self._write, record, expected=expected)
+
+    def goldenGateDesign(self, productRevisionId: str) -> "GoldenGateDesignSnapshot | None":
+        """Return the saved reconstructable Golden Gate design snapshot for a product revision, if present."""
+        with self._read() as connection:
+            return getGoldenGateDesign(connection, productRevisionId)
+
+    def listGoldenGateDesigns(self) -> "tuple[GoldenGateDesignSnapshot, ...]":
+        """Return all saved reconstructable Golden Gate design snapshots ordered newest first."""
+        with self._read() as connection:
+            return listGoldenGateDesigns(connection)
+
+    def saveGoldenGateConstruct(
+        self,
+        revision: SequenceRevision,
+        name: str,
+        *,
+        requestId: str,
+        parents: "tuple[GoldenGateRecordParent, ...]",
+        designSnapshot: "GoldenGateDesignSnapshot | None" = None,
+        preferredName: str | None | _SavePreference = _SavePreference.KEEP,
+        expectedRecord: "GoldenGateRecord | None | object" = UNSET_EXPECTED_RECORD,
+        expectedSnapshotVersion: int | None = None,
+    ) -> tuple[SequenceRevision, "GoldenGateRecord", "GoldenGateDesignSnapshot | None"]:
+        """Atomically save a Golden Gate construct revision, explicit-role parents, and design snapshot in one transaction."""
+        from openplasmid.domain.golden_gate_record import GoldenGateDesignSnapshot, GoldenGateRecord
+        from openplasmid.storage.golden_gate_codec import encodeGoldenGateDesignPayload
+
+        if designSnapshot is not None:
+            if type(designSnapshot) is not GoldenGateDesignSnapshot:
+                raise ProjectError("Supply a valid GoldenGateDesignSnapshot.")
+            encodeGoldenGateDesignPayload(designSnapshot)
+
+        validated = self._validateSaveInputs(
+            revision,
+            name,
+            requestId=requestId,
+            capture=None,
+            independent=False,
+            preferredName=preferredName,
+            geneticCodePreference=None,
+            intakeGeneticCodePreferences=None,
+            digestion=None,
+            analysisRuns=(),
+            analysisCapture=None,
+            analysisIndependent=False,
+            analysisViews=(),
+            annotationEvidence=None,
+            analysisAnnotations=(),
+        )
+        payload = self._buildSaveRequestPayload(
+            validated,
+            independent=False,
+            geneticCodePreference=None,
+            annotationEvidence=None,
+            traceClaims=(),
+        )
+        with self._write() as connection:
+            previousId = self._checkRequest(connection, requestId, "save", payload)
+            if previousId is not None:
+                named = self._replaySavedRevision(
+                    connection,
+                    previousId,
+                    requestId,
+                    validated,
+                    capture=None,
+                    analysisCapture=None,
+                    analysisIndependent=False,
+                    analysisCertifications=(),
+                    analysisViews=(),
+                    annotationEvidence=None,
+                    analysisAnnotations=(),
+                )
+            else:
+                named = self._commitNamedRevision(
+                    connection,
+                    revision,
+                    requestId,
+                    payload,
+                    validated,
+                    capture=None,
+                    independent=False,
+                    geneticCodePreference=None,
+                    analysisCapture=None,
+                    analysisIndependent=False,
+                    analysisCertifications=(),
+                    analysisViews=(),
+                    annotationEvidence=None,
+                    analysisAnnotations=(),
+                    traceAttachments=(),
+                )
+            record = GoldenGateRecord(named.revisionId, tuple(parents))
+            if designSnapshot is not None and designSnapshot.productRevisionId not in (
+                revision.revisionId,
+                named.revisionId,
+            ):
+                raise ProjectError("Golden Gate design snapshot belongs to a different product revision.")
+            finalSnapshot = (
+                replace(designSnapshot, productRevisionId=named.revisionId)
+                if designSnapshot is not None
+                else None
+            )
+            writeGoldenGateConstructOnConnection(
+                connection,
+                record,
+                finalSnapshot,
+                expectedRecord=expectedRecord,
+                expectedSnapshotVersion=expectedSnapshotVersion,
+            )
+            return named, record, finalSnapshot
 
     def listPrimerPairs(self) -> "tuple[SavedPrimerPair, ...]":
         """List active project pairs by label and identity, including duplicate labels."""

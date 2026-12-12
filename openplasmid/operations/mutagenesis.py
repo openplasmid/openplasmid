@@ -235,7 +235,7 @@ def designSiteDirectedMutagenesis(
                     f"{role} 3′ flanking arm has {len(sites)} exact binding sites on the wild-type template."
                 )
         origSegment = _circularSlice(seq, start, editedLen) if editedLen > 0 else ""
-        mismatchCount = sum(1 for a, b in zip(origSegment, rep) if a != b) + abs(len(rep) - editedLen)
+        mismatchCount = sum(1 for a, b in zip(origSegment, rep, strict=False) if a != b) + abs(len(rep) - editedLen)
         pctGc = 100.0 * (fwdSeq.count("G") + fwdSeq.count("C")) / len(fwdSeq)
         pctMismatch = 100.0 * mismatchCount / len(fwdSeq)
         agilentTmC = 81.5 + 0.41 * pctGc - 675.0 / len(fwdSeq) - pctMismatch
