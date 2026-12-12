@@ -2,7 +2,7 @@
 
 Run the commands below from the repository root folder, which contains `pyproject.toml`.
 
-This repository contains version `0.0.1` of the **OpenPlasmid** Python bioinformatics library (`openplasmid/`), curated open reference catalogues (`databases/`), and documentation (`docs/`), licensed under the [BSD 3-Clause License](../LICENSE). Compiled macOS and Windows desktop installers are published free at [openplasmid.org/download](https://openplasmid.org/download/) and [GitHub Releases](https://github.com/openplasmid/openplasmid/releases).
+This repository contains version `0.0.2` of the **OpenPlasmid** Python bioinformatics library (`openplasmid/`), curated open reference catalogues (`databases/`), and documentation (`docs/`), licensed under the [BSD 3-Clause License](../LICENSE). Compiled macOS and Windows desktop installers are published free at [openplasmid.org/download](https://openplasmid.org/download/) and [GitHub Releases](https://github.com/openplasmid/openplasmid/releases).
 
 [Installation guide](installation/README.md#install-from-a-checkout) · [File formats & project API](importing_sequences.md) · [Reference catalogues](../databases/README.md)
 

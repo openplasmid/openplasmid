@@ -9,5 +9,5 @@ Free compiled OpenPlasmid Desktop installers for macOS and Windows are distribut
 at https://openplasmid.org/download/ and https://github.com/openplasmid/openplasmid/releases.
 """
 
-__version__ = "0.0.1"
+__version__ = "0.0.2"
 __copyright__ = "Copyright (c) 2026 Luis Aguilera"
