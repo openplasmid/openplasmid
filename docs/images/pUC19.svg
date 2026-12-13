@@ -3,8 +3,8 @@
 <desc>Circular map · 0° clockwise · 1× · landmarks
 Full record · 2,686 nt · Selected 233–289 · 57 nt
 960 × 640 px
-Record 2ac6475b-7efc-41dd-b7cb-678bdc190217
-Revision 429f3abb-fbe5-44aa-ad50-a461df569799</desc>
+Record 654fa812-e0f6-4629-8a25-8fbbc228569a
+Revision 90b1c746-5d4f-4ff1-8353-94caffda94b1</desc>
 <rect width="960" height="640" fill="#ffffff"/>
 <circle class="map-backbone" cx="480.000" cy="320.000" r="209.440" fill="none" stroke="#475569" stroke-width="2"/>
 <path class="map-selection" data-start="232" data-end="289" d="M 588.166 140.653 A 209.440 209.440 0 0 1 611.048 156.625" fill="none" stroke="#0f62fe" stroke-width="6.5" stroke-linecap="round"/>
@@ -42,7 +42,7 @@ Revision 429f3abb-fbe5-44aa-ad50-a461df569799</desc>
 <line x1="397.62" y1="142.77" x2="395.51" y2="138.24" stroke="#475569" stroke-width="0.9"/>
 <text class="map-tick" x="406.05" y="163.91" text-anchor="middle" fill="#334155" font-size="10" font-weight="400">2,500</text>
 <line x1="440.45" y1="126.05" x2="439.95" y2="123.60" stroke="#475569" stroke-width="0.9"/>
-<polyline points="625.63,111.36 631.35,103.16 652.84,103.16 659.84,103.16" fill="none" stroke="#0353e9" stroke-width="0.85" stroke-linejoin="round"/>
+<polyline points="625.63,111.36 649.06,103.16 652.84,103.16 659.84,103.16" fill="none" stroke="#0353e9" stroke-width="0.85" stroke-linejoin="round"/>
 <g class="map-feature" stroke-linejoin="round" stroke-opacity="0.75"><title>lacZ alpha</title><desc>216–539</desc>
 <polygon points="593.00,114.59 610.08,124.96 626.22,136.74 641.29,149.86 655.19,164.21 667.82,179.70 679.09,196.20 688.91,213.60 697.21,231.78 698.60,231.22 694.70,251.24 679.14,239.12 680.53,238.55 672.87,221.77 663.80,205.71 653.40,190.47 641.74,176.17 628.91,162.92 614.99,150.81 600.09,139.93 584.32,130.36" fill="#4f46e5" stroke="#3d36b2" stroke-width="0.85"/>
 <g class="map-arc-label" aria-label="lacZ alpha" font-size="12" font-weight="700" fill="#ffffff"><text transform="translate(629.77 151.50) rotate(41.63)" y="4" text-anchor="middle">l</text><text transform="translate(634.57 155.89) rotate(43.29)" y="4" text-anchor="middle">a</text><text transform="translate(640.65 161.83) rotate(45.45)" y="4" text-anchor="middle">c</text><text transform="translate(646.49 168.00) rotate(47.61)" y="4" text-anchor="middle">Z</text><text transform="translate(650.81 172.87) rotate(49.26)" y="4" text-anchor="middle"> </text><text transform="translate(654.98 177.85) rotate(50.91)" y="4" text-anchor="middle">a</text><text transform="translate(659.00 182.95) rotate(52.56)" y="4" text-anchor="middle">l</text><text transform="translate(662.88 188.17) rotate(54.21)" y="4" text-anchor="middle">p</text><text transform="translate(667.99 195.58) rotate(56.50)" y="4" text-anchor="middle">h</text><text transform="translate(672.81 203.18) rotate(58.79)" y="4" text-anchor="middle">a</text></g>

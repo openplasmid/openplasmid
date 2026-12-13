@@ -258,7 +258,9 @@ def _formatAssemblyStep(
 
 def _formatAnnotationStep(node: HistoryNode) -> list[str]:
     summary = node.operationSummary or node.detail or (
-        "Renamed" if node.operation == "name" else "Annotations edited"
+        "End modification" if node.operation == "end_modification"
+        else "Renamed" if node.operation == "name"
+        else "Annotations edited"
     )
     parent = next((item for item in node.inputs if item.role == "parent"), None)
     lines = [f"- **Change**: {markdownInline(summary)}"]
@@ -283,6 +285,7 @@ def _formatConstructionSteps(
         "assembly": "Ligation Assembly",
         "annotation": "Annotation Edit",
         "name": "Rename",
+        "end_modification": "End Modification",
     }
     for index, node in enumerate(recorded, start=1):
         rev = node.revision
@@ -299,7 +302,7 @@ def _formatConstructionSteps(
             lines.extend(_formatPcrStep(node, settingsMap, byRevision))
         elif node.operation == "assembly":
             lines.extend(_formatAssemblyStep(node, settingsMap, byRevision))
-        elif node.operation in ("annotation", "name"):
+        elif node.operation in ("annotation", "name", "end_modification"):
             lines.extend(_formatAnnotationStep(node))
         else:
             if node.operationSummary:
@@ -408,8 +411,17 @@ def formatCloningSummaryMarkdown(
     if primersSection:
         sections.append(primersSection)
     if history.gibsonPedigree:
+        hasRecordedGibsonDesign = all(
+            child.revisionId in history.gibsonDesignRevisionIds
+            for child, _ in history.gibsonPedigree
+        )
+        heading = (
+            "## Recorded in-silico Gibson design"
+            if hasRecordedGibsonDesign
+            else "## User-reported Gibson parentage"
+        )
         lines = [
-            "## User-reported Gibson parentage", "",
+            heading, "",
             "| Construct | Parent role | Parent snapshot |",
             "| --- | --- | --- |",
         ]
@@ -431,7 +443,14 @@ def formatCloningSummaryMarkdown(
             label = f"{_escapeCell(entry.product.name)} (`{entry.product.revisionId}`)"
             enz = _escapeCell(entry.enzymeName or "—")
             if not entry.parents:
-                ggLines.append(f"| {label} | {entry.evidenceTier} | {enz} | — | — | Synthetic / oligo duplexes only |")
+                if entry.unrecordedDraftSlots:
+                    slotsText = ", ".join(entry.unrecordedDraftSlots)
+                    noParentNote = f"Unrecorded draft source(s): {_escapeCell(slotsText)}"
+                elif entry.discrepancies:
+                    noParentNote = "Unrecorded draft source(s) — see lineage discrepancies"
+                else:
+                    noParentNote = "Synthetic / oligo duplexes only"
+                ggLines.append(f"| {label} | {entry.evidenceTier} | {enz} | — | — | {noParentNote} |")
             for parent in entry.parents:
                 roleLabel = "Backbone" if parent.partRole == "backbone" else f"Insert (slot {parent.slotOrdinal})"
                 ggLines.append(

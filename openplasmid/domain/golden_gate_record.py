@@ -248,3 +248,25 @@ def reconcileGoldenGateDesignLineage(
                     f"{part.sourceRevisionId!r} omitted from reported lineage."
                 )
     return tuple(discrepancies)
+
+
+def unrecordedGoldenGateDraftSlots(
+    record: GoldenGateRecord,
+    snapshot: GoldenGateDesignSnapshot | None,
+    *,
+    knownRevisionIds: AbstractSet[str] | None = None,
+) -> tuple[str, ...]:
+    """List saved design slots whose sourceRevisionId was an unsaved draft omitted from lineage."""
+    if snapshot is None:
+        return ()
+    parentsBySlot = {parent.slotOrdinal for parent in record.parents}
+    omitted: list[str] = []
+    for part in snapshot.parts:
+        if (
+            part.sourceRevisionId is not None
+            and part.sourceRevisionId != record.revisionId
+            and part.slotOrdinal not in parentsBySlot
+            and (knownRevisionIds is None or part.sourceRevisionId not in knownRevisionIds)
+        ):
+            omitted.append(f"slot {part.slotOrdinal} ({part.label})")
+    return tuple(omitted)

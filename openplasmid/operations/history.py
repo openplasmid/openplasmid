@@ -14,7 +14,7 @@ from openplasmid.operations.restriction import RestrictionDigest
 
 
 HistoryStatus = Literal["source", "recorded", "missing", "malformed", "cycle", "unsupported"]
-HistoryOperation = Literal["digest", "pcr", "assembly", "annotation", "name"]
+HistoryOperation = Literal["digest", "pcr", "assembly", "annotation", "name", "end_modification"]
 HistoryRole = PcrSourceRole | Literal["parent", "backbone", "insert"]
 RecordedRun = RestrictionDigest | PcrRun | AssemblyRun
 GibsonPedigree = tuple[tuple[SequenceRevision, tuple[SequenceRevision, ...]], ...]
@@ -41,6 +41,7 @@ class GoldenGatePedigreeEntry:
     protocolMode: str | None = None
     grammarPreset: str | None = None
     discrepancies: tuple[str, ...] = ()
+    unrecordedDraftSlots: tuple[str, ...] = ()
 
     @property
     def evidenceTier(self) -> Literal["Designed / In-silico", "User-reported"]:
@@ -126,6 +127,7 @@ class RecordedHistory:
     _verifier: Callable[..., None] | None = field(default=None, repr=False, compare=False)
     gibsonPedigree: GibsonPedigree = ()
     goldenGatePedigree: GoldenGatePedigree = ()
+    gibsonDesignRevisionIds: frozenset[str] = frozenset()
 
     def gibsonSnapshots(self) -> dict[str, SequenceRevision]:
         """Index the named snapshots in user-reported Gibson parentage."""

@@ -43,11 +43,13 @@ if sys.platform == "win32":
         wintypes.LPVOID, wintypes.LPVOID, ctypes.POINTER(_Win32Acl), wintypes.LPVOID,
     ]
     _win32SetNamedSecurityInfoW.restype = wintypes.DWORD
+else:
+    _Win32Acl = None
 
 
 def restoreWindowsInheritedDacl(path: Path) -> None:
     """Restore parent-inherited NTFS DACLs after moving/linking out of a 0o700 TemporaryDirectory."""
-    if sys.platform != "win32":
+    if sys.platform != "win32" or _Win32Acl is None:
         return
     target = Path(path)
     if target.is_symlink() or not target.exists():

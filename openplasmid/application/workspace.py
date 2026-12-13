@@ -63,11 +63,26 @@ class WorkspaceDocument:
     viewState: DocumentViewState = field(default_factory=DocumentViewState)
     pendingDigestion: SavedDigestion | None = None
     pendingPcr: PcrRun | None = None
+    derivedFromRevisionId: str | None = None
 
     @property
     def isDraft(self) -> bool:
         """Report whether the tab has a new record or applied edits that need saving."""
         return self.hasUnsavedRoot or self.session.hasEdits
+
+    def needsCloseSavePrompt(self, *, hasProject: bool) -> bool:
+        """Return whether closing this tab should ask to save or discard unsaved work."""
+        if not self.isDraft:
+            return False
+        if hasProject or self.session.hasEdits or bool(self.session.unsavedTraceKeys):
+            return True
+        if (
+            self.capture is not None
+            and self.capture.sourceOrigin is not None
+            and not self.isIndependentIntake
+        ):
+            return False
+        return True
 
     @property
     def adoptedTemplate(self) -> SequenceRevision | None:
@@ -112,6 +127,7 @@ class DocumentTarget:
     isDraft: bool
     activeVersion: int
     projectVersion: int
+    needsCloseSavePrompt: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,6 +212,7 @@ class Workspace:
                 self.taskInput("document", document.documentId), document.revision,
                 " · ".join(filter(None, names[document.documentId])),
                 document.session.sourceGeneration,
+                derivedFromRevisionId=document.derivedFromRevisionId,
             )
             for document in self.alignmentDocuments
         }
@@ -234,6 +251,7 @@ class Workspace:
         return DocumentTarget(
             documentId, revision.recordId, revision.revisionId, document.session.revisionVersion,
             document.isDraft, self._activeVersion, self._projectVersion,
+            needsCloseSavePrompt=document.needsCloseSavePrompt(hasProject=self._project is not None),
         )
 
     def targetIsCurrent(self, target: DocumentTarget) -> bool:
@@ -552,6 +570,7 @@ class Workspace:
         originalName: str | None = None,
         *,
         independent: bool = False,
+        derivedFromRevisionId: str | None = None,
     ) -> WorkspaceDocument:
         original = revision
         if capture is not None and revision.sourceOrdinal is not None:
@@ -560,6 +579,7 @@ class Workspace:
             originalName = original.description if original.sourceFormat == "fasta" else original.name
         return WorkspaceDocument(
             str(uuid4()), DocumentSession(revision), originalName, capture, isDraft, independent,
+            derivedFromRevisionId=derivedFromRevisionId,
         )
 
     def _publish(
@@ -601,12 +621,16 @@ class Workspace:
 
     def openRevision(
         self, revision: SequenceRevision, *, capture: SequenceImportResult | None = None,
-        isDraft: bool = False,
+        isDraft: bool = False, derivedFromRevisionId: str | None = None,
     ) -> WorkspaceDocument:
         """Open an in-memory revision, reusing an existing exact clean tab when possible."""
         document = self._findOpen(revision.revisionId, expected=revision)
         if document is None or isDraft:
-            document = self._newDocument(revision, capture, isDraft)
+            document = self._newDocument(
+                revision, capture, isDraft, derivedFromRevisionId=derivedFromRevisionId,
+            )
+        elif derivedFromRevisionId is not None and document.derivedFromRevisionId is None:
+            document.derivedFromRevisionId = derivedFromRevisionId
         self._publish((document,), {})
         return document
 

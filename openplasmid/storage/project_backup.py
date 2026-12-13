@@ -24,7 +24,11 @@ from openplasmid.domain.sequence import SequenceRevision
 from openplasmid.io.atomic_io import restoreWindowsInheritedDacl
 from openplasmid.io.file_sync import syncDescriptor, syncDirectory, syncFilePath
 from openplasmid.operations.conversion import GeneticCodePreference
-from openplasmid.storage.project_assembly import loadAssemblyRun, verifyAssemblyRuns
+from openplasmid.storage.project_assembly import (
+    loadAssemblyRun,
+    verifyAssemblyRuns,
+    verifyEndModificationSteps,
+)
 from openplasmid.storage.project_core import (
     DATABASE_FILENAME,
     ProjectError,
@@ -520,6 +524,9 @@ def verifyProject(
         _verifyRequests(connection, intakeKeys)
         verifyExportRows(connection)
         verifyStoredRuns(
+            connection, root, snapgeneSources=snapgeneSources, snapgeneLock=snapgeneLock,
+        )
+        verifyEndModificationSteps(
             connection, root, snapgeneSources=snapgeneSources, snapgeneLock=snapgeneLock,
         )
         if version >= 4:

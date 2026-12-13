@@ -106,6 +106,8 @@ class ProjectedChromatogram:
     ) -> None:
         trace = placement.trace
         self.sampleName = trace.sampleName
+        self.origin = trace.origin
+        self.isSyntheticPileup = trace.origin == "synthetic_pileup"
         self.strand = -placement.strand if reverse else placement.strand
         self._sequence = reverseComplementBases(trace.sequence, "DNA") if reverse else trace.sequence
         self._qualities = trace.qualities[::-1] if reverse else trace.qualities
@@ -199,7 +201,8 @@ class ProjectedChromatogram:
         signals = tuple(max(0, int(channel[scan])) for channel in self._sampleChannels())
         total = sum(signals)
         shares = " · ".join(f"{base} {signal / total:.0%}" for base, signal in zip("ACGT", signals, strict=True)) if total else ""
-        return (f"{self.sampleName} · Position {anchor.sourcePosition + 1:,} · Base {self._sequence[call]} · {quality}\n"
+        originTag = " · Synthetic pileup (from FASTQ)" if self.isSyntheticPileup else ""
+        return (f"{self.sampleName} · Position {anchor.sourcePosition + 1:,} · Base {self._sequence[call]} · {quality}{originTag}\n"
                 + (f"Positive peak signal · {shares}" if shares else "No positive peak signal"))
 
     def estimateDrawItems(self, start: int, end: int, cellWidth: float) -> int:

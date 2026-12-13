@@ -60,6 +60,7 @@ class AlignmentDocument:
     revision: SequenceRevision
     name: str
     sourceGeneration: int = 0
+    derivedFromRevisionId: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,10 +154,27 @@ class AlignmentSession:
         self._selectFirstAvailable()
 
     def initialize(self, activeDocumentId: str | None) -> None:
-        """Prefer the active tab as reference and preselect a query only if one is eligible."""
+        """Prefer the active tab as reference, or its WT parent if active was derived from an open tab."""
         if self._initialized or not self._documents:
             return
         self._initialized = True
+        if activeDocumentId in self._documents:
+            activeDoc = self._documents[activeDocumentId]
+            derivedFromId = activeDoc.derivedFromRevisionId
+            if derivedFromId is not None:
+                parentId = next(
+                    (
+                        docId for docId, doc in self._documents.items()
+                        if docId != activeDocumentId
+                        and doc.revision.revisionId == derivedFromId
+                        and doc.revision.moleculeType == activeDoc.revision.moleculeType
+                    ),
+                    None,
+                )
+                if parentId is not None:
+                    self.setReference(AlignmentSelection(parentId))
+                    self.setQuery(activeDocumentId, True)
+                    return
         referenceId = (activeDocumentId if activeDocumentId in self._documents
                        else next(iter(self._documents)))
         self.setReference(AlignmentSelection(referenceId))
@@ -293,6 +311,34 @@ class AlignmentSession:
         if self.resultFor(queryId) is None:
             return False
         self._activeQueryId, self._activeRetainedId = queryId, None
+        return True
+
+    def swapReferenceAndActiveQuery(self) -> bool:
+        """Swap the current reference document with the active (or sole) query document."""
+        if self._reference is None or not self._pairs:
+            return False
+        queryId = self._activeQueryId
+        if queryId is None or queryId not in self._pairs:
+            if len(self._pairs) == 1:
+                queryId = next(iter(self._pairs))
+            else:
+                return False
+        if queryId not in self._documents or self._reference.documentId not in self._documents:
+            return False
+        oldRef = self._reference
+        oldQuery = self._pairs[queryId].selection
+        extraQueries = [pair.selection for docId, pair in self._pairs.items() if docId != queryId]
+        self.setReference(
+            AlignmentSelection(queryId, featureId=oldQuery.featureId, reverse=oldQuery.reverse)
+        )
+        self.setQuery(oldRef.documentId, True)
+        self.setQueryRegion(
+            AlignmentSelection(oldRef.documentId, featureId=oldRef.featureId, reverse=oldRef.reverse)
+        )
+        for selection in extraQueries:
+            if self._compatibleQuery(selection.documentId):
+                self.setQuery(selection.documentId, True)
+                self.setQueryRegion(selection)
         return True
 
     def retainResult(self, queryId: str | None = None) -> RetainedAlignment | None:

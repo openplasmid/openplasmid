@@ -286,6 +286,7 @@ def _buildHistoryReportDocument(
         document["user_reported_gibson_records"] = [
             {
                 "construct": _describeRevision(child),
+                "has_saved_design": child.revisionId in history.gibsonDesignRevisionIds,
                 "parents": [
                     {"role": "backbone" if index == 0 else "insert", **_describeRevision(parent)}
                     for index, parent in enumerate(parents)

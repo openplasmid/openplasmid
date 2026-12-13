@@ -7,8 +7,8 @@
 <desc>Circular map · 0° clockwise · 1× · all feature types, primer features
 Full record · 4,500 nt · No selection
 532 × 249 px
-Record b4678835-fa64-4602-91b7-e10caebb2945
-Revision ff9dfd6a-e2cd-4194-bf86-7e1d153c65f1</desc>
+Record 5bda5ba9-46d2-48b7-a877-8091a42089a1
+Revision a0855df9-0761-4923-a786-40c34a3e6fb7</desc>
 <rect width="532" height="249" fill="#ffffff"/>
 <circle class="map-backbone" cx="266.000" cy="124.500" r="77.385" fill="none" stroke="#475569" stroke-width="2"/>
 <g class="experiment-part-track"><title>Backbone · Demo vector</title>
@@ -34,11 +34,11 @@ Revision ff9dfd6a-e2cd-4194-bf86-7e1d153c65f1</desc>
 <text class="map-tick" x="229.34" y="121.04" text-anchor="middle" fill="#334155" font-size="10" font-weight="400">3,500</text>
 <line x1="229.21" y1="80.66" x2="226.00" y2="76.83" stroke="#475569" stroke-width="0.9"/>
 <text class="map-tick" x="242.07" y="98.98" text-anchor="middle" fill="#334155" font-size="10" font-weight="400">4,000</text>
-<polyline points="265.10,25.50 265.01,15.50 142.99,20.00 135.99,20.00" fill="none" stroke="#475569" stroke-width="0.85" stroke-linejoin="round"/>
-<polyline points="262.40,35.54 261.59,15.58 142.99,36.00 135.99,36.00" fill="none" stroke="#475569" stroke-width="0.85" stroke-linejoin="round"/>
-<polyline points="212.57,53.28 200.58,37.31 142.99,52.00 135.99,52.00" fill="none" stroke="#475569" stroke-width="0.85" stroke-linejoin="round"/>
-<polyline points="173.35,89.60 163.99,86.08 142.99,79.00 135.99,79.00" fill="none" stroke="#475569" stroke-width="0.85" stroke-linejoin="round"/>
-<polyline points="182.13,94.63 163.31,87.93 142.99,95.00 135.99,95.00" fill="none" stroke="#475569" stroke-width="0.85" stroke-linejoin="round"/>
+<polyline points="265.10,25.50 234.98,20.00 142.99,20.00 135.99,20.00" fill="none" stroke="#475569" stroke-width="0.85" stroke-linejoin="round"/>
+<polyline points="262.40,35.54 202.36,36.00 142.99,36.00 135.99,36.00" fill="none" stroke="#475569" stroke-width="0.85" stroke-linejoin="round"/>
+<polyline points="212.57,53.28 184.60,52.00 142.99,52.00 135.99,52.00" fill="none" stroke="#475569" stroke-width="0.85" stroke-linejoin="round"/>
+<polyline points="173.35,89.60 166.94,79.00 142.99,79.00 135.99,79.00" fill="none" stroke="#475569" stroke-width="0.85" stroke-linejoin="round"/>
+<polyline points="182.13,94.63 161.06,95.00 142.99,95.00 135.99,95.00" fill="none" stroke="#475569" stroke-width="0.85" stroke-linejoin="round"/>
 <polyline points="189.24,169.61 172.02,179.73 142.99,179.73 135.99,179.73" fill="none" stroke="#475569" stroke-width="0.85" stroke-linejoin="round"/>
 <polyline points="345.44,84.30 363.26,75.28 368.71,75.28 375.71,75.28" fill="none" stroke="#475569" stroke-width="0.85" stroke-linejoin="round"/>
 <polyline points="314.19,181.04 336.71,207.46 346.66,207.46 353.66,207.46" fill="none" stroke="#475569" stroke-width="0.85" stroke-linejoin="round"/>

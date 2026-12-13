@@ -39,11 +39,13 @@ class GibsonSession:
         self._parts: list[GibsonPartSpec] = []
         self._sourceDocIds: dict[str, str | None] = {}
         self._sourceDocGenerations: dict[str, int] = {}
+        self._unresolvedReasons: dict[str, str] = {}
         self._spacers: dict[tuple[str, str], str] = {}
         self._stocks: dict[str, float] = {}
         self._ratioOverrides: dict[str, float | None] = {}
         self.settings: GibsonDesignSettings = GibsonDesignSettings()
         self.constructName: str = "Gibson construct"
+        self.loadedDesignId: str | None = None
         self.vectorMassNg: float = DEFAULT_VECTOR_MASS_NG
         self.reactionVolumeUl: float = DEFAULT_REACTION_VOLUME_UL
         self.globalInsertRatio: float | None = None
@@ -210,6 +212,7 @@ class GibsonSession:
         self._parts = [item for item in self._parts if item.partId != partId]
         self._sourceDocIds.pop(partId, None)
         self._sourceDocGenerations.pop(partId, None)
+        self._unresolvedReasons.pop(partId, None)
         self._stocks.pop(partId, None)
         self._ratioOverrides.pop(partId, None)
         self._normalizeRoles()
@@ -244,11 +247,60 @@ class GibsonSession:
         self._parts.clear()
         self._sourceDocIds.clear()
         self._sourceDocGenerations.clear()
+        self._unresolvedReasons.clear()
         self._spacers.clear()
         self._stocks.clear()
         self._ratioOverrides.clear()
         self.constructName = "Gibson construct"
+        self.loadedDesignId = None
         self.lastResult = None
+
+    @property
+    def hasUnresolvedState(self) -> bool:
+        return bool(self._unresolvedReasons)
+
+    def unresolvedReason(self, partId: str) -> str | None:
+        return self._unresolvedReasons.get(partId)
+
+    def setUnresolvedReason(self, partId: str, reason: str | None) -> None:
+        self._requirePartId(partId)
+        if reason is None:
+            self._unresolvedReasons.pop(partId, None)
+        else:
+            self._unresolvedReasons[partId] = reason
+
+    def inputFingerprint(self) -> tuple[object, ...]:
+        """Return a canonical value snapshot of current Gibson design inputs."""
+        partKeys = tuple(
+            (
+                part.partId,
+                part.role,
+                part.mode,
+                part.label,
+                part.sourceRevision.revisionId if part.sourceRevision is not None else None,
+                part.orientation,
+                part.enzymeNames,
+                part.digestFragmentIndex,
+                part.targetStart,
+                part.targetEnd,
+                part.homologyMode,
+                part.bridgePayload,
+                self._unresolvedReasons.get(part.partId),
+                self._stocks.get(part.partId),
+                self._ratioOverrides.get(part.partId),
+            )
+            for part in self._parts
+        )
+        spacers = tuple(sorted(self._spacers.items()))
+        return (
+            self.constructName,
+            partKeys,
+            spacers,
+            self.settings,
+            self.vectorMassNg,
+            self.reactionVolumeUl,
+            self.globalInsertRatio,
+        )
 
     def computeStoichiometry(self, result: GibsonDesignResult | None = None) -> GibsonReactionMix | None:
         active = result if result is not None else self.lastResult

@@ -76,8 +76,8 @@ def phosphorylateEnds(revision: SequenceRevision) -> SequenceRevision:
     return _cloneRecordWithEnds(revision, newGeom, nameSuffix=" [PNK]")
 
 
-def bluntEnds(revision: SequenceRevision) -> SequenceRevision:
-    """Simulate Klenow / T4 DNA Polymerase blunting: fill in 5' overhangs and chew back 3' overhangs."""
+def retainedBluntBounds(revision: SequenceRevision) -> tuple[int, int]:
+    """Return the (start, end) retained coordinates in ``revision`` after Klenow/T4 blunting."""
     if revision.moleculeType != "DNA" or revision.topology == "circular":
         raise ValueError("End blunting requires a linear DNA fragment.")
     geom = revision.duplexGeometry
@@ -87,13 +87,22 @@ def bluntEnds(revision: SequenceRevision) -> SequenceRevision:
     rightEnd = geom.rightEnd
     if leftEnd.kind == "unknown" or rightEnd.kind == "unknown":
         raise ValueError("Both fragment ends must have known geometry before blunting.")
-
     # 5' overhangs are filled in by polymerase (all bases in [0, len(revision)) are retained on both strands).
     # 3' overhangs are chewed back by 3'->5' exonuclease down to pairedSpan.
     retainedStart = 0 if leftEnd.kind == "5-prime-overhang" else geom.pairedSpan.start
     retainedEnd = len(revision) if rightEnd.kind == "5-prime-overhang" else geom.pairedSpan.end
     if retainedStart >= retainedEnd:
         raise ValueError("Blunting would leave an empty sequence.")
+    return retainedStart, retainedEnd
+
+
+def bluntEnds(revision: SequenceRevision) -> SequenceRevision:
+    """Simulate Klenow / T4 DNA Polymerase blunting: fill in 5' overhangs and chew back 3' overhangs."""
+    retainedStart, retainedEnd = retainedBluntBounds(revision)
+    geom = revision.duplexGeometry
+    assert geom is not None and geom.leftEnd is not None and geom.rightEnd is not None
+    leftEnd = geom.leftEnd
+    rightEnd = geom.rightEnd
 
     newSeq = revision.sequence[retainedStart:retainedEnd]
     fullSpan = FragmentSpan(0, len(newSeq))

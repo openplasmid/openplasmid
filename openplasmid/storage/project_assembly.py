@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import sqlite3
 import threading
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from openplasmid.domain.provenance import OutputReference
 from openplasmid.domain.sequence import SequenceRevision
@@ -35,7 +35,9 @@ from openplasmid.storage.project_core import (
     checkedEncoding,
     encodeCanonicalJson,
     firstRecordRevision,
+    hasEndModificationTable,
     loadAnnotationStep,
+    loadEndModificationStep,
     loadOperationOutputs,
     loadOutputOrigin,
     loadRevision,
@@ -49,6 +51,7 @@ from openplasmid.storage.project_core import (
 from openplasmid.storage.project_edits import AnnotationEvidence
 from openplasmid.storage.project_pcr import CertifiedPcrRun
 from openplasmid.storage.project_runs import CertifiedRestrictionRun
+from openplasmid.storage.project_schema import END_MODIFICATION_SCHEMA
 from openplasmid.storage.revision_codec import (
     matchesRecordedProduct,
     renamedRevisionPayload,
@@ -111,20 +114,72 @@ def _assemblyInputBase(
     snapgeneSources: dict[str, dict[str, SnapgeneFeatureEvidence]] | None = None,
     snapgeneLock: threading.Lock | None = None,
 ) -> SequenceRevision:
-    """Walk all recorded annotation steps back to the unedited input snapshot."""
-    if projectHeader(connection) < 6:
+    """Walk recorded annotation and end-modification steps back to the underlying snapshot."""
+    hasAnnotations = projectHeader(connection) >= 6
+    hasEndMods = hasEndModificationTable(connection)
+    if not hasAnnotations and not hasEndMods:
         return revision
     seen = {revision.revisionId}
-    while (step := loadAnnotationStep(connection, revision.revisionId)) is not None:
-        parentId = step[0]
+    while True:
+        step = loadAnnotationStep(connection, revision.revisionId) if hasAnnotations else None
+        if step is not None:
+            parentId = step[0]
+        elif hasEndMods and (endStep := loadEndModificationStep(connection, revision.revisionId)) is not None:
+            parentId = endStep[0]
+        else:
+            break
         if parentId in seen:
-            raise ProjectError(f"Circular annotation ancestry at revision {parentId!r}.")
+            raise ProjectError(f"Circular input ancestry at revision {parentId!r}.")
         seen.add(parentId)
         revision = loadRevision(
             connection, root, parentId,
             snapgeneSources=snapgeneSources, snapgeneLock=snapgeneLock,
         )
     return revision
+
+
+@dataclass(frozen=True, slots=True)
+class EndModificationStep:
+    """One recorded CIP/PNK/Blunt end-modification link from parent fragment to modified revision."""
+
+    child: SequenceRevision
+    parent: SequenceRevision
+    kind: Literal["CIP", "PNK", "Blunt"]
+    retainedStart: int
+    retainedEnd: int
+
+
+def verifyEndModificationSteps(
+    connection: sqlite3.Connection,
+    root: Path,
+    *,
+    snapgeneSources: dict[str, dict[str, SnapgeneFeatureEvidence]] | None = None,
+    snapgeneLock: threading.Lock | None = None,
+) -> None:
+    """Verify every recorded row in ``end_modification_steps`` against stored snapshots."""
+    if not hasEndModificationTable(connection):
+        return
+    for row in connection.execute(
+        "SELECT child_revision_id, parent_revision_id, modification_kind, retained_start, retained_end "
+        "FROM end_modification_steps"
+    ):
+        childId = row["child_revision_id"]
+        parentId = row["parent_revision_id"]
+        kind = row["modification_kind"]
+        start = row["retained_start"]
+        end = row["retained_end"]
+        child = loadRevision(connection, root, childId, snapgeneSources=snapgeneSources, snapgeneLock=snapgeneLock)
+        parent = loadRevision(connection, root, parentId, snapgeneSources=snapgeneSources, snapgeneLock=snapgeneLock)
+        if kind not in ("CIP", "PNK", "Blunt") or child.outputReference is not None:
+            raise ProjectError(f"Invalid end-modification step for revision {childId!r}.")
+        if (
+            type(start) is not int
+            or type(end) is not int
+            or not 0 <= start < end <= len(parent)
+            or end - start != len(child)
+            or child.sequence != parent.sequence[start:end]
+        ):
+            raise ProjectError(f"End-modification coordinates conflict with snapshots for {childId!r}.")
 
 
 def loadAssemblyRun(
@@ -266,16 +321,17 @@ class ProjectAssemblyMixin:
         ancestorViews: tuple[tuple[str, GelViewSettings], ...] = (),
         ancestorAnnotations: tuple[AnnotationEvidence, ...] = (),
         directInputs: tuple[SequenceRevision, ...] = (),
+        endModifications: tuple[EndModificationStep, ...] = (),
         timeout: float = 30.0,
     ) -> AssemblyRun:
         """Atomically commit a certified assembly run and its exact named product.
 
         Every pinned input revision (and its generating preparation run, if any) must
         already exist in the project with an identical snapshot, or be supplied via
-        ``ancestors``, ``ancestorCaptures``, ``ancestorAnnotations``, or ``directInputs``.
-        Each capture is paired with its independent-intake flag. All evidence is
-        registered in the same transaction. The same ``requestId`` with the identical
-        run and name returns the committed run.
+        ``ancestors``, ``ancestorCaptures``, ``ancestorAnnotations``, ``directInputs``,
+        or ``endModifications``. Each capture is paired with its independent-intake flag.
+        All evidence is registered in the same transaction. The same ``requestId`` with
+        the identical run and name returns the committed run.
         """
         certified = self._certifyAssemblyForSave(
             result, name, requestId=requestId, certification=certification,
@@ -283,6 +339,7 @@ class ProjectAssemblyMixin:
         preparedAncestors = self._prepareAssemblyAncestors(
             certified.result, ancestors, ancestorCaptures,
             annotations=ancestorAnnotations, directInputs=directInputs,
+            endModifications=endModifications,
         )
 
         with self._write(timeout=timeout) as connection:
@@ -300,9 +357,25 @@ class ProjectAssemblyMixin:
                 views=ancestorViews,
                 annotations=ancestorAnnotations,
                 directInputs=directInputs,
+                endModifications=endModifications,
             )
             self._verifyAssemblyPinnedInputs(connection, certified.result)
             return self._insertAssemblyRows(connection, certified, requestId=requestId)
+
+    def getEndModificationStep(
+        self: ProjectStoreProtocol, revisionId: str,
+    ) -> tuple[SequenceRevision, str, int, int] | None:
+        """Load the predecessor, modification kind, and retained bounds if stored."""
+        with self._read() as connection:
+            step = loadEndModificationStep(connection, revisionId)
+            if step is None:
+                return None
+            return (
+                self._loadRevision(connection, step[0]),
+                str(step[1]),
+                int(step[2]),
+                int(step[3]),
+            )
 
     def _certifyAssemblyForSave(
         self,
@@ -547,16 +620,44 @@ class ProjectAssemblyMixin:
         *,
         annotations: tuple[AnnotationEvidence, ...] = (),
         directInputs: tuple[SequenceRevision, ...] = (),
+        endModifications: tuple[EndModificationStep, ...] = (),
     ) -> tuple[RestrictionDigest | PcrRun | SavedDigestion, ...]:
         """Validate and topologically order staged multi-parent ancestor runs."""
         inputIds = {spec.inputRevision.revisionId for spec in result.plan.occurrences}
+        endModByChild: dict[str, EndModificationStep] = {}
+        endModParents: set[str] = set()
+        for step in endModifications:
+            if not isinstance(step, EndModificationStep):
+                raise ProjectError("End-modification steps must be EndModificationStep entries.")
+            if (
+                step.kind not in ("CIP", "PNK", "Blunt")
+                or step.child.outputReference is not None
+                or not 0 <= step.retainedStart < step.retainedEnd <= len(step.parent)
+                or step.retainedEnd - step.retainedStart != len(step.child)
+                or step.child.sequence != step.parent.sequence[step.retainedStart:step.retainedEnd]
+            ):
+                raise ProjectError(f"Invalid end-modification step for revision {step.child.revisionId!r}.")
+            prior = endModByChild.get(step.child.revisionId)
+            if prior is not None:
+                if (
+                    not sameRevisionSnapshot(prior.child, step.child)
+                    or not sameRevisionSnapshot(prior.parent, step.parent)
+                    or (prior.kind, prior.retainedStart, prior.retainedEnd)
+                    != (step.kind, step.retainedStart, step.retainedEnd)
+                ):
+                    raise ProjectError(f"Conflicting end-modification steps for {step.child.revisionId!r}.")
+            else:
+                endModByChild[step.child.revisionId] = step
+            endModParents.add(step.parent.revisionId)
+
+        allowedDirectIds = inputIds | endModParents
         for rev in directInputs:
             if not isinstance(rev, SequenceRevision):
                 raise ProjectError("Direct assembly inputs must be SequenceRevision snapshots.")
             if (
                 rev.outputReference is not None
                 or rev.sourceArtifactId is not None
-                or rev.revisionId not in inputIds
+                or rev.revisionId not in allowedDirectIds
             ):
                 raise ProjectError(
                     "Direct assembly inputs must be unanchored revisions used by the assembly plan."
@@ -569,13 +670,22 @@ class ProjectAssemblyMixin:
             self._validateAnnotationEvidence(evidence, evidence.history[-1])
             bases[evidence.history[-1].revisionId] = evidence.history[0]
 
+        def peelInputBase(rev: SequenceRevision) -> SequenceRevision:
+            seen: set[str] = set()
+            while rev.revisionId not in seen:
+                seen.add(rev.revisionId)
+                if rev.revisionId in endModByChild:
+                    rev = endModByChild[rev.revisionId].parent
+                elif rev.revisionId in bases:
+                    rev = bases[rev.revisionId]
+                else:
+                    return rev
+            raise ProjectError(f"Circular staged ancestry at revision {rev.revisionId!r}.")
+
         normalized, byOpId, opParents, snapshots = indexAncestorGraph(
             ancestors, bases, checkDigestion=self._checkedDigestion,
         )
-        inputBases = (
-            bases.get(spec.inputRevision.revisionId, spec.inputRevision)
-            for spec in result.plan.occurrences
-        )
+        inputBases = (peelInputBase(spec.inputRevision) for spec in result.plan.occurrences)
         entryOperationIds = [
             base.outputReference.operationId
             for base in inputBases
@@ -594,6 +704,8 @@ class ProjectAssemblyMixin:
             *(spec.inputRevision for spec in result.plan.occurrences),
             *snapshots,
             *bases.values(),
+            *(step.parent for step in endModByChild.values()),
+            *(step.child for step in endModByChild.values()),
         ]
         for capture, independent in captures:
             if type(independent) is not bool:
@@ -618,6 +730,7 @@ class ProjectAssemblyMixin:
         views: tuple[tuple[str, GelViewSettings], ...] = (),
         annotations: tuple[AnnotationEvidence, ...] = (),
         directInputs: tuple[SequenceRevision, ...] = (),
+        endModifications: tuple[EndModificationStep, ...] = (),
     ) -> None:
         certified, stagedViews = validateStagedViewsAndCerts(
             ancestors,
@@ -652,19 +765,58 @@ class ProjectAssemblyMixin:
                 callbacks, connection, item, annotations, certified, stagedViews,
             )
         inputIds = {spec.inputRevision.revisionId for spec in result.plan.occurrences}
+        neededRevIds = inputIds | {step.parent.revisionId for step in endModifications}
         for evidence in annotations:
-            if evidence.history and evidence.history[-1].revisionId in inputIds:
+            if evidence.history and evidence.history[-1].revisionId in neededRevIds:
                 self._storeAnnotationEvidence(connection, evidence, stagingId)
         for rev in directInputs:
             if (
                 rev.outputReference is None
                 and rev.sourceArtifactId is None
-                and rev.revisionId in inputIds
+                and rev.revisionId in neededRevIds
                 and connection.execute(
                     "SELECT 1 FROM revisions WHERE revision_id = ?", (rev.revisionId,),
                 ).fetchone() is None
             ):
                 self._storeRevision(connection, rev, isPortableEvidence=True)
+
+        if endModifications:
+            connection.execute(END_MODIFICATION_SCHEMA)
+            byChild = {step.child.revisionId: step for step in endModifications}
+            orderedSteps: list[EndModificationStep] = []
+            visited: set[str] = set()
+
+            def _visitStep(step: EndModificationStep) -> None:
+                if step.child.revisionId in visited:
+                    return
+                if step.parent.revisionId in byChild:
+                    _visitStep(byChild[step.parent.revisionId])
+                visited.add(step.child.revisionId)
+                orderedSteps.append(step)
+
+            for step in endModifications:
+                _visitStep(step)
+
+            for step in orderedSteps:
+                if step.parent.outputReference is not None:
+                    self._storeOutputAdoptionCandidate(connection, step.parent)
+                elif (
+                    connection.execute(
+                        "SELECT 1 FROM revisions WHERE revision_id = ?", (step.parent.revisionId,),
+                    ).fetchone() is None
+                ):
+                    self._storeRevision(connection, step.parent, isPortableEvidence=True)
+                self._storeRevision(connection, step.child, isPortableEvidence=True)
+                existing = loadEndModificationStep(connection, step.child.revisionId)
+                expectedRow = (step.parent.revisionId, step.kind, step.retainedStart, step.retainedEnd)
+                if existing is not None:
+                    if tuple(existing) != expectedRow:
+                        raise ProjectError(f"Conflicting end-modification ancestry for {step.child.revisionId!r}.")
+                else:
+                    connection.execute(
+                        "INSERT INTO end_modification_steps VALUES (?, ?, ?, ?, ?)",
+                        (step.child.revisionId, *expectedRow),
+                    )
 
     def _assemblyInputBase(
         self, connection: sqlite3.Connection, revision: SequenceRevision,

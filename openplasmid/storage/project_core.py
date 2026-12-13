@@ -453,6 +453,27 @@ def loadAnnotationStep(connection: sqlite3.Connection, revisionId: str) -> sqlit
     ).fetchone()
 
 
+def hasEndModificationTable(connection: sqlite3.Connection) -> bool:
+    """Return whether the optional end_modification_steps table exists in this database."""
+    return (
+        connection.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'end_modification_steps'",
+        ).fetchone()
+        is not None
+    )
+
+
+def loadEndModificationStep(connection: sqlite3.Connection, revisionId: str) -> sqlite3.Row | None:
+    """Load the parent_revision_id, modification_kind, and retained bounds for revisionId, if present."""
+    if not hasEndModificationTable(connection):
+        return None
+    return connection.execute(
+        "SELECT parent_revision_id, modification_kind, retained_start, retained_end "
+        "FROM end_modification_steps WHERE child_revision_id = ?",
+        (revisionId,),
+    ).fetchone()
+
+
 def storedFeatureStrands(revision: SequenceRevision, featureIds: set[str]) -> dict[str, int | None]:
     """Return stored location strands keyed by featureId for the requested featureIds."""
     return {

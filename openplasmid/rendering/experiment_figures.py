@@ -1111,7 +1111,7 @@ _ANCESTRY_TILE_LIMIT = 474
 _ANCESTRY_CARD_LINKS = 13
 _HISTORY_OPERATIONS = {
     "digest": "Restriction digest", "pcr": "PCR", "assembly": "Assembly",
-    "annotation": "Annotation edit", "name": "Name edit",
+    "annotation": "Annotation edit", "name": "Name edit", "end_modification": "End modification",
 }
 _HISTORY_EVIDENCE = {
     "source": "Source snapshot", "recorded": "Recorded evidence", "missing": "Missing evidence",

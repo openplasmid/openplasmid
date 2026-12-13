@@ -1,7 +1,10 @@
 """Pin source revisions in the backbone and insert slots of an Assembly session."""
 
+from __future__ import annotations
+
 from dataclasses import InitVar, dataclass, fields, is_dataclass, replace
 from itertools import pairwise
+from typing import Literal
 from uuid import uuid4
 
 from openplasmid.application.pcr_session import AssemblyPcrInput
@@ -67,6 +70,10 @@ class AssemblySource:
     value: SequenceRevision | AssemblyDigestInput | AssemblyPcrInput
     recordedIndex: InitVar[int | None] = None
     sourceOriginOffsets: tuple[int, ...] = ()
+    upstreamSource: AssemblySource | None = None
+    endModification: Literal["CIP", "PNK", "Blunt"] | None = None
+    retainedStart: int = 0
+    retainedEnd: int | None = None
 
     def __post_init__(self, recordedIndex: int | None) -> None:
         if not isAssemblySource(self.revision):
@@ -81,6 +88,21 @@ class AssemblySource:
             raise ValueError(
                 "sourceOriginOffsets must be a tuple of valid zero-based input indices."
             )
+        if (self.upstreamSource is None) != (self.endModification is None):
+            raise ValueError("upstreamSource and endModification must be provided together.")
+        if self.upstreamSource is not None:
+            if not isinstance(value, SequenceRevision):
+                raise ValueError("End-modified assembly sources must hold the modified SequenceRevision.")
+            parentRev = self.upstreamSource.revision
+            endBound = len(parentRev) if self.retainedEnd is None else self.retainedEnd
+            object.__setattr__(self, "retainedEnd", endBound)
+            if (
+                type(self.retainedStart) is not int
+                or type(endBound) is not int
+                or not 0 <= self.retainedStart < endBound <= len(parentRev)
+                or endBound - self.retainedStart != len(self.revision)
+            ):
+                raise ValueError("End-modified assembly source retained bounds must match the child length.")
         if isinstance(value, SequenceRevision):
             return
         if isinstance(value, AssemblyDigestInput):

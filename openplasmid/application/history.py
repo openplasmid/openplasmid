@@ -4,7 +4,10 @@ from collections.abc import Callable
 from dataclasses import replace
 
 from openplasmid.domain.fragments import DNAFragment
-from openplasmid.domain.golden_gate_record import reconcileGoldenGateDesignLineage
+from openplasmid.domain.golden_gate_record import (
+    reconcileGoldenGateDesignLineage,
+    unrecordedGoldenGateDraftSlots,
+)
 from openplasmid.domain.primers import PrimerRevision, isSupportedPrimerModification
 from openplasmid.domain.sequence import MethylationState, SequenceRevision
 from openplasmid.operations.assembly import AssemblyRun
@@ -27,7 +30,7 @@ from openplasmid.operations.history import (
 )
 from openplasmid.operations.pcr import PcrProduct, PcrRun, PcrSourceRole
 from openplasmid.operations.restriction import RestrictionDigest
-from openplasmid.storage.project_assembly import verifyAssemblyRunEvidence
+from openplasmid.storage.project_assembly import EndModificationStep, verifyAssemblyRunEvidence
 from openplasmid.storage.project_core import ProjectError
 from openplasmid.storage.project_edits import AnnotationStep, validateAnnotationStep
 from openplasmid.storage.projects import ProjectRepository
@@ -408,10 +411,58 @@ def _inspectAnnotation(
     ), (parent,)
 
 
+_END_MOD_LABELS = {
+    "CIP": "5′ dephosphorylation (CIP / rSAP)",
+    "PNK": "5′ phosphorylation (T4 PNK)",
+    "Blunt": "Klenow / T4 polymerase blunting",
+}
+
+
+def _inspectEndModification(
+    node: HistoryNode,
+    revision: SequenceRevision,
+    project: ProjectRepository | None,
+    endModSteps: dict[str, EndModificationStep],
+) -> tuple[HistoryNode, tuple[SequenceRevision, ...]] | None:
+    step = None
+    if node.isPersisted and project is not None:
+        try:
+            step = project.getEndModificationStep(revision.revisionId)
+        except (ValueError, KeyError) as error:
+            return replace(node, status="malformed", detail=str(error), checkStoredEvidence=True), ()
+    storedStep = step is not None
+    if step is None and revision.revisionId in endModSteps:
+        retained = endModSteps[revision.revisionId]
+        if not sameRevisionSnapshot(retained.child, revision):
+            detail = "The end-modification step conflicts with the exact revision."
+            return replace(node, status="malformed", detail=detail), ()
+        step = (retained.parent, retained.kind, retained.retainedStart, retained.retainedEnd)
+    if step is None:
+        return None
+    parent, kind, retainedStart, retainedEnd = step
+    summary = _END_MOD_LABELS.get(kind, f"End modification ({kind})")
+    source = HistoryInput(
+        "parent", parent.revisionId, parent.name,
+        (HistorySpan((retainedStart, retainedEnd), (0, len(revision)), 1),) if len(revision) else (),
+    )
+    return replace(
+        node,
+        reference=None,
+        status="recorded",
+        operation="end_modification",
+        inputs=(source,),
+        detail="Stored project evidence." if storedStep else "Session evidence.",
+        operationSummary=summary,
+        settings=(("Modification", summary),),
+        checkStoredEvidence=storedStep,
+    ), (parent,)
+
+
 def _inspectNode(
     revision: SequenceRevision, project: ProjectRepository | None,
     sessionRuns: dict[str, RecordedRun], editSteps: dict[str, AnnotationStep],
     checkpoint: Callable[[], None],
+    endModSteps: dict[str, EndModificationStep] | None = None,
 ) -> tuple[HistoryNode, tuple[SequenceRevision, ...]]:
     reference = revision.outputReference
     node = HistoryNode(revision, reference, "source", "No generating operation was recorded.", False)
@@ -432,6 +483,9 @@ def _inspectNode(
     annotated = _inspectAnnotation(node, revision, project, editSteps)
     if annotated is not None:
         return annotated
+    endModified = _inspectEndModification(node, revision, project, endModSteps or {})
+    if endModified is not None:
+        return endModified
     if reference is None:
         return replace(node, checkStoredEvidence=node.isPersisted), ()
     run = None
@@ -508,6 +562,11 @@ def _verifyStoredEvidence(
         }
         if {key: record.parentRevisionIds for key, record in current.items()} != expected:
             raise HistoryEvidenceChanged("Reported Gibson parentage changed. Refresh History.")
+        expectedGibsonDesigns = frozenset(
+            childId for childId in expected if project.gibsonDesign(childId) is not None
+        )
+        if expectedGibsonDesigns != history.gibsonDesignRevisionIds:
+            raise HistoryEvidenceChanged("Recorded Gibson design snapshot changed. Refresh History.")
         if expected:
             project.verifyRevisionSnapshots(tuple(history.gibsonSnapshots().values()))
 
@@ -548,6 +607,7 @@ def _verifyStoredEvidence(
 def resolveHistory(
     revision: SequenceRevision, project: ProjectRepository | None,
     *, runs: tuple[RecordedRun, ...] = (), annotationSteps: tuple[AnnotationStep, ...] = (),
+    endModificationSteps: tuple[EndModificationStep, ...] = (),
     isCanceled: Callable[[], bool] | None = None,
 ) -> RecordedHistory:
     """Follow applied annotation edits and exact digest, PCR, and assembly references without mutating state.
@@ -563,6 +623,7 @@ def resolveHistory(
     rootRevisionId = revision.revisionId
     sessionRuns = {run.operationId: run for run in runs}
     editSteps = {step.revision.revisionId: step for step in annotationSteps}
+    endModSteps = {step.child.revisionId: step for step in endModificationSteps}
     resolved: dict[str, HistoryNode] = {}
     ordered: list[HistoryNode] = []
     active: set[str] = set()
@@ -579,7 +640,7 @@ def resolveHistory(
             checkpoint()
             active.add(revisionId)
             inspectedNode, inspectedParents = _inspectNode(
-                current, project, sessionRuns, editSteps, checkpoint,
+                current, project, sessionRuns, editSteps, checkpoint, endModSteps,
             )
             cyclicParent = next((parent for parent in inspectedParents if parent.revisionId in active), None)
             if cyclicParent is not None:
@@ -612,6 +673,7 @@ def resolveHistory(
     checkpoint()
     snapshots = {node.revision.revisionId: node.revision for node in ordered if node.isPersisted and node.canOpenSnapshot}
     pedigree = []
+    gibsonDesignIds: set[str] = set()
     ggPedigree = []
     if project is not None and snapshots:
         records, ggRecords = _expandReportedPedigreeGraphs(project, tuple(snapshots), checkpoint)
@@ -620,6 +682,8 @@ def resolveHistory(
                 checkpoint()
                 if revisionId not in snapshots:
                     snapshots[revisionId] = project.getRevision(revisionId)
+            if project.gibsonDesign(childId) is not None:
+                gibsonDesignIds.add(childId)
             pedigree.append((snapshots[childId], tuple(snapshots[key] for key in record.parentRevisionIds)))
         if ggRecords:
             namedDnaIds = set(project.namedRevisionNames(moleculeType="DNA"))
@@ -632,6 +696,9 @@ def resolveHistory(
                     snapshots[revisionId] = project.getRevision(revisionId)
             ggDesign = project.goldenGateDesign(childId)
             discrepancies = reconcileGoldenGateDesignLineage(
+                ggRecord, ggDesign, knownRevisionIds=namedDnaIds,
+            )
+            unrecordedDrafts = unrecordedGoldenGateDraftSlots(
                 ggRecord, ggDesign, knownRevisionIds=namedDnaIds,
             )
             ggParents = tuple(
@@ -651,6 +718,7 @@ def resolveHistory(
                 protocolMode=ggDesign.protocolMode if ggDesign is not None else None,
                 grammarPreset=ggDesign.grammarPreset if ggDesign is not None else None,
                 discrepancies=discrepancies,
+                unrecordedDraftSlots=unrecordedDrafts,
             ))
     return RecordedHistory(
         rootRevisionId,
@@ -658,4 +726,5 @@ def resolveHistory(
         _verifier=_verifyStoredEvidence,
         gibsonPedigree=tuple(pedigree),
         goldenGatePedigree=tuple(ggPedigree),
+        gibsonDesignRevisionIds=frozenset(gibsonDesignIds),
     )

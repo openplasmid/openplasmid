@@ -51,7 +51,7 @@ from openplasmid.storage.catalogues import loadDnaLadders
 _MISSING = "—"
 _OPERATIONS = {
     "digest": "Restriction digest", "pcr": "PCR amplification", "assembly": "Ligation assembly",
-    "annotation": "Annotation edit", "name": "Rename",
+    "annotation": "Annotation edit", "name": "Rename", "end_modification": "End modification",
 }
 _END_MODES = {"unknown": "Uncharacterized", "blunt": "Blunt", "taq_3prime_a": "Taq 3′-A overhang"}
 _POLYMERASES = {
@@ -618,7 +618,7 @@ def _upstreamTrace(
     while node is not None and node.revision.revisionId not in seen:
         trail.append(node)
         seen.add(node.revision.revisionId)
-        if node.status != "recorded" or node.operation not in ("digest", "annotation", "name"):
+        if node.status != "recorded" or node.operation not in ("digest", "annotation", "name", "end_modification"):
             break
         parent = next((item for item in node.inputs if item.role in ("template", "parent")), None)
         node = byRevision.get(parent.sourceRevisionId) if parent is not None else None
@@ -1261,6 +1261,10 @@ def buildHistoryReport(
     nodes = history.nodes if history is not None else ()
     count = len(nodes)
     sources = sum(node.status == "source" for node in nodes)
+    gibsonDesignIds = history.gibsonDesignRevisionIds if history is not None else frozenset()
+    hasRecordedGibsonDesign = bool(
+        gibsonPedigree and all(child.revisionId in gibsonDesignIds for child, _ in gibsonPedigree)
+    )
     if any(node.status not in ("source", "recorded") for node in nodes):
         status = "Contains missing or external evidence"
     elif any(node.status == "recorded" for node in nodes):
@@ -1268,7 +1272,11 @@ def buildHistoryReport(
     elif parents:
         status = "Reported parents"
     elif gibsonPedigree:
-        status = "Self-reported Gibson / HiFi parentage"
+        status = (
+            "Recorded in-silico Gibson design"
+            if hasRecordedGibsonDesign
+            else "Self-reported Gibson / HiFi parentage"
+        )
     elif goldenGatePedigree:
         status = (
             "Designed / In-silico Golden Gate assembly"
@@ -1346,8 +1354,13 @@ def buildHistoryReport(
                 (childLabel, role, f"{name}\n{revisionId}")
                 for role, name, revisionId in _gibsonParentRows(childParents)
             )
+        gibsonTitle = (
+            "Recorded in-silico Gibson design"
+            if hasRecordedGibsonDesign
+            else "Self-reported Gibson / HiFi parentage"
+        )
         blocks.append(ReportTable(
-            "Self-reported Gibson / HiFi parentage",
+            gibsonTitle,
             ("Assembled revision", "Declared role", "Declared parent revision"),
             tuple(pedigreeRows), (2.5, 1.15, 2.5),
         ))
@@ -1356,7 +1369,13 @@ def buildHistoryReport(
         for entry in goldenGatePedigree:
             childLabel = f"{entry.product.name}\n{entry.product.revisionId}"
             if not entry.parents:
-                ggRows.append((childLabel, entry.evidenceTier, entry.enzymeName or _MISSING, _MISSING, "Synthetic / oligo duplexes only"))
+                if entry.unrecordedDraftSlots:
+                    noParentNote = f"Unrecorded draft source(s): {', '.join(entry.unrecordedDraftSlots)}"
+                elif entry.discrepancies:
+                    noParentNote = "Unrecorded draft source(s) — see lineage discrepancies"
+                else:
+                    noParentNote = "Synthetic / oligo duplexes only"
+                ggRows.append((childLabel, entry.evidenceTier, entry.enzymeName or _MISSING, _MISSING, noParentNote))
                 continue
             for p in entry.parents:
                 roleText = "Backbone" if p.partRole == "backbone" else f"Insert (slot {p.slotOrdinal})"

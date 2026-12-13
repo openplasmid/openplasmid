@@ -151,6 +151,7 @@ class GibsonPartSpec:
     targetEnd: int | None = None
     homologyMode: GibsonDsDnaHomologyMode = "append_for_synthesis"
     bridgePayload: str = ""
+    unresolved: bool = False
 
     def __post_init__(self) -> None:
         if not isValidIdentity(self.partId) or not isinstance(self.label, str):
@@ -176,7 +177,7 @@ class GibsonPartSpec:
         if self.mode == "ssdna_bridge":
             cleaned = _validateDefiniteDna(self.bridgePayload, "ssDNA bridge payload")
             object.__setattr__(self, "bridgePayload", cleaned)
-        else:
+        elif not self.unresolved:
             if not isinstance(self.sourceRevision, SequenceRevision):
                 raise ValueError(f"Part mode {self.mode!r} requires a DNA SequenceRevision source.")
             if self.sourceRevision.moleculeType != "DNA":

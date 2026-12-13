@@ -115,6 +115,39 @@ class GoldenGateSession:
             or any(part.isUnresolved for part in self._parts)
         )
 
+    def inputFingerprint(self) -> tuple[object, ...]:
+        """Return a canonical value snapshot of current Golden Gate design inputs."""
+        partKeys = tuple(
+            (
+                part.partId,
+                part.partRole,
+                part.mode,
+                part.label,
+                part.sourceRevision.revisionId if part.sourceRevision is not None else None,
+                part.sourceRevisionId,
+                part.start,
+                part.end,
+                part.reverseComplement,
+                part.selectedFragmentIndex,
+                part.inlineSequence,
+                part.leftOverhangOverride,
+                part.rightOverhangOverride,
+                part.fivePrimePhosphorylated,
+                part.stockNgPerUl,
+                part.molarConcentrationUm,
+                part.molarRatioOverride,
+                part.unresolvedRevisionId,
+                part.unresolvedReason,
+            )
+            for part in self._parts
+        )
+        return (
+            partKeys,
+            self.settings,
+            tuple(sorted(self._unsupportedSettingReasons.items())),
+            tuple(sorted((k, repr(v)) for k, v in self.rawUnsupportedSettings.items())),
+        )
+
     def clear(self) -> None:
         self._parts.clear()
         self.settings = GoldenGateDesignSettings()

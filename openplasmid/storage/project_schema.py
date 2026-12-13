@@ -217,6 +217,17 @@ CREATE TABLE IF NOT EXISTS annotation_steps (
 )
 """
 
+END_MODIFICATION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS end_modification_steps (
+    child_revision_id TEXT PRIMARY KEY NOT NULL REFERENCES revisions (revision_id),
+    parent_revision_id TEXT NOT NULL REFERENCES revisions (revision_id),
+    modification_kind TEXT NOT NULL CHECK (modification_kind IN ('CIP', 'PNK', 'Blunt')),
+    retained_start INTEGER NOT NULL CHECK (retained_start >= 0),
+    retained_end INTEGER NOT NULL CHECK (retained_end > retained_start),
+    CHECK (child_revision_id <> parent_revision_id)
+)
+"""
+
 DECLARED_PARENT_SCHEMA = """
 CREATE TABLE IF NOT EXISTS declared_parents (
     child_revision_id TEXT NOT NULL REFERENCES named_records(revision_id),

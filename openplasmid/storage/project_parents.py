@@ -142,6 +142,11 @@ def verifyCrossTableLineageAcyclic(
             "SELECT child_revision_id, parent_revision_id FROM annotation_steps"
         ):
             _addEdge(childId, parentId)
+    if _tableExists(connection, "end_modification_steps"):
+        for childId, parentId in connection.execute(
+            "SELECT child_revision_id, parent_revision_id FROM end_modification_steps"
+        ):
+            _addEdge(childId, parentId)
 
     try:
         TopologicalSorter(edges).prepare()
