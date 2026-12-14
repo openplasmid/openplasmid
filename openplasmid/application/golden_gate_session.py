@@ -17,6 +17,7 @@ from openplasmid.domain.validation import isValidIdentity
 from openplasmid.operations.golden_gate import (
     GoldenGateDesignResult,
     GoldenGateDesignSettings,
+    GoldenGateOverhangFusionMode,
     GoldenGatePartSpec,
     GoldenGatePhosphorylationOption,
     MAX_FLANK_CAP_BP,
@@ -50,12 +51,20 @@ class GoldenGatePartDraft:
     inlineSequence: str = ""
     leftOverhangOverride: str = ""
     rightOverhangOverride: str = ""
+    leftFusionMode: GoldenGateOverhangFusionMode = "auto"
+    rightFusionMode: GoldenGateOverhangFusionMode = "auto"
     fivePrimePhosphorylated: GoldenGatePhosphorylationOption = "auto"
     stockNgPerUl: float = DEFAULT_DSDNA_STOCK_NG_PER_UL
     molarConcentrationUm: float | None = None
     molarRatioOverride: float | None = None
     unresolvedRevisionId: str | None = None
     unresolvedReason: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.leftFusionMode not in ("auto", "prepend", "scarless", "start_codon_aatg"):
+            raise ValueError(f"Unsupported Golden Gate leftFusionMode: {self.leftFusionMode!r}.")
+        if self.rightFusionMode not in ("auto", "prepend", "scarless", "start_codon_aatg"):
+            raise ValueError(f"Unsupported Golden Gate rightFusionMode: {self.rightFusionMode!r}.")
 
     @property
     def isUnresolved(self) -> bool:
@@ -77,6 +86,8 @@ class GoldenGatePartDraft:
             inlineSequence=self.inlineSequence,
             leftOverhangOverride=self.leftOverhangOverride,
             rightOverhangOverride=self.rightOverhangOverride,
+            leftFusionMode=self.leftFusionMode,
+            rightFusionMode=self.rightFusionMode,
             fivePrimePhosphorylated=self.fivePrimePhosphorylated,
             stockNgPerUl=self.stockNgPerUl,
             molarConcentrationUm=self.molarConcentrationUm,
@@ -132,6 +143,8 @@ class GoldenGateSession:
                 part.inlineSequence,
                 part.leftOverhangOverride,
                 part.rightOverhangOverride,
+                part.leftFusionMode,
+                part.rightFusionMode,
                 part.fivePrimePhosphorylated,
                 part.stockNgPerUl,
                 part.molarConcentrationUm,
@@ -211,6 +224,8 @@ class GoldenGateSession:
         inlineSequence: str = "",
         leftOverhangOverride: str = "",
         rightOverhangOverride: str = "",
+        leftFusionMode: GoldenGateOverhangFusionMode = "auto",
+        rightFusionMode: GoldenGateOverhangFusionMode = "auto",
     ) -> GoldenGatePartDraft:
         role: GoldenGateSnapshotPartRole = (
             partRole if partRole is not None else ("backbone" if not self._parts else "insert")
@@ -238,6 +253,8 @@ class GoldenGateSession:
             inlineSequence=inlineSequence,
             leftOverhangOverride=leftOverhangOverride,
             rightOverhangOverride=rightOverhangOverride,
+            leftFusionMode=leftFusionMode,
+            rightFusionMode=rightFusionMode,
             molarConcentrationUm=DEFAULT_OLIGO_DUPLEX_UM if mode == "oligo_duplex" else None,
         )
         self._parts.append(draft)
@@ -268,6 +285,8 @@ class GoldenGateSession:
                 inlineSequence=spec.inlineSequence,
                 leftOverhangOverride=spec.leftOverhangOverride,
                 rightOverhangOverride=spec.rightOverhangOverride,
+                leftFusionMode=spec.leftFusionMode,
+                rightFusionMode=spec.rightFusionMode,
                 fivePrimePhosphorylated=spec.fivePrimePhosphorylated,
                 stockNgPerUl=spec.stockNgPerUl,
                 molarConcentrationUm=spec.molarConcentrationUm,
@@ -361,6 +380,8 @@ class GoldenGateSession:
                 inlineSequence=part.inlineSequence,
                 leftOverhangOverride=part.leftOverhangOverride,
                 rightOverhangOverride=part.rightOverhangOverride,
+                leftFusionMode=part.leftFusionMode,
+                rightFusionMode=part.rightFusionMode,
                 fivePrimePhosphorylated=part.fivePrimePhosphorylated,
                 stockNgPerUl=part.stockNgPerUl,
                 molarConcentrationUm=part.molarConcentrationUm,
@@ -504,6 +525,8 @@ class GoldenGateSession:
                 inlineSequence=snapPart.inlineSequence,
                 leftOverhangOverride=snapPart.leftOverhangOverride,
                 rightOverhangOverride=snapPart.rightOverhangOverride,
+                leftFusionMode=snapPart.leftFusionMode,  # type: ignore[arg-type]
+                rightFusionMode=snapPart.rightFusionMode,  # type: ignore[arg-type]
                 fivePrimePhosphorylated=snapPart.fivePrimePhosphorylated,  # type: ignore[arg-type]
                 stockNgPerUl=snapPart.stockNgPerUl,
                 molarConcentrationUm=snapPart.molarConcentrationUm,

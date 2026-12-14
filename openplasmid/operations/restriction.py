@@ -602,7 +602,7 @@ def _hostMethylationFlags(methylation: MethylationState | None) -> tuple[bool, b
     """Return active (dam, dcm, cpg) blocking flags for host-methylation digests."""
     if methylation is None:
         return True, True, False
-    return methylation.dam is not False, methylation.dcm is True, methylation.cpg is True
+    return methylation.dam is not False, methylation.dcm is not False, methylation.cpg is True
 
 
 def restrictionDigestIssue(

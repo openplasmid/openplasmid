@@ -6,6 +6,7 @@ from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Generic, TypeVar
+import unicodedata
 
 from openplasmid.io.formats import SequenceImportResult
 from openplasmid.operations.conversion import DEFAULT_GENETIC_CODE, GeneticCodePreference
@@ -137,16 +138,18 @@ class RecordPreferenceStore:
         """Resolve each open document's display name and any needed disambiguator."""
         activeDocs = tuple(doc for doc in documents if doc.session.current is not None)
         names = tuple(self.displayName(doc) for doc in activeDocs)
-        nameCounts = Counter(names)
+        normNames = tuple(unicodedata.normalize("NFC", name) for name in names)
+        nameCounts = Counter(normNames)
         sourceCounts = Counter(
-            (name, doc.disambiguator) for doc, name in zip(activeDocs, names, strict=True)
+            (normName, unicodedata.normalize("NFC", doc.disambiguator))
+            for doc, normName in zip(activeDocs, normNames, strict=True)
         )
         labels: dict[str, tuple[str, str]] = {}
-        for document, name in zip(activeDocs, names, strict=True):
+        for document, name, normName in zip(activeDocs, names, normNames, strict=True):
             source = ""
-            if nameCounts[name] > 1:
+            if nameCounts[normName] > 1:
                 source = document.disambiguator
-                if sourceCounts[name, source] > 1:
+                if sourceCounts[normName, unicodedata.normalize("NFC", source)] > 1:
                     source += f" · {document.documentId[:8]}"
             labels[document.documentId] = (name, source)
         return labels

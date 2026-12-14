@@ -77,6 +77,8 @@ class GoldenGateDesignPartSnapshot:
     inlineSequence: str = ""
     leftOverhangOverride: str = ""
     rightOverhangOverride: str = ""
+    leftFusionMode: str = "auto"
+    rightFusionMode: str = "auto"
     fivePrimePhosphorylated: str = "auto"
     stockNgPerUl: float = 25.0
     molarConcentrationUm: float | None = None
@@ -104,9 +106,20 @@ class GoldenGateDesignPartSnapshot:
             val = getattr(self, optIntField)
             if val is not None and type(val) is not int:
                 raise ValueError(f"Golden Gate part snapshot {optIntField} must be an integer or None.")
-        for textField in ("inlineSequence", "leftOverhangOverride", "rightOverhangOverride", "fivePrimePhosphorylated"):
+        for textField in (
+            "inlineSequence",
+            "leftOverhangOverride",
+            "rightOverhangOverride",
+            "leftFusionMode",
+            "rightFusionMode",
+            "fivePrimePhosphorylated",
+        ):
             if type(getattr(self, textField)) is not str:
                 raise ValueError(f"Golden Gate part snapshot {textField} must be a string.")
+        if self.leftFusionMode not in ("auto", "prepend", "scarless", "start_codon_aatg"):
+            raise ValueError(f"Unsupported Golden Gate leftFusionMode: {self.leftFusionMode!r}.")
+        if self.rightFusionMode not in ("auto", "prepend", "scarless", "start_codon_aatg"):
+            raise ValueError(f"Unsupported Golden Gate rightFusionMode: {self.rightFusionMode!r}.")
         if type(self.stockNgPerUl) not in (int, float) or not math.isfinite(float(self.stockNgPerUl)):
             raise ValueError("Golden Gate part snapshot stockNgPerUl must be a finite number.")
         object.__setattr__(self, "stockNgPerUl", float(self.stockNgPerUl))

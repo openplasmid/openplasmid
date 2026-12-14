@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 import gzip
+import hashlib
 import os
 from pathlib import Path
 from typing import BinaryIO
@@ -55,12 +56,18 @@ class _BoundedGzipInput:
     """Cap compressed bytes even when gzip reads headers or metadata without producing output."""
 
     def __init__(
-        self, source: BinaryIO, maximum: int, isCanceled: Callable[[], bool] | None,
+        self,
+        source: BinaryIO,
+        maximum: int,
+        isCanceled: Callable[[], bool] | None,
+        *,
+        onChunk: Callable[[bytes], None] | None = None,
     ) -> None:
         self._source = source
         self._maximum = maximum
         self._remaining = maximum
         self._isCanceled = isCanceled
+        self._onChunk = onChunk
 
     def read(self, size: int = -1) -> bytes:
         _checkCanceled(self._isCanceled)
@@ -71,16 +78,36 @@ class _BoundedGzipInput:
             while True:
                 _checkCanceled(self._isCanceled)
                 chunk = self._source.read(self._remaining + 1)
+                _checkCanceled(self._isCanceled)
                 if not chunk:
                     return b"".join(chunks)
                 if len(chunk) > self._remaining:
                     _checkByteLimit(self._maximum + 1, self._maximum, "compressed input")
                 self._remaining -= len(chunk)
+                if self._onChunk is not None:
+                    self._onChunk(chunk)
                 chunks.append(chunk)
         data = self._source.read(min(size, self._remaining + 1))
+        _checkCanceled(self._isCanceled)
         if len(data) > self._remaining:
             _checkByteLimit(self._maximum + 1, self._maximum, "compressed input")
         self._remaining -= len(data)
+        if data and self._onChunk is not None:
+            self._onChunk(data)
+        return data
+
+
+class _HashingLineInput:
+    """Forward bounded readline() calls while incrementally hashing exact raw bytes."""
+
+    def __init__(self, source: BinaryIO, onChunk: Callable[[bytes], None]) -> None:
+        self._source = source
+        self._onChunk = onChunk
+
+    def readline(self, size: int = -1) -> bytes:
+        data = self._source.readline(size)
+        if data:
+            self._onChunk(data)
         return data
 
 
@@ -94,6 +121,7 @@ def _iterRecords(
         nonlocal remaining
         _checkCanceled(isCanceled)
         raw = source.readline(min(remaining + 1, maxLineBytes + 3))
+        _checkCanceled(isCanceled)
         if not raw:
             return None
         if len(raw) > remaining:
@@ -139,6 +167,7 @@ def iterFastq(
     maxCompressedBytes: int = MAX_COMPRESSED_BYTES, maxUncompressedBytes: int = MAX_UNCOMPRESSED_BYTES,
     maxLineBytes: int = MAX_LINE_BYTES, maxRecords: int = MAX_RECORDS,
     compressed: bool | None = None,
+    onSha256: Callable[[str], None] | None = None,
 ) -> Iterator[FastqRecord]:
     """Yield records from a regular file and check the complete input when exhausted.
 
@@ -146,6 +175,9 @@ def iterFastq(
     explicit override is useful when opening a resolved target under another name.
     Byte limits include line endings except for the per-line limit. The last
     quality line may end at EOF. Earlier yielded records may precede a later error.
+    When ``onSha256`` is supplied, the SHA-256 hex digest of the exact raw file
+    bytes read from the pinned file descriptor is passed once EOF and stat
+    stability checks succeed.
     """
     for limit in (maxCompressedBytes, maxUncompressedBytes, maxLineBytes):
         validateByteLimit(limit)
@@ -154,25 +186,45 @@ def iterFastq(
     if compressed is None:
         compressed = sourcePath.suffix.lower() == ".gz"
 
+    hasher = hashlib.sha256() if onSha256 is not None else None
+    onChunk = hasher.update if hasher is not None else None
+
     _checkCanceled(isCanceled)
     with openRegularInput(sourcePath) as source:
         initial = os.fstat(source.fileno())
         if compressed:
             _checkByteLimit(initial.st_size, maxCompressedBytes, "compressed input")
+            bounded = _BoundedGzipInput(source, maxCompressedBytes, isCanceled, onChunk=onChunk)
             try:
-                with gzip.GzipFile(fileobj=_BoundedGzipInput(source, maxCompressedBytes, isCanceled), mode="rb") as decoded:
+                with gzip.GzipFile(fileobj=bounded, mode="rb") as decoded:
                     yield from _iterRecords(
                         decoded, maxUncompressedBytes=maxUncompressedBytes, maxLineBytes=maxLineBytes,
                         maxRecords=maxRecords, isCanceled=isCanceled,
                     )
+                while bounded.read(65_536):
+                    pass
             except (gzip.BadGzipFile, EOFError, zlib.error) as error:
                 raise FastqFormatError("FASTQ gzip data is invalid or truncated.") from error
         else:
             _checkByteLimit(initial.st_size, maxUncompressedBytes, "uncompressed input")
+            lineSource = _HashingLineInput(source, onChunk) if onChunk is not None else source
             yield from _iterRecords(
-                source, maxUncompressedBytes=maxUncompressedBytes, maxLineBytes=maxLineBytes,
+                lineSource,  # type: ignore[arg-type]
+                maxUncompressedBytes=maxUncompressedBytes, maxLineBytes=maxLineBytes,
                 maxRecords=maxRecords, isCanceled=isCanceled,
             )
-        if fileStatVersion(os.fstat(source.fileno())) != fileStatVersion(initial):
+        final = os.fstat(source.fileno())
+        contentStable = (
+            final.st_dev == initial.st_dev
+            and final.st_ino == initial.st_ino
+            and final.st_size == initial.st_size
+            and final.st_mtime_ns == initial.st_mtime_ns
+        )
+        onlyLinkCountChanged = contentStable and final.st_nlink != initial.st_nlink
+        if not contentStable or (
+            not onlyLinkCountChanged and fileStatVersion(final) != fileStatVersion(initial)
+        ):
             raise FastqFormatError("The FASTQ source changed during inspection.")
     _checkCanceled(isCanceled)
+    if hasher is not None and onSha256 is not None:
+        onSha256(hasher.hexdigest())

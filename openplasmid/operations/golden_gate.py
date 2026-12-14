@@ -56,6 +56,7 @@ from openplasmid.operations.diagnostic_digest import DiagnosticDigestSuggestion,
 from openplasmid.operations.frame_check import (
     JunctionFrameStatus,
     checkJunctionReadingFrame,
+    extractCodingBases,
     parseIntQualifier,
 )
 from openplasmid.operations.golden_gate_stoichiometry import (
@@ -218,6 +219,10 @@ class GoldenGatePartSpec:
             raise ValueError(f"Unsupported part role: {self.role!r}.")
         if self.mode not in ("digested_plasmid_or_fragment", "pcr", "dsdna_synthesis", "oligo_duplex"):
             raise ValueError(f"Unsupported Golden Gate part mode: {self.mode!r}.")
+        if self.leftFusionMode not in ("auto", "prepend", "scarless", "start_codon_aatg"):
+            raise ValueError(f"Unsupported Golden Gate leftFusionMode: {self.leftFusionMode!r}.")
+        if self.rightFusionMode not in ("auto", "prepend", "scarless", "start_codon_aatg"):
+            raise ValueError(f"Unsupported Golden Gate rightFusionMode: {self.rightFusionMode!r}.")
         if self.mode == "digested_plasmid_or_fragment" and self.revision is None:
             raise ValueError(f"{self.label}: digested_plasmid_or_fragment requires a source SequenceRevision.")
         if self.mode == "pcr" and self.revision is None and not self.inlineSequence.strip():
@@ -727,11 +732,16 @@ def _extractPartPayloadSequence(spec: GoldenGatePartSpec) -> tuple[SequenceRevis
         for feat in sliced.features:
             if not feat.parts or any(p.start is None or p.end is None for p in feat.parts):
                 continue
+            orderedParts = reversed(feat.parts) if all(p.strand is None for p in feat.parts) else feat.parts
             newLocs = [
-                SimpleLocation(len(payload) - int(p.end), len(payload) - int(p.start), strand=(-1 if p.strand == 1 else (1 if p.strand == -1 else None)))
-                for p in reversed(feat.parts)
+                SimpleLocation(
+                    len(payload) - int(p.end),
+                    len(payload) - int(p.start),
+                    strand=(-1 if p.strand == 1 else (1 if p.strand == -1 else p.strand)),
+                )
+                for p in orderedParts
             ]
-            loc = newLocs[0] if len(newLocs) == 1 else CompoundLocation(newLocs, operator="join")
+            loc = newLocs[0] if len(newLocs) == 1 else CompoundLocation(newLocs, operator=(feat.operator or "join"))
             features.append(SeqFeature(loc, type=feat.type, qualifiers={k: list(v) for k, v in feat.qualifiers}))
         rcRec.features = features
         sliced = SequenceRevision.fromSeqRecord(rcRec, moleculeType="DNA")
@@ -889,7 +899,9 @@ def _computeBodySliceAfterOverhangFusion(
     resolvedLeft = leftFusionMode
     resolvedRight = rightFusionMode
 
-    if leftFusionMode == "scarless" or (
+    if not leftOverhang:
+        resolvedLeft = "scarless"
+    elif leftFusionMode == "scarless" or (
         leftFusionMode == "auto" and len(work) > k and work[:k] == leftOverhang
     ):
         if work.startswith(leftOverhang):
@@ -906,7 +918,9 @@ def _computeBodySliceAfterOverhangFusion(
     else:
         resolvedLeft = "prepend"
 
-    if rightFusionMode == "scarless" or (
+    if not rightOverhang:
+        resolvedRight = "scarless"
+    elif rightFusionMode == "scarless" or (
         rightFusionMode == "auto" and len(work) > len(rightOverhang) and work[-len(rightOverhang):] == rightOverhang
     ):
         if work.endswith(rightOverhang):
@@ -940,13 +954,21 @@ def _buildOligoDuplexRevision(
     kLeft = len(leftOh)
     fwdSpan = FragmentSpan(0, kLeft + len(coreSeq))
     revSpan = FragmentSpan(kLeft, len(refSeq))
-    leftEnd = FragmentEnd("5-prime-overhang", leftOh, 1, "phosphate" if leftPhos else "hydroxyl", "hydroxyl")
-    rightEnd = FragmentEnd(
-        "5-prime-overhang",
-        reverseComplementBases(rightOh, "DNA"),
-        -1,
-        "phosphate" if rightPhos else "hydroxyl",
-        "hydroxyl",
+    leftEnd = (
+        FragmentEnd("5-prime-overhang", leftOh, 1, "phosphate" if leftPhos else "hydroxyl", "hydroxyl")
+        if leftOh
+        else FragmentEnd("blunt", "", None, "phosphate" if leftPhos else "hydroxyl", "hydroxyl")
+    )
+    rightEnd = (
+        FragmentEnd(
+            "5-prime-overhang",
+            reverseComplementBases(rightOh, "DNA"),
+            -1,
+            "phosphate" if rightPhos else "hydroxyl",
+            "hydroxyl",
+        )
+        if rightOh
+        else FragmentEnd("blunt", "", None, "phosphate" if rightPhos else "hydroxyl", "hydroxyl")
     )
     geom = DuplexGeometry(fwdSpan, revSpan, leftEnd, rightEnd)
     cleanName = sanitizeDisplayName(spec.label, "OligoDuplex")
@@ -1095,6 +1117,20 @@ def _mapPositionInCds(feat, targetPos: int) -> tuple[int, int] | None:
     return None
 
 
+def _translateCdsSequence(sequence: str, cdsFeat, codonStart: int, translTableId: int) -> str | None:
+    """Translate a verified single-frame CDS using `codon_start` and `transl_table`."""
+    if not cdsFeat.parts or any(p.start is None or p.end is None for p in cdsFeat.parts):
+        return None
+    coding = extractCodingBases(sequence, cdsFeat)[codonStart - 1 :]
+    usableLen = (len(coding) // 3) * 3
+    if usableLen <= 0:
+        return None
+    try:
+        return str(Seq(coding[:usableLen]).translate(table=translTableId))
+    except Exception:
+        return None
+
+
 def _enumerateSynonymousSingleEdits(
     payloadRev: SequenceRevision,
     sequence: str,
@@ -1104,6 +1140,15 @@ def _enumerateSynonymousSingleEdits(
     secondarySpecs: Sequence[TypeIisEnzymeSpec],
 ) -> tuple[list[DomesticationBaseDiff], str | None]:
     """Enumerate strictly synonymous codon edits removing an internal Type IIS site without side effects."""
+    if cdsFeat.operator not in (None, "join"):
+        return [], (
+            f"Automatic codon domestication blocked: unsupported compound operator {cdsFeat.operator!r} "
+            f"on {cdsFeat.displayLabel}."
+        )
+    if any(p.start is None or p.end is None for p in cdsFeat.parts):
+        return [], (
+            f"Automatic codon domestication blocked: uncertain or remote location parts on {cdsFeat.displayLabel}."
+        )
     rawCodonStart = [v.strip() for v in cdsFeat.qualifierValues("codon_start")]
     if len(rawCodonStart) > 1:
         return [], (
@@ -1148,6 +1193,12 @@ def _enumerateSynonymousSingleEdits(
         )
     forwardTable = table.forward_table
     stopCodons = set(table.stop_codons)
+    startCodons = set(table.start_codons)
+    cs = parseIntQualifier(cdsFeat, "codon_start", 1, validValues=(1, 2, 3))
+    seqUpper = sequence.upper()
+    origTranslation = _translateCdsSequence(seqUpper, cdsFeat, cs, translTableId)
+    if origTranslation is None:
+        return [], f"Automatic codon domestication blocked: unable to verify CDS translation on {cdsFeat.displayLabel}."
 
     forbidden = [enzyme.recognitionMotif, reverseComplementBases(enzyme.recognitionMotif, "DNA")]
     for sec in secondarySpecs:
@@ -1159,7 +1210,7 @@ def _enumerateSynonymousSingleEdits(
         if not hit.wrapsOrigin
         else (list(range(hit.start, seqLen)) + list(range(0, hit.end)))
     )
-    seqChars = list(sequence.upper())
+    seqChars = list(seqUpper)
     edits: list[DomesticationBaseDiff] = []
     isCircularPayload = payloadRev.topology == "circular"
 
@@ -1175,7 +1226,6 @@ def _enumerateSynonymousSingleEdits(
         codonPosMap: dict[int, int] = {}
         codonStartCoding = codingIdx - codonBaseIdx
         codonOffset = 0
-        cs = parseIntQualifier(cdsFeat, "codon_start", 1, validValues=(1, 2, 3))
         targetBaseIndices = {codonStartCoding: 0, codonStartCoding + 1: 1, codonStartCoding + 2: 2}
         for part in cdsFeat.parts:
             assert part.start is not None and part.end is not None
@@ -1190,7 +1240,12 @@ def _enumerateSynonymousSingleEdits(
         if len(codonPosMap) != 3:
             continue
 
-        origCodon = "".join(seqChars[codonPosMap[k]] for k in (0, 1, 2))
+        origCodon = "".join(
+            seqChars[codonPosMap[k]]
+            if strand == 1
+            else reverseComplementBases(seqChars[codonPosMap[k]], "DNA")
+            for k in (0, 1, 2)
+        )
         if origCodon in stopCodons:
             origAa = "*"
         elif origCodon in forwardTable:
@@ -1206,11 +1261,16 @@ def _enumerateSynonymousSingleEdits(
             candAa = "*" if candCodon in stopCodons else forwardTable.get(candCodon)
             if candAa != origAa or candAa is None:
                 continue
+            if codonStartCoding == 0 and origCodon in startCodons and candCodon not in startCodons:
+                continue
             altGenomicBase = altCodingBase if strand == 1 else reverseComplementBases(altCodingBase, "DNA")
             # Test local window for removal of target motif and zero newly created Type IIS motifs.
             if _localWindowContainsForbidden(
-                sequence, pos, altGenomicBase, forbidden, circular=(isCircularPayload or hit.wrapsOrigin),
+                seqUpper, pos, altGenomicBase, forbidden, circular=(isCircularPayload or hit.wrapsOrigin),
             ):
+                continue
+            mutSeq = seqUpper[:pos] + altGenomicBase + seqUpper[pos + 1 :]
+            if _translateCdsSequence(mutSeq, cdsFeat, cs, translTableId) != origTranslation:
                 continue
             edits.append(DomesticationBaseDiff(
                 position0=pos,
@@ -1365,7 +1425,7 @@ def proposeDomesticationRemedies(
             end=len(srcLeft),
             leftOverhangOverride=leftOverhang,
             rightOverhangOverride=splitOh,
-            leftFusionMode="auto",
+            leftFusionMode=spec.leftFusionMode,
             rightFusionMode="prepend",
             stockNgPerUl=spec.stockNgPerUl,
             molarRatioOverride=spec.molarRatioOverride,
@@ -1381,7 +1441,7 @@ def proposeDomesticationRemedies(
             leftOverhangOverride=splitOh,
             rightOverhangOverride=rightOverhang,
             leftFusionMode="prepend",
-            rightFusionMode="auto",
+            rightFusionMode=spec.rightFusionMode,
             stockNgPerUl=spec.stockNgPerUl,
             molarRatioOverride=spec.molarRatioOverride,
         )
@@ -1417,6 +1477,8 @@ def proposeDomesticationRemedies(
         inlineSequence=blockPayload,
         leftOverhangOverride=leftOverhang,
         rightOverhangOverride=rightOverhang,
+        leftFusionMode=spec.leftFusionMode,
+        rightFusionMode=spec.rightFusionMode,
         stockNgPerUl=spec.stockNgPerUl,
         molarRatioOverride=spec.molarRatioOverride,
     )
@@ -1968,7 +2030,7 @@ def designGoldenGateAssembly(
                 substrateLen = len(ampRev)
                 payloadLen = len(ampliconBody)
 
-                if lOh and rOh:
+                if lOh or rOh:
                     ampDigest = digestRestriction(ampRev, activeRestriction, (enzyme.canonicalName,))
                     if ampDigest.status != "completed" or not ampDigest.fragments:
                         blockingErrors.append(
@@ -2106,7 +2168,7 @@ def designGoldenGateAssembly(
                 substrateLen = len(blockRev)
                 payloadLen = len(ampliconBody)
 
-                if lOh and rOh:
+                if lOh or rOh:
                     blkDigest = digestRestriction(blockRev, activeRestriction, (enzyme.canonicalName,))
                     if blkDigest.status != "completed" or not blkDigest.fragments:
                         blockingErrors.append(
@@ -2389,7 +2451,13 @@ def designGoldenGateAssembly(
                             prodLen,
                             circular=opts.circular,
                         )
-                    productRev = SequenceRevision.fromSeqRecord(prodRecord, moleculeType="DNA")
+                    productRev = SequenceRevision.fromSeqRecord(
+                        prodRecord,
+                        moleculeType="DNA",
+                        duplexGeometry=productRev.duplexGeometry,
+                        outputReference=productRev.outputReference,
+                        methylation=productRev.methylation,
+                    )
                 # Rescan final product (including across circular index 0!) for any active reaction enzyme site.
                 productHits = findEnzymeMotifSpans(
                     productRev.sequence,

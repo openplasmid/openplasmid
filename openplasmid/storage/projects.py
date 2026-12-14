@@ -1209,7 +1209,19 @@ class ProjectRepository(
             rows = connection.execute(
                 "SELECT n.revision_id, n.name, "
                 "COALESCE(length(json_extract(r.payload, '$.sequence')), 0), "
-                "COALESCE(json_extract(r.payload, '$.topology'), 'linear') "
+                "COALESCE("
+                "  (SELECT CASE "
+                "     WHEN json_type(a.value, '$[1]') = 'array' AND json_extract(a.value, '$[1][0]') = 'str' "
+                "       THEN json_extract(a.value, '$[1][1]') "
+                "     WHEN json_type(a.value, '$[1]') = 'text' "
+                "       THEN json_extract(a.value, '$[1]') "
+                "   END "
+                "   FROM json_each(r.payload, '$.annotations') AS a "
+                "   WHERE json_extract(a.value, '$[0]') = 'topology' "
+                "   LIMIT 1), "
+                "  json_extract(r.payload, '$.topology'), "
+                "  'linear'"
+                ") "
                 "FROM named_records n JOIN revisions r USING (record_id, revision_id) "
                 + where
                 + "ORDER BY n.name_key",

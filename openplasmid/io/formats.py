@@ -46,6 +46,7 @@ from openplasmid.io.snapgene import (
     missingLiteralAngleBracketTokens,
     readSnapgene as readSnapgene,
     readSnapgeneRecord1,
+    snapgeneHtmlStrippedTextWarnings,
     writeSnapgeneRecord,
 )
 from openplasmid.io.text_intake import (
@@ -547,6 +548,7 @@ def _validateStagedExport(
             raise ValueError("Staged SnapGene export changed DNA methylation metadata without disclosure.")
         if missingLiteralAngleBracketTokens(revision.description, reopened.description):
             raise ValueError("Staged SnapGene export changed literal angle-bracket description text.")
+        warnings.extend(snapgeneHtmlStrippedTextWarnings(revision, reopened))
     else:
         if formatName == "fasta":
             result = readFastaBytes(stagedPath, stagedPath, raw, revision.moleculeType)

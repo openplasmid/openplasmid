@@ -281,6 +281,7 @@ class GibsonSession:
                 part.orientation,
                 part.enzymeNames,
                 part.digestFragmentIndex,
+                part.sitePolicy,
                 part.targetStart,
                 part.targetEnd,
                 part.homologyMode,

@@ -10,7 +10,7 @@ from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 from typing import TYPE_CHECKING
 
 from openplasmid.io.abif import writeAbif
@@ -20,6 +20,7 @@ from openplasmid.io.atomic_io import (
     captureExportDestinationVersion,
     checkExportDestination,
     checkExportDestinationVersion,
+    exportDestinationVersion,
     publishStagedExport,
     resolveExportDestination,
     restoreWindowsInheritedDacl,
@@ -260,23 +261,108 @@ def writeWholePlasmidDeliverables(
                     syncFile(dst)
                 backupPaths[key] = backupTarget
 
-        publishedKeys: list[str] = []
+        publishedEntries: list[tuple[str, tuple[int, ...] | None]] = []
         try:
             for key in ("fasta", "gbk", "ab1", "qc_json", "qc_md"):
-                publishStagedExport(stagedPaths[key], resolvedTargets[key], versions[key], requireAtomic=True)
-                publishedKeys.append(key)
-        except BaseException:
-            for key in reversed(publishedKeys):
+                dest = resolvedTargets[key]
+                publishStagedExport(stagedPaths[key], dest, versions[key], requireAtomic=True)
+                publishedVersion = exportDestinationVersion(dest)
+                publishedEntries.append((key, publishedVersion))
+        except BaseException as publishError:
+            rollbackFailures: list[tuple[str, Path, Path | None, OSError]] = []
+            rollbackConflicts: list[tuple[str, Path, Path | None]] = []
+            for key, publishedVersion in reversed(publishedEntries):
                 dest = resolvedTargets[key]
                 backupTarget = backupPaths.get(key)
+                try:
+                    currentVersion = exportDestinationVersion(dest)
+                except OSError as statError:
+                    rollbackFailures.append((key, dest, backupTarget, statError))
+                    continue
+                if publishedVersion is None or currentVersion != publishedVersion:
+                    if currentVersion is None and backupTarget is None:
+                        continue
+                    rollbackConflicts.append((key, dest, backupTarget))
+                    continue
                 try:
                     if backupTarget is not None and backupTarget.exists():
                         os.replace(backupTarget, dest)
                         restoreWindowsInheritedDacl(dest)
                     else:
                         dest.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                except OSError as rollbackError:
+                    rollbackFailures.append((key, dest, backupTarget, rollbackError))
+
+            if rollbackFailures or rollbackConflicts:
+                recoveryDir: Path | None = None
+                preservedFiles: list[Path] = []
+                preserveErrors: list[str] = []
+                unrestoredBackups = [
+                    (dest, backupTarget)
+                    for _key, dest, backupTarget, _err in rollbackFailures
+                    if backupTarget is not None and backupTarget.exists()
+                ] + [
+                    (dest, backupTarget)
+                    for _key, dest, backupTarget in rollbackConflicts
+                    if backupTarget is not None and backupTarget.exists()
+                ]
+                if unrestoredBackups:
+                    try:
+                        recoveryDir = Path(mkdtemp(prefix="openplasmid-wps-recovery-", dir=outDir))
+                    except OSError as mkdirError:
+                        preserveErrors.append(f"could not create recovery directory in {outDir}: {mkdirError}")
+                    else:
+                        for dest, backupTarget in unrestoredBackups:
+                            savedBackup = recoveryDir / dest.name
+                            try:
+                                try:
+                                    os.replace(backupTarget, savedBackup)
+                                except OSError:
+                                    with backupTarget.open("rb") as src, savedBackup.open("xb") as dst:
+                                        shutil.copyfileobj(src, dst)
+                                        syncFile(dst)
+                                restoreWindowsInheritedDacl(savedBackup)
+                                preservedFiles.append(savedBackup)
+                            except OSError as copyError:
+                                preserveErrors.append(f"{dest.name}: {copyError}")
+                        if preservedFiles:
+                            try:
+                                syncDirectory(recoveryDir)
+                            except OSError:
+                                pass
+                            try:
+                                syncDirectory(outDir)
+                            except OSError:
+                                pass
+                        else:
+                            try:
+                                recoveryDir.rmdir()
+                            except OSError:
+                                pass
+                            recoveryDir = None
+
+                msgParts = [f"Whole-plasmid export failed ({publishError})."]
+                if rollbackConflicts:
+                    conflictNames = ", ".join(dest.name for _key, dest, _bk in rollbackConflicts)
+                    msgParts.append(
+                        f"Rollback detected concurrent external modifications and left these file(s) "
+                        f"untouched: {conflictNames}."
+                    )
+                if rollbackFailures:
+                    failureDetails = "; ".join(
+                        f"{dest.name} ({err})" for _key, dest, _bk, err in rollbackFailures
+                    )
+                    msgParts.append(f"Rollback could not restore all files: {failureDetails}.")
+                if recoveryDir is not None and preservedFiles:
+                    savedNames = ", ".join(p.name for p in preservedFiles)
+                    msgParts.append(
+                        f"Original backup(s) ({savedNames}) were preserved in recovery directory: {recoveryDir}"
+                    )
+                if preserveErrors:
+                    msgParts.append(f"Backup preservation errors: {'; '.join(preserveErrors)}")
+                if isinstance(publishError, Exception):
+                    raise OSError(" ".join(msgParts)) from publishError
+                raise
             raise
 
     syncDirectory(outDir)

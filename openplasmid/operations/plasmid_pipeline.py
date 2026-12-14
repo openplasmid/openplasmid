@@ -7,7 +7,6 @@ from bisect import bisect_left
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from hashlib import sha256
 import heapq
 import logging
 from math import isfinite, log10
@@ -33,7 +32,6 @@ from openplasmid.io.abif import synthesizePileupChromatogram
 from openplasmid.io.atomic_io import (
     MAX_FILE_BYTES,
     checkExportDestination,
-    openRegularInput,
     resolveExportDestination,
 )
 from openplasmid.io.fastq import PHRED_OFFSET, iterFastq
@@ -507,9 +505,8 @@ def _trimCircularSelfOverlap(seq: str, expectedLength: int) -> str:
         aligner.mismatch_score = -2.0
         aligner.open_gap_score = -3.5
         aligner.extend_gap_score = -1.0
-        alignments = aligner.align(probe, tail)
-        if alignments:
-            best = alignments[0]
+        best = next(iter(aligner.align(probe, tail)), None)
+        if best is not None:
             if best.score >= probeLen * 0.75:
                 refBlocks, obsBlocks = best.aligned
                 if len(refBlocks) > 0 and len(obsBlocks) > 0:
@@ -522,55 +519,115 @@ def _trimCircularSelfOverlap(seq: str, expectedLength: int) -> str:
 def _rotateAndOrientToReference(consensus: str, reference: SequenceRevision, *, circular: bool) -> str:
     """Rotate and orient a circular consensus so position 1 and strand match the reference plasmid."""
     refSeq = reference.sequence.upper()
+    rLen = len(refSeq)
     cLen = len(consensus)
-    if not circular or cLen < 30:
+    if not circular or cLen < 30 or rLen < 30:
         # Still orient linear consensus to match reference strand.
         idxFwd = _buildKmerIndex(consensus, k=11)
-        aFwd = _anchorReadOnTarget(refSeq[: min(len(refSeq), 800)], cLen, idxFwd, circular=False)
+        aFwd = _anchorReadOnTarget(refSeq[: min(rLen, 800)], cLen, idxFwd, circular=False)
         if aFwd is not None and aFwd[0] == -1:
             return reverseComplementBases(consensus, "DNA")
         return consensus
 
     bestOrient: tuple[int, int, int] | None = None
-    probe = refSeq[: min(len(refSeq), 600)]
+    leftFlank = min(rLen // 2, 400)
+    rightFlank = min(rLen - leftFlank, 400)
+    originProbe = refSeq[rLen - leftFlank :] + refSeq[:rightFlank]
     for strand, seq in ((1, consensus), (-1, reverseComplementBases(consensus, "DNA"))):
         doubled = seq + seq
         kIdx = _buildKmerIndex(doubled, k=11)
-        anchor = _anchorReadOnTarget(probe, cLen, kIdx, circular=True)
+        anchor = _anchorReadOnTarget(originProbe, cLen, kIdx, circular=True)
         if anchor is not None and anchor[0] == 1:
+            approxOrig = (anchor[1] + leftFlank) % cLen
             if bestOrient is None or anchor[2] > bestOrient[2]:
-                bestOrient = (strand, anchor[1] % cLen, anchor[2])
+                bestOrient = (strand, approxOrig, anchor[2])
+    if bestOrient is None:
+        # Fallback probes across the plasmid in case a large deletion/replacement spans the origin.
+        for offset in (rLen // 4, rLen // 2, (3 * rLen) // 4):
+            fbProbe = refSeq[offset : min(rLen, offset + 600)]
+            if len(fbProbe) < 30:
+                continue
+            for strand, seq in ((1, consensus), (-1, reverseComplementBases(consensus, "DNA"))):
+                doubled = seq + seq
+                kIdx = _buildKmerIndex(doubled, k=11)
+                anchor = _anchorReadOnTarget(fbProbe, cLen, kIdx, circular=True)
+                if anchor is not None and anchor[0] == 1:
+                    approxOrig = (anchor[1] - offset) % cLen
+                    if bestOrient is None or anchor[2] > bestOrient[2]:
+                        bestOrient = (strand, approxOrig, anchor[2])
     if bestOrient is None:
         return consensus
     strand, approxStart, _ = bestOrient
     oriented = consensus if strand == 1 else reverseComplementBases(consensus, "DNA")
-    # Refine exact 0-based shift around approxStart via exact 24-bp probe match if possible.
-    doubled = oriented + oriented
-    for probeOff in range(0, max(0, min(len(refSeq) - 24 + 1, 600)), 24):
-        seed = refSeq[probeOff : probeOff + 24]
-        winStart = max(0, approxStart + probeOff - 40)
-        winEnd = min(len(doubled), approxStart + probeOff + 64)
-        hit = doubled.find(seed, winStart, winEnd)
-        if hit >= 0:
-            exactStart = (hit - probeOff) % cLen
-            return oriented[exactStart:] + oriented[:exactStart]
-    localProbe = refSeq[: min(len(refSeq), 120)]
-    winStart = max(0, approxStart - 36)
-    winEnd = min(len(doubled), approxStart + len(localProbe) + 36)
-    window = doubled[winStart:winEnd]
-    if localProbe and window:
+    tripled = oriented + oriented + oriented
+    center = cLen + approxStart
+
+    # Fast exact match across BOTH sides of the circular origin seam (immune to post-origin indel offsets).
+    seamL = min(24, rLen // 2)
+    seamR = min(24, rLen - seamL)
+    seam = refSeq[rLen - seamL :] + refSeq[:seamR]
+    searchRadius = min(cLen // 2, max(80, abs(cLen - rLen) + 40))
+    hit = tripled.find(
+        seam,
+        max(0, center - seamL - searchRadius),
+        min(len(tripled), center + seamR + searchRadius),
+    )
+    if hit >= 0:
+        exactStart = (hit + seamL) % cLen
+        return oriented[exactStart:] + oriented[:exactStart]
+
+    # Semi-global alignment of an origin-straddling reference probe against a local consensus window.
+    flankSpan = max(250, min(600, abs(cLen - rLen) // 2 + 200))
+    alL = min(flankSpan, rLen // 2)
+    alR = min(flankSpan, rLen - alL)
+    alProbe = refSeq[rLen - alL :] + refSeq[:alR]
+    margin = min(cLen // 2, 600, max(120, abs(cLen - rLen) + 80))
+    winStart = max(0, center - alL - margin)
+    winEnd = min(len(tripled), center + alR + margin)
+    window = tripled[winStart:winEnd]
+    if alProbe and window:
         aligner = PairwiseAligner()
-        aligner.mode = "local"
+        aligner.mode = "global"
         aligner.match_score = 2.0
-        aligner.mismatch_score = -2.0
-        aligner.open_gap_score = -5.0
-        aligner.extend_gap_score = -1.0
-        alignments = aligner.align(localProbe, window)
-        if alignments:
-            refBlocks, obsBlocks = alignments[0].aligned
-            if len(refBlocks) > 0 and len(obsBlocks) > 0:
-                exactStart = (winStart + int(obsBlocks[0][0]) - int(refBlocks[0][0])) % cLen
-                return oriented[exactStart:] + oriented[:exactStart]
+        aligner.mismatch_score = -3.0
+        aligner.open_gap_score = -6.0
+        aligner.extend_gap_score = -0.5
+        aligner.end_deletion_score = 0.0
+        best = next(iter(aligner.align(window, alProbe)), None)
+        if best is not None and best.score > 0:
+            winBlocks, probeBlocks = best.aligned
+            if len(probeBlocks) > 0:
+                originIdx = alL
+                winIdx: int | None = None
+                for (pS, pE), (wS, wE) in zip(probeBlocks, winBlocks, strict=True):
+                    pSi, pEi, wSi, _wEi = int(pS), int(pE), int(wS), int(wE)
+                    if pSi <= originIdx <= pEi:
+                        winIdx = wSi + (originIdx - pSi)
+                        break
+                if winIdx is None:
+                    firstPS, firstWS = int(probeBlocks[0][0]), int(winBlocks[0][0])
+                    lastPE, lastWE = int(probeBlocks[-1][1]), int(winBlocks[-1][1])
+                    if originIdx < firstPS:
+                        winIdx = firstWS - (firstPS - originIdx)
+                    elif originIdx > lastPE:
+                        winIdx = lastWE + (originIdx - lastPE)
+                    else:
+                        for idx in range(len(probeBlocks) - 1):
+                            prevPE = int(probeBlocks[idx][1])
+                            nextPS = int(probeBlocks[idx + 1][0])
+                            if prevPE < originIdx < nextPS:
+                                prevWE = int(winBlocks[idx][1])
+                                nextWS = int(winBlocks[idx + 1][0])
+                                if prevWE == nextWS:
+                                    winIdx = prevWE
+                                else:
+                                    winIdx = prevWE + round(
+                                        (originIdx - prevPE) * (nextWS - prevWE) / (nextPS - prevPE)
+                                    )
+                                break
+                if winIdx is not None:
+                    exactStart = (winStart + winIdx) % cLen
+                    return oriented[exactStart:] + oriented[:exactStart]
     return oriented[approxStart:] + oriented[:approxStart]
 
 
@@ -732,75 +789,89 @@ def _emitUnalignedRegion(
     rs: int,
     prevObs: int,
     os_: int,
+    *,
+    refShift: int = 0,
+    refLen: int = 0,
 ) -> None:
     if rs <= prevRef and os_ <= prevObs:
         return
+
+    def _origPos0(rotPos0: int) -> int:
+        if refShift == 0 or refLen <= 0:
+            return rotPos0
+        return (refShift + rotPos0) % refLen
+
     rSlice = refSeq[prevRef:rs]
     oSlice = consensus[prevObs:os_]
     if rSlice and oSlice:
         for k in range(min(len(rSlice), len(oSlice))):
             if rSlice[k] != oSlice[k]:
+                pos0 = _origPos0(prevRef + k)
                 st = _pileupStatAt(pileup, prevObs + k, prevObs + k)
                 af = (getattr(st, f"count{oSlice[k]}", 0) / st.acgtTotal) if st.acgtTotal else 1.0
                 variants.append(SequencingVariant(
-                    position=prevRef + k + 1,
+                    position=pos0 + 1,
                     kind="substitution",
                     referenceBases=rSlice[k],
                     observedBases=oSlice[k],
                     depth=st.depth,
                     alleleFraction=af,
                     phred=st.phred,
-                    featureImpact=_cdsVariantImpact(reference, prevRef + k, "substitution", rSlice[k], oSlice[k]),
+                    featureImpact=_cdsVariantImpact(reference, pos0, "substitution", rSlice[k], oSlice[k]),
                 ))
         if len(rSlice) > len(oSlice):
             delBases = rSlice[len(oSlice) :]
+            pos0 = _origPos0(prevRef + len(oSlice))
             st = _pileupStatAt(pileup, prevObs + len(oSlice), prevObs + len(oSlice))
             variants.append(SequencingVariant(
-                position=prevRef + len(oSlice) + 1,
+                position=pos0 + 1,
                 kind="deletion",
                 referenceBases=delBases,
                 observedBases="-",
                 depth=st.depth,
                 alleleFraction=1.0,
                 phred=st.phred,
-                featureImpact=_cdsVariantImpact(reference, prevRef + len(oSlice), "deletion", delBases, ""),
+                featureImpact=_cdsVariantImpact(reference, pos0, "deletion", delBases, ""),
             ))
         elif len(oSlice) > len(rSlice):
             insBases = oSlice[len(rSlice) :]
+            pos0 = _origPos0(prevRef + len(rSlice))
             st = _pileupStatAt(pileup, prevObs + len(rSlice), prevObs + len(rSlice))
             variants.append(SequencingVariant(
-                position=prevRef + len(rSlice) + 1,
+                position=pos0 + 1,
                 kind="insertion",
                 referenceBases="-",
                 observedBases=insBases,
                 depth=st.depth,
                 alleleFraction=1.0,
                 phred=st.phred,
-                featureImpact=_cdsVariantImpact(reference, prevRef + len(rSlice), "insertion", "", insBases),
+                featureImpact=_cdsVariantImpact(reference, pos0, "insertion", "", insBases),
             ))
     elif rSlice:
+        pos0 = _origPos0(prevRef)
         st = _pileupStatAt(pileup, max(0, prevObs - 1), max(0, prevObs - 1))
         variants.append(SequencingVariant(
-            position=prevRef + 1,
+            position=pos0 + 1,
             kind="deletion",
             referenceBases=rSlice,
             observedBases="-",
             depth=st.depth,
             alleleFraction=1.0,
             phred=st.phred,
-            featureImpact=_cdsVariantImpact(reference, prevRef, "deletion", rSlice, ""),
+            featureImpact=_cdsVariantImpact(reference, pos0, "deletion", rSlice, ""),
         ))
     elif oSlice:
+        pos0 = _origPos0(prevRef)
         st = _pileupStatAt(pileup, prevObs, prevObs)
         variants.append(SequencingVariant(
-            position=prevRef + 1,
+            position=pos0 + 1,
             kind="insertion",
             referenceBases="-",
             observedBases=oSlice,
             depth=st.depth,
             alleleFraction=1.0,
             phred=st.phred,
-            featureImpact=_cdsVariantImpact(reference, prevRef, "insertion", "", oSlice),
+            featureImpact=_cdsVariantImpact(reference, pos0, "insertion", "", oSlice),
         ))
 
 
@@ -911,6 +982,35 @@ def _callVariantsAgainstReference(
     if refSeq == consensus:
         return ()
 
+    origRefLen = len(refSeq)
+    refShift = 0
+    if reference.topology == "circular" and origRefLen >= 64 and len(consensus) >= 64:
+        # If an edit sits near or spans circular position 0, move the linear alignment seam
+        # to a matching interior point so origin-spanning indels remain a single contiguous variant.
+        if refSeq[:32] != consensus[:32] or refSeq[-32:] != consensus[-32:]:
+            interiorRuns = _colinearAnchorRuns(refSeq, consensus)
+            midTarget = origRefLen // 2
+            bestCut: tuple[int, int, int] | None = None
+            for rStart, oStart, runLen in interiorRuns:
+                if runLen < 24:
+                    continue
+                lo = max(12, 32 - rStart, 16 - oStart)
+                hi = min(runLen - 12, (origRefLen - 32) - rStart, (len(consensus) - 16) - oStart)
+                if lo <= hi:
+                    off = min(max(midTarget - rStart, lo), hi)
+                    rCut = rStart + off
+                    oCut = oStart + off
+                    dist = abs(rCut - midTarget)
+                    if bestCut is None or dist < bestCut[0]:
+                        bestCut = (dist, rCut, oCut)
+            if bestCut is not None:
+                _, rCut, oCut = bestCut
+                refShift = rCut
+                refSeq = refSeq[rCut:] + refSeq[:rCut]
+                consensus = consensus[oCut:] + consensus[:oCut]
+                if len(pileup) == len(consensus):
+                    pileup = tuple(pileup[oCut:]) + tuple(pileup[:oCut])
+
     rawCells = len(refSeq) * len(consensus)
     alignedBlocks: list[tuple[int, int, int, int]] = []
     anchorRuns = [] if rawCells <= _DIRECT_VARIANT_ALIGN_CELLS else _colinearAnchorRuns(refSeq, consensus)
@@ -918,11 +1018,11 @@ def _callVariantsAgainstReference(
         if rawCells > _MAX_VARIANT_ALIGN_CELLS:
             raise ValueError("Reference and consensus sequences are too large for global variant alignment.")
         aligner = _makeVariantGlobalAligner()
-        alignments = aligner.align(refSeq, consensus)
+        best = next(iter(aligner.align(refSeq, consensus)), None)
         _checkCanceled(isCanceled)
-        if not alignments:
+        if best is None:
             return ()
-        refBlocks, obsBlocks = alignments[0].aligned
+        refBlocks, obsBlocks = best.aligned
         for (rawRs, rawRe), (rawOs, rawOe) in zip(refBlocks, obsBlocks, strict=True):
             alignedBlocks.append((int(rawRs), int(rawRe), int(rawOs), int(rawOe)))
     else:
@@ -951,9 +1051,9 @@ def _callVariantsAgainstReference(
                     alignedBlocks.append((gRStart, gREnd, gOStart, gOEnd))
                 elif rGap and oGap:
                     _checkCanceled(isCanceled)
-                    alignments = aligner.align(rGap, oGap)
-                    if alignments:
-                        refBlocks, obsBlocks = alignments[0].aligned
+                    best = next(iter(aligner.align(rGap, oGap)), None)
+                    if best is not None:
+                        refBlocks, obsBlocks = best.aligned
                         for (rawRs, rawRe), (rawOs, rawOe) in zip(refBlocks, obsBlocks, strict=True):
                             alignedBlocks.append((
                                 gRStart + int(rawRs),
@@ -969,7 +1069,10 @@ def _callVariantsAgainstReference(
     prevRef = 0
     prevObs = 0
     for rs, re, os_, oe in alignedBlocks:
-        _emitUnalignedRegion(variants, reference, refSeq, consensus, pileup, prevRef, rs, prevObs, os_)
+        _emitUnalignedRegion(
+            variants, reference, refSeq, consensus, pileup, prevRef, rs, prevObs, os_,
+            refShift=refShift, refLen=origRefLen,
+        )
 
         # Check substitutions inside aligned blocks.
         segLen = min(re - rs, oe - os_)
@@ -977,17 +1080,18 @@ def _callVariantsAgainstReference(
             rb = refSeq[rs + k]
             ob = consensus[os_ + k]
             if rb != ob:
+                pos0 = (refShift + rs + k) % origRefLen if refShift else (rs + k)
                 st = _pileupStatAt(pileup, os_ + k, os_ + k)
                 af = (getattr(st, f"count{ob}", 0) / st.acgtTotal) if st.acgtTotal else 1.0
                 variants.append(SequencingVariant(
-                    position=rs + k + 1,
+                    position=pos0 + 1,
                     kind="substitution",
                     referenceBases=rb,
                     observedBases=ob,
                     depth=st.depth,
                     alleleFraction=af,
                     phred=st.phred,
-                    featureImpact=_cdsVariantImpact(reference, rs + k, "substitution", rb, ob),
+                    featureImpact=_cdsVariantImpact(reference, pos0, "substitution", rb, ob),
                 ))
         prevRef, prevObs = re, oe
 
@@ -995,7 +1099,10 @@ def _callVariantsAgainstReference(
     _emitUnalignedRegion(
         variants, reference, refSeq, consensus, pileup,
         prevRef, len(refSeq), prevObs, len(consensus),
+        refShift=refShift, refLen=origRefLen,
     )
+    if refShift:
+        variants.sort(key=lambda v: v.position)
 
     return tuple(variants)
 
@@ -1034,14 +1141,6 @@ def _deriveSampleName(explicitName: str, sourcePath: Path) -> str:
     return rawSample or singleLineText(_stripFastqStem(sourcePath)).strip() or "plasmid_consensus"
 
 
-def _sha256RegularFile(path: Path) -> str:
-    hasher = sha256()
-    with openRegularInput(path) as handle:
-        while chunk := handle.read(65_536):
-            hasher.update(chunk)
-    return hasher.hexdigest()
-
-
 def runWholePlasmidPipeline(
     fastqPath: str | Path,
     *,
@@ -1055,15 +1154,15 @@ def runWholePlasmidPipeline(
     opts = settings if settings is not None else PlasmidPipelineSettings()
     sourcePath = Path(fastqPath).resolve()
     sampleName = _deriveSampleName(opts.sampleName, sourcePath)
-    sourceSha256 = _sha256RegularFile(sourcePath)
     circular = opts.topology == "circular"
 
-    # 1. Stream FASTQ reads into a bounded quality heap to cap memory on large files.
+    # 1. Stream FASTQ reads and raw-byte SHA-256 from one pinned fd into a bounded quality heap.
     maxBufferedReads = max(_MAX_BUFFERED_PIPELINE_READS, opts.maxCoverage * 50)
     rawReadsHeap: list[tuple[float, int, str]] = []
     passingLengths: list[int] = []
+    sourceDigests: list[str] = []
     rawCount = 0
-    for rec in iterFastq(sourcePath, isCanceled=isCanceled):
+    for rec in iterFastq(sourcePath, isCanceled=isCanceled, onSha256=sourceDigests.append):
         rawCount += 1
         seq = rec.sequence.decode("ascii").upper().replace("U", "T")
         meanQ = (sum(rec.quality) - PHRED_OFFSET * len(rec.quality)) / len(rec.quality)
@@ -1075,6 +1174,9 @@ def runWholePlasmidPipeline(
                 heapq.heappush(rawReadsHeap, entry)
             elif entry > rawReadsHeap[0]:
                 heapq.heapreplace(rawReadsHeap, entry)
+    if not sourceDigests:
+        raise ValueError("FASTQ input did not complete checksum verification.")
+    sourceSha256 = sourceDigests[0]
     if not rawReadsHeap:
         raise ValueError("No reads passed minimum length (>=150 bp) and quality filters.")
 

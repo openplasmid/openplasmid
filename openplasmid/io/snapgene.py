@@ -1640,7 +1640,11 @@ def _encodeSnapgenePrimersXml(
         for loc, oligo, siteStrand in footprints:
             boundStrand = "1" if siteStrand == -1 else "0"
             est = estimatePrimerMelting(PrimerEntry("Forward", oligo, ""))
-            tmText = str(int(round(est.tmC))) if est.tmC is not None else "55"
+            tmText = (
+                str(max(0, int(round(est.tmC))))
+                if (est.tmC is not None and math.isfinite(est.tmC))
+                else "55"
+            )
             sitesXml.append(
                 f'<BindingSite location={quoteattr(loc)} boundStrand={quoteattr(boundStrand)} '
                 f'annealedBases={quoteattr(oligo)} meltingTemperature={quoteattr(tmText)} simplified="0"/>'
@@ -1757,6 +1761,119 @@ def missingLiteralAngleBracketTokens(sourceDescription: str | None, reopenedDesc
         if token not in reopenedDescription:
             missing.append(token)
     return tuple(missing)
+
+
+def _strippedHtmlTagTokens(sourceText: str | None, reopenedText: str | None) -> tuple[str, ...]:
+    """Return HTML-tag-shaped tokens present in sourceText that were stripped on SnapGene readback."""
+    normalized = " ".join(_xmlSafe(sourceText or "").split())
+    if not normalized or "<" not in normalized:
+        return ()
+    sourceTokens = [m.group(0) for m in _SNAPGENE_HTML_TAG.finditer(normalized)]
+    if not sourceTokens:
+        return ()
+    reopenedCounts = Counter(m.group(0) for m in _SNAPGENE_HTML_TAG.finditer(reopenedText or ""))
+    missing: list[str] = []
+    seen: set[str] = set()
+    for token in sourceTokens:
+        if reopenedCounts[token] > 0:
+            reopenedCounts[token] -= 1
+        elif token not in seen:
+            seen.add(token)
+            missing.append(token)
+    return tuple(missing)
+
+
+def snapgeneHtmlStrippedTextWarnings(
+    revision: SequenceRevision, reopened: SequenceRevision,
+) -> tuple[str, ...]:
+    """Report specific fields where HTML-like literal tokens (e.g. <A>, <b>) were stripped on readback."""
+    findings: list[tuple[str, tuple[str, ...]]] = []
+
+    def check(fieldLabel: str, sourceText: str | None, reopenedText: str | None) -> None:
+        stripped = _strippedHtmlTagTokens(sourceText, reopenedText)
+        if stripped:
+            findings.append((fieldLabel, stripped))
+
+    check("record name", revision.name, reopened.name)
+    check("record description", revision.description, reopened.description)
+    rawComment = revision.annotations.get("comment")
+    if isinstance(rawComment, str):
+        cleanComment = " ".join(_xmlSafe(rawComment).split())
+        cleanDesc = " ".join(_xmlSafe(revision.description or "").split())
+        if cleanComment and cleanComment != cleanDesc:
+            reopenedComment = reopened.annotations.get("comment")
+            check("record comment", rawComment, reopenedComment if isinstance(reopenedComment, str) else "")
+    rawOrganism = revision.annotations.get("organism")
+    if isinstance(rawOrganism, str):
+        reopenedOrganism = reopened.annotations.get("organism")
+        check("record organism", rawOrganism, reopenedOrganism if isinstance(reopenedOrganism, str) else "")
+
+    seq = revision.sequence
+    seqLen = len(seq)
+    circular = revision.topology == "circular"
+    sourceRecord = revision.toSeqRecord(preserveTraversalEvidence=True, resolveSnapgeneDirection=True)
+    regularPairs: list[tuple[object, object]] = []
+    primerEntries: list[tuple[object, int]] = []
+    for feat, rawFeat in zip(revision.features, sourceRecord.features, strict=True):
+        validParts, _hadFuzzy, _hadOmitted = _representableFeatureParts(feat, rawFeat, seqLen)
+        if not validParts:
+            continue
+        if feat.type == "primer_bind" and not _isBiologicalReverseOriginWrapPrimer(
+            revision, feat, validParts, seqLen,
+        ):
+            strand = feat.strand if feat.strand in (1, -1) else (validParts[0].strand or 1)
+            footprints = _primerSiteFootprint(seq, validParts, strand, circular=circular)
+            primerEntries.append((feat, len(footprints)))
+        else:
+            regularPairs.append((feat, rawFeat))
+
+    for (srcFeat, rawFeat), reopenedFeat in zip(regularPairs, reopened.features[: len(regularPairs)]):
+        displayName = " ".join(_xmlSafe(srcFeat.label or srcFeat.type or "Feature").split()) or "Feature"
+        check(f"feature {displayName!r} label", displayName, reopenedFeat.label)
+        for qKey, rawVal in dict(rawFeat.qualifiers).items():
+            if qKey in ("parts", "snapgene_strand", SNAPGENE_DIRECTION, SNAPGENE_STRAND_EDIT):
+                continue
+            cleanKey = _xmlSafe(qKey).strip()
+            if not cleanKey:
+                continue
+            reopenedKey = _SNAPGENE_HTML_TAG.sub("", cleanKey)
+            if reopenedKey != cleanKey:
+                check(f"feature {displayName!r} qualifier name {cleanKey!r}", cleanKey, reopenedKey)
+            qVals = rawVal if isinstance(rawVal, (list, tuple)) else ([rawVal] if rawVal is not None else [])
+            if cleanKey == "label" and len(qVals) == 1 and qVals[0] == displayName:
+                continue
+            strVals = [" ".join(_xmlSafe(v).splitlines()).strip() for v in qVals if isinstance(v, str)]
+            strVals = [v for v in strVals if v]
+            if not strVals:
+                continue
+            reopenedVals = reopenedFeat.qualifierValues(reopenedKey)
+            check(
+                f"feature {displayName!r} qualifier {cleanKey!r}",
+                "\n".join(strVals),
+                "\n".join(reopenedVals),
+            )
+
+    offset = len(regularPairs)
+    for srcFeat, count in primerEntries:
+        if count > 0 and offset < len(reopened.features):
+            displayName = " ".join(_xmlSafe(srcFeat.label or "Primer").split()) or "Primer"
+            check(f"primer {displayName!r} label", displayName, reopened.features[offset].label)
+        offset += count
+
+    if not findings:
+        return ()
+    maxDetailed = 12
+    warnings = [
+        f"SnapGene (.dna) interprets HTML-like tag token(s) ({', '.join(tokens)}) as formatting "
+        f"and strips them on re-import in {fieldLabel}."
+        for fieldLabel, tokens in findings[:maxDetailed]
+    ]
+    if len(findings) > maxDetailed:
+        warnings.append(
+            f"SnapGene (.dna) also stripped HTML-like tag token(s) from "
+            f"{len(findings) - maxDetailed} additional exported field(s)."
+        )
+    return tuple(warnings)
 
 
 def _encodeSnapgeneNotesXml(revision: SequenceRevision) -> tuple[bytes, bool]:
