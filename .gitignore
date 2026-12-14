@@ -187,6 +187,7 @@ $RECYCLE.BIN/
 /tests/
 /dev/
 /docs/notebooks/
+/docs/audits/
 /docs/tab-analysis-guides/
 /docs/architecture-audit-*/
 /docs/audit-*.md
