@@ -184,7 +184,7 @@ def _createFragment(
     splitUnstrandedCircularJoins: bool, preserveAnnotationIntegrity: bool,
     preserveCircularAnnotationContinuity: bool, preserveCdsEvidence: bool,
     isUncut: bool = False, featurePairs: Sequence[tuple[object, object]] | None = None,
-    propagateMethylation: bool = False,
+    propagateMethylation: bool = False, trackCutSplitOrigin: bool = False,
 ) -> DNAFragment:
     outputKey = f"fragment-{ordinal}"
     recordId = _derivedId(operationId, outputKey, "record")
@@ -205,6 +205,7 @@ def _createFragment(
         preserveCdsEvidence=preserveCdsEvidence,
         preserveCircularAnnotationContinuity=preserveCircularAnnotationContinuity,
         featurePairs=featurePairs,
+        trackCutSplitOrigin=trackCutSplitOrigin,
         makeFeatureId=lambda sourceId, part: _derivedId(recordId, "feature", sourceId, str(part)),
     )
     revision = SequenceRevision.fromStoredRecord(
@@ -364,6 +365,7 @@ def buildDigestFragments(
     preserveAnnotationIntegrity: bool = True,
     preserveCircularAnnotationContinuity: bool = True, preserveCdsEvidence: bool = True,
     propagateMethylation: bool = False,
+    trackCutSplitOrigin: bool = False,
     isCanceled: Callable[[], bool] | None = None,
     cancelError: type[Exception] = RuntimeError,
 ) -> tuple[DNAFragment, ...]:
@@ -400,6 +402,7 @@ def buildDigestFragments(
             preserveCdsEvidence=preserveCdsEvidence,
             preserveCircularAnnotationContinuity=preserveCircularAnnotationContinuity, isUncut=True,
             propagateMethylation=propagateMethylation,
+            trackCutSplitOrigin=trackCutSplitOrigin,
         ),)
 
     featureIndex = _indexTemplateFeatures(template, source)
@@ -430,5 +433,6 @@ def buildDigestFragments(
             preserveCircularAnnotationContinuity=preserveCircularAnnotationContinuity,
             featurePairs=candidatePairs,
             propagateMethylation=propagateMethylation,
+            trackCutSplitOrigin=trackCutSplitOrigin,
         ))
     return tuple(products)

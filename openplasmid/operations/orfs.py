@@ -6,7 +6,7 @@ from functools import lru_cache
 import re
 from typing import Literal
 
-from Bio.Data import CodonTable
+from Bio.Data import CodonTable, IUPACData
 
 from openplasmid.domain.coordinates import SelectionSegment
 from openplasmid.domain.features import ANNOTATION_CURATION_QUALIFIER, ORF_PREDICTION_CURATION, SequenceFeature
@@ -16,6 +16,57 @@ from openplasmid.operations.conversion import geneticCodeProblem, reverseComplem
 
 StartCodonMode = Literal["atg", "table"]
 _DEFINITE_DNA_BASES = frozenset("ACGT")
+
+
+@lru_cache(maxsize=16)
+def _ambiguousCodonSets(tableId: int) -> tuple[frozenset[str], frozenset[str]]:
+    """Return (unambiguousDegenerateValidCodons, definiteDegenerateStopCodons) for IUPAC scanning."""
+    table = CodonTable.unambiguous_dna_by_id[tableId]
+    forward = table.forward_table
+    stops = frozenset(table.stop_codons)
+    ambigMap = IUPACData.ambiguous_dna_values
+    # Only letters containing at least one IUPAC ambiguity symbol (beyond ACGT) belong here.
+    letters = "ACGTRYSWKMBDHVN"
+    validAmb: set[str] = set()
+    stopAmb: set[str] = set()
+    for a in letters:
+        ea = ambigMap[a]
+        for b in letters:
+            eb = ambigMap[b]
+            for c in letters:
+                if a in _DEFINITE_DNA_BASES and b in _DEFINITE_DNA_BASES and c in _DEFINITE_DNA_BASES:
+                    continue
+                ec = ambigMap[c]
+                allStop = True
+                aa: str | None = None
+                allSameAa = True
+                for x in ea:
+                    for y in eb:
+                        for z in ec:
+                            tri = x + y + z
+                            if tri in stops:
+                                allSameAa = False
+                            else:
+                                allStop = False
+                                res = forward.get(tri)
+                                if res is None:
+                                    allSameAa = False
+                                    break
+                                if aa is None:
+                                    aa = res
+                                elif aa != res:
+                                    allSameAa = False
+                                    break
+                        if not allStop and not allSameAa:
+                            break
+                    if not allStop and not allSameAa:
+                        break
+                codon = a + b + c
+                if allStop:
+                    stopAmb.add(codon)
+                elif allSameAa and aa is not None:
+                    validAmb.add(codon)
+    return frozenset(validAmb), frozenset(stopAmb)
 
 
 @lru_cache(maxsize=16)
@@ -76,9 +127,9 @@ class OrfReview:
 
 
 def _scoreStartContext(
-    bases: str, start: int, length: int, isCircular: bool, tableId: int,
+    bases: str, start: int, length: int, isCircular: bool, tableId: int, *, startCodon: str = "ATG",
 ) -> str:
-    """Score deterministic Kozak (eukaryotic) or Shine-Dalgarno RBS (Code 11) context."""
+    """Score deterministic Kozak (eukaryotic ATG) or Shine-Dalgarno RBS (Code 11) context."""
     if tableId == 11:
         if isCircular:
             upstream = "".join(bases[(start - offset) % length] for offset in range(15, 3, -1))
@@ -89,7 +140,7 @@ def _scoreStartContext(
         if any(motif in upstream for motif in ("AGGAG", "GGAGG", "AAGGA")):
             return "RBS-like"
         return ""
-    if tableId != 1:
+    if tableId != 1 or startCodon != "ATG":
         return ""
     minus3 = bases[(start - 3) % length] if isCircular else (bases[start - 3] if start >= 3 else "")
     plus4 = bases[(start + 3) % length] if isCircular else (bases[start + 3] if start + 3 < length else "")
@@ -144,8 +195,9 @@ def _scanStrand(
         if options.startCodons == "atg"
         else frozenset(str(codon).upper() for codon in table.start_codons)
     )
-    stopSet = set(stops)
-    validSet = set(table.forward_table) | stopSet
+    ambigValid, ambigStops = _ambiguousCodonSets(tableId)
+    stopSet = set(stops) | ambigStops
+    validSet = set(table.forward_table) | ambigValid | stopSet
     startSet = set(allowedStarts)
     minimumCodingLength = options.minimumAa * 3
     includeNoStop = options.includeNoStop
@@ -307,15 +359,23 @@ def _scanStrand(
                                     startPos, circularCodingLength, (offset + 1) * strand, codon,
                                 )
                 elif not any(hasStopInCircle):
-                    for frameList in byFrame:
-                        for startPos, codon in frameList:
-                            if startPos >= length or codon not in startSet:
-                                continue
-                            key = (startPos, -1, False) if includeNested else (-1, False)
-                            if key not in selectedHits:
-                                selectedHits[key] = (
+                    allStarts = [
+                        (startPos, codon)
+                        for frameList in byFrame
+                        for startPos, codon in frameList
+                        if startPos < length and codon in startSet
+                    ]
+                    if allStarts:
+                        if includeNested:
+                            for startPos, codon in sorted(allStarts):
+                                selectedHits[(startPos, -1, False)] = (
                                     startPos, circularCodingLength, ((startPos % 3) + 1) * strand, codon,
                                 )
+                        else:
+                            firstPos, firstCodon = min(allStarts, key=lambda item: item[0])
+                            selectedHits[(-1, False)] = (
+                                firstPos, circularCodingLength, ((firstPos % 3) + 1) * strand, firstCodon,
+                            )
     else:
         for offset in range(3):
             if isCanceled():
@@ -408,7 +468,7 @@ def _scanStrand(
         OrfCandidate(
             _candidateParts(start, start + codingLength + (3 if hasStop else 0), length, strand, lower),
             frame, codingLength // 3, hasStop, startCodon=codon,
-            startContext=_scoreStartContext(bases, start, length, isCircular, tableId),
+            startContext=_scoreStartContext(bases, start, length, isCircular, tableId, startCodon=codon),
         )
         for key, (start, codingLength, frame, codon) in selectedHits.items()
         for hasStop in (key[-1],)

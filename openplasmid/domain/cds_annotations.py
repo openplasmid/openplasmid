@@ -20,6 +20,8 @@ if TYPE_CHECKING:
 
 
 CDS_ENDS = "vibegene_cds_ends"
+PARTIAL_ENDS = "vibegene_partial_ends"
+CUT_SPLIT_ORIGIN = "vibegene_split_origin"
 CDS_REVIEW = "vibegene_cds_review"
 PARTIAL_QUALIFIER = "vibegene_partial"
 PARTIAL_OPERATIONS = ("digest", "pcr", "assembly", "selection")
@@ -343,9 +345,28 @@ class CdsProjection:
 
 def setExchangeCdsLocation(feature: SeqFeature, label: str, *, isProduct: bool) -> None:
     """Project retained biological ends onto a GenBank copy of an annotated record."""
-    if feature.type != "CDS":
-        return
     qualifiers = feature.qualifiers
+    if feature.type != "CDS":
+        if PARTIAL_ENDS not in qualifiers:
+            return
+        ends = set(_values(qualifiers.get(PARTIAL_ENDS, [])))
+        location = feature.location
+        if (not ends or ends - {_FIVE, _THREE} or location is None or location.strand not in (-1, 1)
+                or getattr(location, "operator", "join") != "join"):
+            return
+        parts = list(location.parts)
+        for side in ends:
+            index = 0 if side == _FIVE else -1
+            part = parts[index]
+            low = (side == _FIVE) == (location.strand == 1)
+            bound = part.start if low else part.end
+            if type(bound) not in (ExactPosition, BeforePosition if low else AfterPosition):
+                continue
+            start = BeforePosition(int(part.start)) if low else part.start
+            end = part.end if low else AfterPosition(int(part.end))
+            parts[index] = SimpleLocation(start, end, strand=part.strand, ref=part.ref, ref_db=part.ref_db)
+        feature.location = parts[0] if len(parts) == 1 else CompoundLocation(parts, location.operator)
+        return
     if CDS_REVIEW in qualifiers:
         raise ValueError(f"Cannot export CDS {label!r}: {'; '.join(_values(qualifiers[CDS_REVIEW]))}.")
     if isProduct and hasUnmappedProductException(feature):

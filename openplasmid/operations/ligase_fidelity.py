@@ -825,13 +825,17 @@ def evaluateAssemblyFidelity(
                 iP = _overhangToIndex(partnerOh)
                 pairEvents = counts[rowOffsetOh + iP] + counts[rowOffsetRc + iP]
                 totalPoolEvents += pairEvents
-                if partnerOh != rcOh and pairEvents > 0:
+                offEvents = (
+                    (0 if partnerOh == rcOh else counts[rowOffsetOh + iP])
+                    + (0 if partnerOh == oh else counts[rowOffsetRc + iP])
+                )
+                if offEvents > 0:
                     offTargetsHere.append(CrossLigationRisk(
                         junctionA=spec.junctionIndex,
                         overhangA=oh,
                         junctionB=jOther,
                         overhangB=partnerOh,
-                        eventCount=pairEvents,
+                        eventCount=offEvents,
                         relativeRate=0.0,  # filled after totalPoolEvents known
                     ))
 

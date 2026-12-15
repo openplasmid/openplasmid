@@ -266,9 +266,24 @@ class GoldenGateSession:
         if len({spec.partId for spec in specList}) != len(specList):
             raise ValueError("Golden Gate partId values must be unique.")
         existingById = {p.partId: p for p in self._parts}
+        existingByRevId: dict[str, GoldenGatePartDraft] = {}
+        ambiguousRevIds: set[str] = set()
+        for p in self._parts:
+            if p.sourceRevision is None or p.sourceDocumentId is None:
+                continue
+            rid = p.sourceRevision.revisionId
+            if rid in ambiguousRevIds:
+                continue
+            if rid in existingByRevId and existingByRevId[rid].sourceDocumentId != p.sourceDocumentId:
+                ambiguousRevIds.add(rid)
+                existingByRevId.pop(rid, None)
+            else:
+                existingByRevId[rid] = p
         rebuilt: list[GoldenGatePartDraft] = []
         for spec in specList:
-            old = existingById.get(spec.partId)
+            old = existingById.get(spec.partId) or (
+                existingByRevId.get(spec.revision.revisionId) if spec.revision is not None else None
+            )
             rebuilt.append(GoldenGatePartDraft(
                 partId=spec.partId,
                 partRole=spec.role,

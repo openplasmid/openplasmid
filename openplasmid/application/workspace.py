@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import pairwise
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 from weakref import WeakKeyDictionary
 
@@ -17,7 +17,7 @@ from openplasmid.application.alignment_session import (
 from openplasmid.application.digest_session import DigestionSession
 from openplasmid.application.pcr_session import PcrSession, pcrOutput
 from openplasmid.application.sequencing_intake import placeImportTraces
-from openplasmid.application.session import DocumentSession, DocumentViewState
+from openplasmid.application.session import DocumentSession, DocumentViewState, SessionHistorySnapshot
 from openplasmid.application.tasks import TaskContext, TaskInput, TaskRegistry, TaskRequest
 from openplasmid.application.workspace_persistence import (
     AnalysisEvidence,
@@ -40,6 +40,7 @@ from openplasmid.domain.trace_evidence import TraceAttachment
 from openplasmid.io.digestion import SavedDigestion
 from openplasmid.io.formats import SequenceImportResult
 from openplasmid.operations.conversion import GeneticCodePreference
+from openplasmid.operations.editing import changeSequenceTopology
 from openplasmid.operations.pcr import PcrRun
 from openplasmid.storage.project_core import matchRevisionCapture
 from openplasmid.storage.project_edits import AnnotationEvidence, AnnotationStep
@@ -48,6 +49,17 @@ from openplasmid.storage.revision_codec import sameRevisionSnapshot
 
 if TYPE_CHECKING:
     from openplasmid.operations.editing import AnnotationEdit
+
+
+@dataclass(frozen=True, slots=True)
+class _TopologySnapshot:
+    sessionSnapshot: SessionHistorySnapshot
+    capture: SequenceImportResult | None
+    hasUnsavedRoot: bool
+    isIndependentIntake: bool
+    pendingDigestion: SavedDigestion | None
+    pendingPcr: PcrRun | None
+    derivedFromRevisionId: str | None
 
 
 @dataclass(slots=True, eq=False)
@@ -64,11 +76,35 @@ class WorkspaceDocument:
     pendingDigestion: SavedDigestion | None = None
     pendingPcr: PcrRun | None = None
     derivedFromRevisionId: str | None = None
+    _topologyUndoStack: list[_TopologySnapshot] = field(default_factory=list)
+    _topologyRedoStack: list[_TopologySnapshot] = field(default_factory=list)
 
     @property
     def isDraft(self) -> bool:
         """Report whether the tab has a new record or applied edits that need saving."""
         return self.hasUnsavedRoot or self.session.hasEdits
+
+    @property
+    def canUndo(self) -> bool:
+        """Report whether annotation edits or topology conversions can be undone."""
+        return self.session.canUndo or bool(self._topologyUndoStack)
+
+    @property
+    def canRedo(self) -> bool:
+        """Report whether undone annotation edits or topology conversions can be redone."""
+        return self.session.canRedo or bool(self._topologyRedoStack)
+
+    @property
+    def canDiscardAnnotationDraft(self) -> bool:
+        """Report whether an existing saved/sourced record has discardable local changes."""
+        return (self.session.hasEdits and not self.hasUnsavedRoot) or (
+            bool(self._topologyUndoStack) and not self._topologyUndoStack[0].hasUnsavedRoot
+        )
+
+    def clearTopologyHistory(self) -> None:
+        """Drop buffered topology undo/redo snapshots after saving or discarding."""
+        self._topologyUndoStack.clear()
+        self._topologyRedoStack.clear()
 
     def needsCloseSavePrompt(self, *, hasProject: bool) -> bool:
         """Return whether closing this tab should ask to save or discard unsaved work."""
@@ -300,9 +336,53 @@ class Workspace:
         previous = document.revision
         result = document.session.applyAnnotationEdit(edit, hasUnsavedRoot=document.hasUnsavedRoot)
         if result.revision is not previous:
+            document._topologyRedoStack.clear()
             self._recordAnnotationStep(document, previous, result)
             self.synchronizeAlignment()
         return result
+
+    @staticmethod
+    def _captureTopologySnapshot(document: WorkspaceDocument) -> _TopologySnapshot:
+        return _TopologySnapshot(
+            sessionSnapshot=document.session.captureHistorySnapshot(),
+            capture=document.capture,
+            hasUnsavedRoot=document.hasUnsavedRoot,
+            isIndependentIntake=document.isIndependentIntake,
+            pendingDigestion=document.pendingDigestion,
+            pendingPcr=document.pendingPcr,
+            derivedFromRevisionId=document.derivedFromRevisionId,
+        )
+
+    @staticmethod
+    def _restoreTopologySnapshot(document: WorkspaceDocument, snapshot: _TopologySnapshot) -> None:
+        document.capture = snapshot.capture
+        document.hasUnsavedRoot = snapshot.hasUnsavedRoot
+        document.isIndependentIntake = snapshot.isIndependentIntake
+        document.pendingDigestion = snapshot.pendingDigestion
+        document.pendingPcr = snapshot.pendingPcr
+        document.derivedFromRevisionId = snapshot.derivedFromRevisionId
+        document.session.restoreHistorySnapshot(snapshot.sessionSnapshot)
+
+    def setSequenceTopology(
+        self, target: DocumentTarget, topology: Literal["linear", "circular"],
+    ) -> SequenceRevision:
+        """Convert the targeted DNA document between linear and circular topology with undo support."""
+        document = self._editDocument(target)
+        previous = document.revision
+        converted = changeSequenceTopology(previous, topology)
+        if converted is previous:
+            return previous
+        document._topologyUndoStack.append(self._captureTopologySnapshot(document))
+        document._topologyRedoStack.clear()
+        document.capture = None
+        document.hasUnsavedRoot = True
+        document.isIndependentIntake = False
+        document.pendingDigestion = None
+        document.pendingPcr = None
+        document.derivedFromRevisionId = document.derivedFromRevisionId or previous.revisionId
+        document.session.openRevision(converted)
+        self.synchronizeAlignment()
+        return converted
 
     def autoAnnotateUnannotatedDrafts(
         self,
@@ -327,15 +407,31 @@ class Workspace:
             self.synchronizeAlignment()
 
     def undoAnnotationEdit(self, target: DocumentTarget) -> bool:
-        """Switch the targeted tab to its previous annotation snapshot."""
-        changed = self._editDocument(target).session.undoAnnotationEdit()
+        """Switch the targeted tab to its previous annotation or topology snapshot."""
+        document = self._editDocument(target)
+        if document.session.canUndo:
+            changed = document.session.undoAnnotationEdit()
+        elif document._topologyUndoStack:
+            document._topologyRedoStack.append(self._captureTopologySnapshot(document))
+            self._restoreTopologySnapshot(document, document._topologyUndoStack.pop())
+            changed = True
+        else:
+            changed = False
         if changed:
             self.synchronizeAlignment()
         return changed
 
     def redoAnnotationEdit(self, target: DocumentTarget) -> bool:
-        """Switch the targeted tab to its next annotation snapshot."""
-        changed = self._editDocument(target).session.redoAnnotationEdit()
+        """Switch the targeted tab to its next annotation or topology snapshot."""
+        document = self._editDocument(target)
+        if document.session.canRedo:
+            changed = document.session.redoAnnotationEdit()
+        elif document._topologyRedoStack:
+            document._topologyUndoStack.append(self._captureTopologySnapshot(document))
+            self._restoreTopologySnapshot(document, document._topologyRedoStack.pop())
+            changed = True
+        else:
+            changed = False
         if changed:
             self.synchronizeAlignment()
         return changed
@@ -343,6 +439,17 @@ class Workspace:
     def discardDraft(self, target: DocumentTarget) -> bool:
         """Restore an edited saved record, or close a confirmed unsaved root or product."""
         document = self._editDocument(target)
+        if document._topologyUndoStack and not document._topologyUndoStack[0].hasUnsavedRoot:
+            origin = document._topologyUndoStack[0]
+            document.clearTopologyHistory()
+            self._restoreTopologySnapshot(document, origin)
+            draftRecordId = document.session.annotationDraftRecordId
+            document.session.discardAnnotationEdits()
+            if draftRecordId is not None:
+                self._preferences.discardPendingCode(draftRecordId)
+                self._preferences.discardPendingName(draftRecordId)
+            self.synchronizeAlignment()
+            return True
         if document.hasUnsavedRoot:
             self.closeDocuments(self.planClose((document.documentId,)))
             return True

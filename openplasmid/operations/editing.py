@@ -1,17 +1,22 @@
 """Edit annotations, adopt ORF candidates and review exact catalogue matches."""
 
 from copy import deepcopy
+from itertools import pairwise
+from typing import Literal
 from uuid import uuid4
 
 from Bio.Seq import Seq
-from Bio.SeqFeature import SeqFeature
+from Bio.SeqFeature import CompoundLocation, SeqFeature
+from Bio.SeqRecord import SeqRecord
 
 from openplasmid.domain.cds_annotations import (
     CDS_ENDS,
     CDS_EXCEPTION_MAP,
     CDS_INTERPRETATION_FLAGS,
     CDS_REVIEW,
+    PARTIAL_QUALIFIER,
     appendQualifierValues,
+    exactLocalParts,
     retireProteinIdentity,
     supportedPeptide,
 )
@@ -29,6 +34,8 @@ from openplasmid.domain.features import (
     isFeatureColor,
     projectFeature,
 )
+from openplasmid.domain.fragment_annotations import mapDigestAnnotations
+from openplasmid.domain.geometry import DuplexGeometry, FragmentEnd, FragmentSpan
 from openplasmid.domain.sequence import (
     ANNOTATION_TRAVERSAL_QUALIFIER,
     VALIDATED_ANNOTATION_TRAVERSAL,
@@ -70,6 +77,7 @@ __all__ = [
     "acceptOrfs",
     "addAnnotation",
     "canEditAnnotationLocation",
+    "changeSequenceTopology",
     "dismissLabels",
     "editAnnotation",
     "extractFeatureNames",
@@ -192,6 +200,7 @@ def acceptOrfs(
     payload = revision.toSeqRecord(resolveSnapgeneDirection=True)
     featureIds = revisionFeatureIds(revision)
     firstId = None
+    revLen = len(revision)
     for candidate in review.candidates:
         if candidate not in selected:
             continue
@@ -202,19 +211,40 @@ def acceptOrfs(
             "label": [f"ORF {direction}{fivePrime}"],
             ANNOTATION_CURATION_QUALIFIER: [ORF_PREDICTION_CURATION],
         }
-        if candidate.hasStop:
-            qualifiers["codon_start"] = ["1"]
-            qualifiers["transl_table"] = [str(review.tableId)]
-            note = f"Originally selected from OpenPlasmid's {candidate.startCodon}-to-stop ORF scan."
+        totalCandidateSpan = sum(pe - ps for ps, pe in candidate.parts)
+        isMultiLap = totalCandidateSpan > revLen
+        if isMultiLap:
+            # Collapse >1 circular lap to a single non-overlapping plasmid turn so buildFeatureLocation stays valid.
+            if candidate.strand == 1:
+                partsToUse: tuple[SelectionSegment, ...] = (
+                    ((start, revLen), (0, start)) if start > 0 else ((0, revLen),)
+                )
+            else:
+                partsToUse = (
+                    ((0, end), (end, revLen)) if 0 < end < revLen else ((0, revLen),)
+                )
+            qualifiers["note"] = [
+                f"Multi-lap circular {candidate.startCodon} ORF ({candidate.lengthAa:,} aa, "
+                f"frame {candidate.frame:+d}, code {review.tableId}); wraps plasmid {len(candidate.parts)}x "
+                f"because circle length ({revLen:,} bp) is not divisible by 3."
+            ]
+            featureType = "misc_feature"
         else:
-            note = (
-                f"Originally selected as a predicted {candidate.startCodon} ORF "
-                "without a stop at the sequence end."
-            )
-        qualifiers["note"] = [f"{note} NCBI genetic code {review.tableId}."]
+            partsToUse = candidate.parts
+            if candidate.hasStop:
+                qualifiers["codon_start"] = ["1"]
+                qualifiers["transl_table"] = [str(review.tableId)]
+                note = f"Originally selected from OpenPlasmid's {candidate.startCodon}-to-stop ORF scan."
+            else:
+                note = (
+                    f"Originally selected as a predicted {candidate.startCodon} ORF "
+                    "without a stop at the sequence end."
+                )
+            qualifiers["note"] = [f"{note} NCBI genetic code {review.tableId}."]
+            featureType = "CDS" if candidate.hasStop else "misc_feature"
         feature = SeqFeature(
-            buildFeatureLocation(revision, candidate.parts, candidate.strand),
-            type="CDS" if candidate.hasStop else "misc_feature", qualifiers=qualifiers,
+            buildFeatureLocation(revision, partsToUse, candidate.strand),
+            type=featureType, qualifiers=qualifiers,
         )
         featureId = str(uuid4())
         _recordValidatedTraversal(revision, feature, featureId)
@@ -342,6 +372,7 @@ def editAnnotation(
     featureType: str | None = None, parts: tuple[SelectionSegment, ...] | None = None,
     strand: int | None = None, color: str | None = None,
     qualifiers: dict[str, object] | None = None, removeQualifiers: tuple[str, ...] = (),
+    clearCdsReview: bool = False, codonStart: int | None = None,
     recordId: str | None = None,
 ) -> AnnotationEdit:
     """Edit one annotation by ID, preserving untouched location and qualifier values.
@@ -351,6 +382,8 @@ def editAnnotation(
     An explicitly supplied CDS translation replaces the previous qualifier.
     Use removeQualifiers to delete keys, including native presence-only flags.
     """
+    if codonStart is not None and (type(codonStart) is not int or codonStart not in (1, 2, 3)):
+        raise ValueError("Choose a codon_start phase of 1, 2, or 3.")
     projection = revision.getFeature(featureId)
     featureIds = revisionFeatureIds(revision)
     payload = revision.toSeqRecord(resolveSnapgeneDirection=True)
@@ -374,6 +407,8 @@ def editAnnotation(
         _validateEditableQualifier(key)
         feature.qualifiers.pop(key, None)
     _changeQualifiers(feature, qualifiers)
+    if codonStart is not None and feature.type == "CDS":
+        feature.qualifiers["codon_start"] = [str(codonStart)]
     warnings: tuple[str, ...] = ()
     if original.type == "CDS":
         occupied = _codingLocusIsOccupied(revision, projectFeature(feature, featureId))
@@ -393,6 +428,29 @@ def editAnnotation(
                 original, feature, payload.seq, projection.label, isRna=revision.moleculeType == "RNA",
                 locusIsOccupied=occupied, changedSettings=changedSettings,
             )
+    if clearCdsReview and feature.type == "CDS":
+        feature.qualifiers.pop(CDS_REVIEW, None)
+        feature.qualifiers.pop("vibegene_lost_except", None)
+        feature.qualifiers.pop(CDS_EXCEPTION_MAP, None)
+        phaseVals = qualifierStrings(feature.qualifiers.get("codon_start"))
+        if not phaseVals or phaseVals[0] not in ("1", "2", "3"):
+            feature.qualifiers["codon_start"] = ["1"]
+        occupied = _codingLocusIsOccupied(revision, projectFeature(feature, featureId))
+        if occupied and qualifierStrings(feature.qualifiers.get("codon_start")) == ("1",):
+            bases = str(feature.extract(payload.seq)).upper().replace("U", "T")
+            if (
+                len(bases) >= 6
+                and len(bases) % 3 == 0
+                and bases[:3] in ("ATG", "GTG", "TTG")
+                and bases[-3:] in ("TAA", "TAG", "TGA")
+                and not any(
+                    bases[pos : pos + 3] in ("TAA", "TAG", "TGA")
+                    for pos in range(3, len(bases) - 3, 3)
+                )
+            ):
+                feature.qualifiers.pop(PARTIAL_QUALIFIER, None)
+                feature.qualifiers.pop(CDS_ENDS, None)
+                feature.qualifiers.pop("vibegene_partial_ends", None)
     if canonicalFeature(original, len(revision)) == canonicalFeature(feature, len(revision)):
         return AnnotationEdit(revision, featureId)
     if original.location != feature.location or original.type != feature.type:
@@ -426,3 +484,131 @@ def removeAnnotation(
     if decisions:
         storeDecisions(payload, decisions)
     return finishAnnotationEdit(revision, payload, featureIds, recordId=recordId)
+
+
+def _isOriginWrappingFeature(feature: SeqFeature, seqLen: int) -> bool:
+    loc = feature.location
+    if not isinstance(loc, CompoundLocation) or len(loc.parts) < 2:
+        return False
+    parts = exactLocalParts(loc)
+    if parts is None:
+        return False
+    for prev, curr in pairwise(parts):
+        if prev.strand == 1 and int(curr.start) < int(prev.end):
+            return True
+        if prev.strand == -1 and int(curr.end) > int(prev.start):
+            return True
+        if prev.strand in (None, 0) and curr.strand in (None, 0) and (
+            (int(prev.end) == seqLen and int(curr.start) == 0)
+            or (int(curr.end) == seqLen and int(prev.start) == 0)
+        ):
+            return True
+    return False
+
+
+def changeSequenceTopology(
+    revision: SequenceRevision,
+    topology: Literal["linear", "circular"],
+    *,
+    recordId: str | None = None,
+) -> SequenceRevision:
+    """Convert a DNA revision between linear and circular topology safely."""
+    if revision.moleculeType != "DNA":
+        raise ValueError("Only DNA sequences support linear/circular topology switching.")
+    if topology not in ("linear", "circular"):
+        raise ValueError("Topology must be 'linear' or 'circular'.")
+    if revision.topology == topology:
+        return revision
+
+    seqLen = len(revision)
+    if topology == "circular":
+        if revision.duplexGeometry is not None:
+            geom = revision.duplexGeometry
+            if geom.forwardSpan != geom.reverseSpan or any(
+                end is not None and end.kind not in ("blunt", "unknown")
+                for end in (geom.leftEnd, geom.rightEnd)
+            ):
+                raise ValueError(
+                    "Cannot circularize a linear fragment with unpaired sticky overhangs directly; "
+                    "use Assembly to ligate or fill in ends."
+                )
+        payload = revision.toSeqRecord(preserveTraversalEvidence=True, resolveSnapgeneDirection=True)
+        payload.annotations["topology"] = "circular"
+        if revision.moleculeDeclaration is None:
+            payload.annotations.pop("molecule_type", None)
+        if recordId is not None:
+            return SequenceRevision.fromStoredRecord(
+                payload,
+                moleculeType="DNA",
+                recordId=recordId,
+                revisionId=str(uuid4()),
+                featureIds=tuple(revisionFeatureIds(revision)),
+                duplexGeometry=None,
+                methylation=revision.methylation,
+            )
+        return SequenceRevision.fromSeqRecord(
+            payload,
+            moleculeType="DNA",
+            duplexGeometry=None,
+            methylation=revision.methylation,
+        )
+
+    # Converting circular (or unspecified) -> linear: split any origin-wrapping features cleanly at index 0.
+    payload = revision.toSeqRecord(preserveTraversalEvidence=True, resolveSnapgeneDirection=True)
+    wasCircular = revision.topology == "circular"
+    nextDuplex = None if wasCircular else revision.duplexGeometry
+    if wasCircular and any(_isOriginWrappingFeature(f, seqLen) for f in payload.features):
+        blunt = FragmentEnd("blunt", "", None, "unknown", "unknown")
+        fullSpan = FragmentSpan(0, seqLen)
+        bluntGeom = DuplexGeometry(fullSpan, fullSpan, blunt, blunt)
+        splitFeatures: list[SeqFeature] = []
+        splitIds: list[str] = []
+        for projection, feat in zip(revision.features, payload.features, strict=True):
+            if _isOriginWrappingFeature(feat, seqLen):
+                dummyOut = SeqRecord(
+                    Seq(revision.sequence),
+                    id=payload.id,
+                    name=payload.name,
+                    annotations={"molecule_type": "DNA", "topology": "linear"},
+                )
+                mappings, _ = mapDigestAnnotations(
+                    revision,
+                    dummyOut,
+                    (fullSpan,),
+                    bluntGeom,
+                    isUncut=False,
+                    preserveCircularAnnotationContinuity=False,
+                    featurePairs=((projection, feat),),
+                    makeFeatureId=lambda _fid, _idx: str(uuid4()),
+                    partialValue="selection",
+                    trackCutSplitOrigin=True,
+                )
+                for mapping, childFeat in zip(mappings, dummyOut.features, strict=True):
+                    splitFeatures.append(childFeat)
+                    splitIds.append(mapping.featureId)
+            else:
+                splitFeatures.append(feat)
+                splitIds.append(projection.featureId)
+        payload.features = splitFeatures
+    else:
+        splitIds = revisionFeatureIds(revision)
+
+    payload.annotations["topology"] = "linear"
+    if revision.moleculeDeclaration is None:
+        payload.annotations.pop("molecule_type", None)
+    if recordId is not None:
+        return SequenceRevision.fromStoredRecord(
+            payload,
+            moleculeType="DNA",
+            recordId=recordId,
+            revisionId=str(uuid4()),
+            featureIds=tuple(splitIds),
+            duplexGeometry=nextDuplex,
+            methylation=revision.methylation,
+        )
+    return SequenceRevision.fromSeqRecord(
+        payload,
+        moleculeType="DNA",
+        duplexGeometry=nextDuplex,
+        methylation=revision.methylation,
+    )

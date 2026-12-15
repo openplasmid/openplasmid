@@ -18,6 +18,7 @@ from openplasmid.operations.conversion import (
     DEFAULT_GENETIC_CODE,
     FrameTranslation,
     GeneticCodePreference,
+    buildDisplayCdsTranslations,
     previewConversion,
     translateAllCds,
     translateFrame,
@@ -27,6 +28,22 @@ from openplasmid.operations.search import StrandFilter
 
 if TYPE_CHECKING:
     from openplasmid.operations.editing import AnnotationEdit
+
+
+@dataclass(frozen=True, slots=True)
+class SessionHistorySnapshot:
+    """Opaque snapshot of DocumentSession edit history for cross-topology undo."""
+
+    history: tuple[tuple[SequenceRevision, SequenceSelection | None], ...]
+    historyIndex: int
+    draftRecordId: str | None
+    currentSelection: SequenceSelection | None
+    previousSelection: SequenceSelection | None
+    translationPreference: GeneticCodePreference
+    traceAttachments: tuple[TraceAttachment, ...]
+    attachedTraces: tuple[AlignedTracePlacement, ...]
+    companionPaths: tuple[Path, ...]
+    storedTraceKeys: tuple[tuple[str, frozenset[tuple[str, int]]], ...]
 
 
 @dataclass(slots=True)
@@ -74,6 +91,7 @@ class DocumentSession:
         self._draftRecordId: str | None = None
         self._translationPreference = DEFAULT_GENETIC_CODE
         self._cdsTranslations: tuple[CdsTranslation, ...] | None = None
+        self._displayCdsTranslations: tuple[CdsTranslation, ...] | None = None
         self._frameTranslation: FrameTranslation | None = None
         self.traceAttachments: tuple[TraceAttachment, ...] = ()
         # Edits and verified save rebindings retain the same tab source.
@@ -152,6 +170,17 @@ class DocumentSession:
             self._cdsTranslations = translateAllCds(self._current, preference=preference)
         return self._cdsTranslations
 
+    def displayCdsTranslationsFor(self, preference: GeneticCodePreference) -> tuple[CdsTranslation, ...]:
+        """Return SequenceView CDS translation tracks, resolving valid partial fusion phases."""
+        base = self.cdsTranslationsFor(preference)
+        if self._current is None:
+            return ()
+        if self._displayCdsTranslations is None:
+            self._displayCdsTranslations = buildDisplayCdsTranslations(
+                self._current, base, preference=preference,
+            )
+        return self._displayCdsTranslations
+
     def frameTranslationFor(self, frame: int, preference: GeneticCodePreference) -> FrameTranslation:
         """Return a mapped free frame, retaining the most recent request for this revision."""
         self._setTranslationPreference(preference)
@@ -165,6 +194,7 @@ class DocumentSession:
         if preference != self._translationPreference:
             self._translationPreference = preference
             self._cdsTranslations = None
+            self._displayCdsTranslations = None
             self._frameTranslation = None
 
     @property
@@ -220,6 +250,7 @@ class DocumentSession:
         self._current = revision
         self._sequence = revision.sequence if revision is not None else ""
         self._cdsTranslations = None
+        self._displayCdsTranslations = None
         self._frameTranslation = None
         self._previousSelection: SequenceSelection | None = None
         self._selection = (
@@ -348,6 +379,45 @@ class DocumentSession:
         self._resetHistory(origin)
         self._selection = selection
         return True
+
+    def captureHistorySnapshot(self) -> SessionHistorySnapshot:
+        """Capture current session revisions, selection, and attached traces for undo/redo."""
+        history = list(self._history)
+        if history and self._current is not None:
+            history[self._historyIndex] = (self._current, self._selection)
+        return SessionHistorySnapshot(
+            history=tuple(history),
+            historyIndex=self._historyIndex,
+            draftRecordId=self._draftRecordId,
+            currentSelection=self._selection,
+            previousSelection=self._previousSelection,
+            translationPreference=self._translationPreference,
+            traceAttachments=self.traceAttachments,
+            attachedTraces=self.attachedTraces,
+            companionPaths=self.companionPaths,
+            storedTraceKeys=tuple((k, frozenset(v)) for k, v in self._storedTraceKeys.items()),
+        )
+
+    def restoreHistorySnapshot(self, snapshot: SessionHistorySnapshot) -> None:
+        """Restore a previously captured DocumentSession history and selection."""
+        self.sourceGeneration += 1
+        self._history = list(snapshot.history)
+        self._historyIndex = snapshot.historyIndex
+        revision = self._history[self._historyIndex][0] if self._history else None
+        self._draftRecordId = snapshot.draftRecordId
+        self._translationPreference = snapshot.translationPreference
+        self._revisionVersion += 1
+        self._current = revision
+        self._sequence = revision.sequence if revision is not None else ""
+        self._cdsTranslations = None
+        self._displayCdsTranslations = None
+        self._frameTranslation = None
+        self._selection = snapshot.currentSelection
+        self._previousSelection = snapshot.previousSelection
+        self.traceAttachments = snapshot.traceAttachments
+        self.attachedTraces = snapshot.attachedTraces
+        self.companionPaths = snapshot.companionPaths
+        self._storedTraceKeys = {k: set(v) for k, v in snapshot.storedTraceKeys}
 
     def select(self, anchor: int, caret: int) -> bool:
         """Select exact contiguous boundaries, returning whether state changed.

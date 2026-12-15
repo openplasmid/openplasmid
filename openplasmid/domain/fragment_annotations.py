@@ -3,15 +3,15 @@
 from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from itertools import groupby, pairwise
+from itertools import accumulate, groupby, pairwise
 from typing import TYPE_CHECKING
 
 from Bio.SeqFeature import CompoundLocation, SeqFeature, SimpleLocation
 from Bio.SeqRecord import SeqRecord
 
 from openplasmid.domain.cds_annotations import (
-    AnnotationPlacement, CDS_ENDS, CDS_EXCEPTION_MAP, CDS_REVIEW, CdsProjection,
-    PARTIAL_QUALIFIER, appendQualifierValues, exactLocalParts, hasSourceMetadata,
+    AnnotationPlacement, CDS_ENDS, CDS_EXCEPTION_MAP, CDS_REVIEW, CUT_SPLIT_ORIGIN, CdsProjection,
+    PARTIAL_ENDS, PARTIAL_QUALIFIER, appendQualifierValues, exactLocalParts, hasSourceMetadata,
     partialOperations, protectProductException, retireProteinIdentity, shouldReverseUnstrandedJoin,
 )
 from openplasmid.domain.validation import isValidIdentity
@@ -26,6 +26,8 @@ _ASSEMBLY_PARTIAL = "assembly"
 _MERGE_IGNORED_QUALIFIERS = frozenset({
     PARTIAL_QUALIFIER,
     CDS_ENDS,
+    PARTIAL_ENDS,
+    CUT_SPLIT_ORIGIN,
     "codon_start",
     "translation",
     "vibegene_retired_protein_id",
@@ -262,11 +264,44 @@ def _splitPlacements(
     return groups
 
 
+def _setNonCdsPartialEnds(
+    child: SeqFeature,
+    sourceParts: tuple[SimpleLocation, ...],
+    placements: list[AnnotationPlacement],
+    parentEnds: list[str],
+) -> None:
+    offsets = tuple(accumulate(map(len, sourceParts), initial=0))
+    byPart = {id(piece.location): piece for piece in placements}
+    intervals: list[tuple[int, int]] = []
+    for partLoc in child.location.parts:
+        piece = byPart.get(id(partLoc))
+        if piece is None:
+            return
+        srcPart = sourceParts[piece.sourcePart]
+        withinPart = (
+            piece.sourceStart - int(srcPart.start)
+            if srcPart.strand == 1
+            else int(srcPart.end) - piece.sourceEnd
+        )
+        first = offsets[piece.sourcePart] + withinPart
+        intervals.append((first, first + len(piece.location)))
+    if not intervals:
+        return
+    ends = set(parentEnds)
+    if intervals[0][0] > 0:
+        ends.add("5prime")
+    if intervals[-1][1] < offsets[-1]:
+        ends.add("3prime")
+    if ends:
+        child.qualifiers[PARTIAL_ENDS] = sorted(ends, reverse=True)
+
+
 def _projectFeature(
     feature: SeqFeature, label: str, sourceSpans: "tuple[FragmentSpan, ...]",
     geometry: "DuplexGeometry", *, circularSourceLength: int | None,
     splitUnstrandedCircularJoins: bool, preserveAnnotationIntegrity: bool,
     preserveCircularAnnotationContinuity: bool, unverifiedTraversal: bool, preserveCdsEvidence: bool,
+    partialValue: str = _DIGEST_PARTIAL, trackCutSplitOrigin: bool = False, sourceOriginTag: str | None = None,
 ) -> tuple[list[SeqFeature], bool, tuple[str, ...]]:
     location = feature.location
     parts = exactLocalParts(location)
@@ -303,6 +338,7 @@ def _projectFeature(
     projected = []
     warnings = ()
     coding = CdsProjection(feature, placements) if preserveCdsEvidence and feature.type == "CDS" else None
+    parentPartialEnds = [str(v) for v in feature.qualifiers.get(PARTIAL_ENDS, ())]
     for group in groups:
         qualifiers = deepcopy(feature.qualifiers)
         if partial:
@@ -316,7 +352,12 @@ def _projectFeature(
         if partial and clipped and not hasPartialQualifier(
             feature, includePcr=False, includeAssembly=False,
         ):
-            appendQualifierValues(child, PARTIAL_QUALIFIER, [_DIGEST_PARTIAL])
+            appendQualifierValues(child, PARTIAL_QUALIFIER, [partialValue])
+        if trackCutSplitOrigin and clipped:
+            if sourceOriginTag is not None:
+                child.qualifiers[CUT_SPLIT_ORIGIN] = [sourceOriginTag]
+            if feature.type != "CDS" and not unverifiedTraversal and location.strand in (1, -1):
+                _setNonCdsPartialEnds(child, parts, placements, parentPartialEnds)
         if coding is not None:
             warnings += coding.apply(child, partial=partial, unverifiedTraversal=unverifiedTraversal, label=label)
         projected.append(child)
@@ -332,6 +373,8 @@ def mapDigestAnnotations(
     preserveAnnotationIntegrity: bool = True,
     preserveCircularAnnotationContinuity: bool = True, preserveCdsEvidence: bool = True,
     featurePairs: Sequence[tuple[object, SeqFeature]] | None = None,
+    partialValue: str = _DIGEST_PARTIAL,
+    trackCutSplitOrigin: bool = False,
 ) -> tuple[tuple[FragmentFeatureMapping, ...], tuple[str, ...]]:
     """Keep exact local coordinates and provenance, reporting unsupported transfer.
 
@@ -387,6 +430,9 @@ def mapDigestAnnotations(
                 preserveCircularAnnotationContinuity=preserveCircularAnnotationContinuity,
                 unverifiedTraversal=template.hasUnverifiedFeatureTraversal(projection),
                 preserveCdsEvidence=preserveCdsEvidence,
+                partialValue=partialValue,
+                trackCutSplitOrigin=trackCutSplitOrigin,
+                sourceOriginTag=f"{template.revisionId}:{projection.featureId}",
             )
             warnings.extend(featureWarnings)
         for partIndex, feature in enumerate(projected):
@@ -634,6 +680,11 @@ def _canMergeCutSplitPair(
         return False
     if CDS_REVIEW in left.feature.qualifiers or CDS_REVIEW in right.feature.qualifiers:
         return False
+    if (
+        (CUT_SPLIT_ORIGIN in left.feature.qualifiers or CUT_SPLIT_ORIGIN in right.feature.qualifiers)
+        and left.feature.qualifiers.get(CUT_SPLIT_ORIGIN) != right.feature.qualifiers.get(CUT_SPLIT_ORIGIN)
+    ):
+        return False
     if left.feature.type != right.feature.type or left.feature.id != right.feature.id:
         return False
     strand = left.feature.location.strand
@@ -747,6 +798,7 @@ def _mergeCutSplitChain(chain: list[_ProjectedAssemblyEntry]) -> tuple[SeqFeatur
             )
         else:
             qualifiers.pop(CDS_ENDS, None)
+            qualifiers.pop(CUT_SPLIT_ORIGIN, None)
             if nonDigestPartial:
                 qualifiers[PARTIAL_QUALIFIER] = nonDigestPartial
             else:
@@ -754,10 +806,28 @@ def _mergeCutSplitChain(chain: list[_ProjectedAssemblyEntry]) -> tuple[SeqFeatur
                 if "codon_start" not in qualifiers:
                     qualifiers["codon_start"] = ["1"]
     else:
-        if nonDigestPartial:
-            qualifiers[PARTIAL_QUALIFIER] = nonDigestPartial
+        endsHead = set(_qualifierTexts(head.feature.qualifiers.get(PARTIAL_ENDS, [])))
+        endsTail = set(_qualifierTexts(tail.feature.qualifiers.get(PARTIAL_ENDS, [])))
+        remainingNonCdsEnds = [
+            endTag
+            for endTag in ("5prime", "3prime")
+            if (endTag == "5prime" and "5prime" in endsHead) or (endTag == "3prime" and "3prime" in endsTail)
+        ]
+        if remainingNonCdsEnds:
+            qualifiers[PARTIAL_ENDS] = remainingNonCdsEnds
+            if nonDigestPartial or _DIGEST_PARTIAL in partialOperations(head.feature.qualifiers):
+                qualifiers[PARTIAL_QUALIFIER] = (
+                    list(dict.fromkeys([*nonDigestPartial, _DIGEST_PARTIAL]))
+                    if nonDigestPartial
+                    else [_DIGEST_PARTIAL]
+                )
         else:
-            qualifiers.pop(PARTIAL_QUALIFIER, None)
+            qualifiers.pop(PARTIAL_ENDS, None)
+            qualifiers.pop(CUT_SPLIT_ORIGIN, None)
+            if nonDigestPartial:
+                qualifiers[PARTIAL_QUALIFIER] = nonDigestPartial
+            else:
+                qualifiers.pop(PARTIAL_QUALIFIER, None)
 
     partialFlag = bool(qualifiers.get(PARTIAL_QUALIFIER)) or bool(qualifiers.get(CDS_ENDS))
     mergedFeature = SeqFeature(

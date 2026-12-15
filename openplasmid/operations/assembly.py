@@ -1092,6 +1092,15 @@ def _buildAssembledProduct(
         if engineVersion >= 4
         else ()
     )
+    frameWarnings = (
+        tuple(
+            f"J{jEval.index}: {warn}"
+            for jEval in assembledJunctions
+            for warn in checkAssemblyJunctionFrame(product, jEval)[2]
+        )
+        if engineVersion >= 4
+        else ()
+    )
     return AssemblyRun(
         operationId=operationId,
         outputKey=outputKey,
@@ -1102,7 +1111,7 @@ def _buildAssembledProduct(
         originOffset=originOffset,
         segmentMappings=segmentMappings,
         featureMappings=featureMappings,
-        warnings=tuple(dict.fromkeys((*annotationWarnings, *ligationWarnings))),
+        warnings=tuple(dict.fromkeys((*annotationWarnings, *ligationWarnings, *frameWarnings))),
         engineVersion=engineVersion,
         createdAt=createdAt,
     )
@@ -1304,6 +1313,15 @@ def _buildLinearAssembledProduct(
         if engineVersion >= 4
         else ()
     )
+    frameWarnings = (
+        tuple(
+            f"J{jEval.index}: {warn}"
+            for jEval in assembledJunctions
+            for warn in checkAssemblyJunctionFrame(product, jEval)[2]
+        )
+        if engineVersion >= 4
+        else ()
+    )
     return AssemblyRun(
         operationId=operationId,
         outputKey=outputKey,
@@ -1314,7 +1332,7 @@ def _buildLinearAssembledProduct(
         originOffset=originOffset,
         segmentMappings=segmentMappings,
         featureMappings=featureMappings,
-        warnings=tuple(dict.fromkeys((*annotationWarnings, *ligationWarnings))),
+        warnings=tuple(dict.fromkeys((*annotationWarnings, *ligationWarnings, *frameWarnings))),
         engineVersion=engineVersion,
         createdAt=createdAt,
     )

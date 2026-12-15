@@ -243,6 +243,14 @@ class GibsonSession:
                 self.lastResult = None
                 return
 
+    def bindSourceDocument(self, partId: str, documentId: str | None, sourceGeneration: int | None) -> None:
+        self._requirePartId(partId)
+        self._sourceDocIds[partId] = documentId
+        if sourceGeneration is not None:
+            self._sourceDocGenerations[partId] = sourceGeneration
+        else:
+            self._sourceDocGenerations.pop(partId, None)
+
     def clear(self) -> None:
         self._parts.clear()
         self._sourceDocIds.clear()

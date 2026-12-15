@@ -24,6 +24,7 @@ from openplasmid.rendering.layout import (
     LinearFeatureSpan,
     OverviewLayout,
     buildLinearFeatureSpans,
+    hasIntact3PrimeTip,
 )
 from openplasmid.rendering.svg import (
     fitSvgLines,
@@ -940,7 +941,7 @@ def _linearFeatures(
             feature = span.feature
             x0, x1 = span.xStart, span.xEnd
             selected = feature.featureId == selectionId
-            strand = span.strand if span.partIndex == len(feature.parts) - 1 else None
+            strand = span.strand if hasIntact3PrimeTip(feature, span.partIndex) else None
             hovered = feature.featureId == hoveredFeatureId
             fill = colors.annotationColor(feature)
             stroke = colors.INK if selected else (colors.ACCENT if hovered else colors.featureBorderColor(fill))

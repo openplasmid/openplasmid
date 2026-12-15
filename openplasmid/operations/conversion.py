@@ -1339,6 +1339,74 @@ def translateAllCds(
     return tuple(translations)
 
 
+def buildDisplayCdsTranslations(
+    revision: SequenceRevision,
+    baseTranslations: tuple[CdsTranslation, ...],
+    preference: GeneticCodePreference = DEFAULT_GENETIC_CODE,
+) -> tuple[CdsTranslation, ...]:
+    """Resolve partial cloning/fusion CDS tracks for display without altering strict validation."""
+    if revision.moleculeType == "protein" or not baseTranslations:
+        return baseTranslations
+    if all(item.isValid for item in baseTranslations):
+        return baseTranslations
+    complement: str | None = None
+
+    def getComplement() -> str:
+        nonlocal complement
+        if complement is None:
+            complement = complementBases(revision.sequence, revision.moleculeType)
+        return complement
+
+    resolved: list[CdsTranslation] = []
+    changed = False
+    for item in baseTranslations:
+        if item.isValid:
+            resolved.append(item)
+            continue
+        feature = revision.findFeature(item.featureId)
+        if feature is None or feature.type != "CDS":
+            resolved.append(item)
+            continue
+        qualifiers = dict(feature.qualifiers)
+        if not partialOperations(qualifiers):
+            resolved.append(item)
+            continue
+        settings = cdsTranslationSettings(qualifiers, preference, allowPartial=True)
+        codonStart = settings.codonStart if settings.codonStart in (1, 2, 3) else None
+        if settings.problem is not None or codonStart is None or settings.tableId is None:
+            resolved.append(item)
+            continue
+        positions, strand, problem = _partialLocalCdsPositions(revision, feature)
+        if problem is not None or strand is None:
+            resolved.append(item)
+            continue
+        letters = revision.sequence if strand == 1 else getComplement()
+        codingPositions = positions[codonStart - 1:]
+        protein, codons, trailing = _translatePositions(letters, codingPositions, strand, settings.tableId)
+        if not codons:
+            resolved.append(item)
+            continue
+        changed = True
+        resolved.append(CdsTranslation(
+            featureId=item.featureId,
+            label=item.label,
+            revisionId=item.revisionId,
+            codonStart=codonStart,
+            translTable=settings.tableId,
+            strand=strand,
+            proteinSequence=protein,
+            codons=codons,
+            trailingBases=trailing,
+            importedTranslation=item.importedTranslation,
+            matchesImported=None,
+            isValid=True,
+            warnings=item.warnings,
+            annotatedTable=settings.annotatedTable,
+            tableSource=settings.tableSource,
+        ))
+    return tuple(resolved) if changed else baseTranslations
+
+
 def translateFrame(
     revision: SequenceRevision, frame: int, preference: GeneticCodePreference = DEFAULT_GENETIC_CODE,
 ) -> FrameTranslation:
@@ -1434,6 +1502,7 @@ def _proteinPreview(
     revision: SequenceRevision, selection: SequenceSelection,
     translation: CdsTranslation | FrameTranslation | None,
     feature: SequenceFeature | None,
+    *, preference: GeneticCodePreference = DEFAULT_GENETIC_CODE,
 ) -> ConversionPreview:
     if revision.moleculeType == "protein":
         return ConversionPreview("", "protein", "N → C", warnings=("Copy protein as stored.",))
@@ -1451,7 +1520,7 @@ def _proteinPreview(
         strand = -1 if selection.strand == -1 else 1
         lower, upper = revision.strandBounds(strand)
         if all(lower <= segStart and segEnd <= upper for segStart, segEnd in selection.segments):
-            tableId, _ = _documentCode(DEFAULT_GENETIC_CODE)
+            tableId, _ = _documentCode(preference)
             if (problem := geneticCodeProblem(tableId)) is not None:
                 return ConversionPreview(
                     "", "protein", "N → C", excludedBases=len(selection), warnings=(problem,),
@@ -1476,9 +1545,9 @@ def _proteinPreview(
             )
     if translation is None:
         if feature is not None and feature.type == "CDS":
-            translation = translateCdsFeature(revision, feature)
+            translation = translateCdsFeature(revision, feature, preference=preference)
         else:
-            translation = translateFrame(revision, 1)
+            translation = translateFrame(revision, 1, preference=preference)
     if translation.revisionId != revision.revisionId:
         raise ValueError("The translation does not belong to the selected revision.")
     if not translation.isValid:
@@ -1517,6 +1586,7 @@ def _proteinPreview(
 def previewConversion(
     revision: SequenceRevision, selection: SequenceSelection | None, copyFormat: CopyFormat,
     *, translation: CdsTranslation | FrameTranslation | None = None,
+    preference: GeneticCodePreference = DEFAULT_GENETIC_CODE,
 ) -> ConversionPreview:
     """Project selected stored intervals as copy text without changing the revision.
 
@@ -1567,7 +1637,7 @@ def previewConversion(
                           "Choose a coordinate range or assign a strand to this annotation.",),
             )
     if copyFormat == "protein":
-        return _proteinPreview(revision, selection, translation, feature)
+        return _proteinPreview(revision, selection, translation, feature, preference=preference)
     if copyFormat != "stored" and revision.moleculeType == "protein":
         return ConversionPreview(
             "", moleculeType, orientation, warnings=("This format requires DNA or RNA.",),

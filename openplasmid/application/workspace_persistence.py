@@ -282,6 +282,7 @@ def _applySavedDocumentState(
     document.session.adoptEquivalentRevision(saved)
     document.session.markTracesStored(saved.revisionId, snapshot.traceAttachments)
     document.hasUnsavedRoot = False
+    document.clearTopologyHistory()
     document.pendingDigestion = None
     document.pendingPcr = None
     savedRevisions = {target.revisionId, saved.revisionId}

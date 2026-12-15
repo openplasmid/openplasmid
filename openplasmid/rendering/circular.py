@@ -16,7 +16,7 @@ from openplasmid.rendering.circular_labels import (
     placeCircularCallouts,
 )
 from openplasmid.rendering.colors import annotationColor
-from openplasmid.rendering.layout import LayerOptions
+from openplasmid.rendering.layout import LayerOptions, hasIntact3PrimeTip
 
 
 _TICK_STEPS = (
@@ -559,7 +559,7 @@ def _buildCircularFeatureArc(
         )
         visibleSweepRad = max(rawSweepRad, minSweep)
         visibleStartRad = rawStartRad - (visibleSweepRad - rawSweepRad) * 0.5
-        is3pTip = partIndex == len(feature.parts) - 1
+        is3pTip = hasIntact3PrimeTip(feature, partIndex)
         partArcs.append(
             CircularPartArc(
                 start=partStart,

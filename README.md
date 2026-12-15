@@ -21,8 +21,8 @@
 </p>
 
 <p>
-  <a href="https://github.com/openplasmid/openplasmid/releases"><img src="https://img.shields.io/badge/release-v0.0.4-0F62FE?style=flat-square" alt="Release v0.0.4"></a>
-  <a href="https://pypi.org/project/openplasmid/"><img src="https://img.shields.io/badge/PyPI-v0.0.4-0F62FE?style=flat-square" alt="PyPI v0.0.4"></a>
+  <a href="https://github.com/openplasmid/openplasmid/releases"><img src="https://img.shields.io/badge/release-v0.0.5-0F62FE?style=flat-square" alt="Release v0.0.5"></a>
+  <a href="https://pypi.org/project/openplasmid/"><img src="https://img.shields.io/badge/PyPI-v0.0.5-0F62FE?style=flat-square" alt="PyPI v0.0.5"></a>
   <a href="https://doi.org/10.5281/zenodo.25061266"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.25061266.svg" alt="DOI 10.5281/zenodo.25061266"></a>
   <a href="#download-and-install"><img src="https://img.shields.io/badge/platforms-macOS%2014.4%2B%20%7C%20Windows%2010%2F11-0F172A?style=flat-square" alt="macOS 14.4+ and Windows 10/11"></a>
   <a href="docs/installation/PRIVACY.md"><img src="https://img.shields.io/badge/privacy-zero%20telemetry%20%7C%20local--first-0F172A?style=flat-square" alt="Zero telemetry, local-first"></a>
@@ -253,8 +253,8 @@ Official desktop installers for **macOS `14.4+` (Apple Silicon)** and **Windows 
 
 | Platform | Requirement | Installer |
 | :--- | :--- | :--- |
-| **Mac · Apple Silicon** | macOS `14.4+` (`arm64` M-series) | `OpenPlasmid-0.0.4-macOS-arm64.dmg` · [Mac guide](docs/installation/README.md#install-the-mac-app) |
-| **Windows · 64-bit** | Windows `10` / `11` (`x64`) | `OpenPlasmid-0.0.4-Windows-x64-Setup.exe` · [Windows guide](docs/installation/README.md#install-the-windows-app) |
+| **Mac · Apple Silicon** | macOS `14.4+` (`arm64` M-series) | `OpenPlasmid-0.0.5-macOS-arm64.dmg` · [Mac guide](docs/installation/README.md#install-the-mac-app) |
+| **Windows · 64-bit** | Windows `10` / `11` (`x64`) | `OpenPlasmid-0.0.5-Windows-x64-Setup.exe` · [Windows guide](docs/installation/README.md#install-the-windows-app) |
 | **Linux · x86_64** | Ubuntu `22.04 / 24.04 LTS+` (`glibc 2.35+`) | *Coming soon* (`AppImage`) · [Run Python 3.12 engine today](docs/installation/README.md#install-from-a-checkout) |
 
 > [!TIP]
@@ -266,18 +266,18 @@ Official desktop installers for **macOS `14.4+` (Apple Silicon)** and **Windows 
 <details>
 <summary><strong>First-launch Gatekeeper / SmartScreen approval, SHA-256 verification &amp; upgrades</strong></summary>
 
-Early `0.0.4` installers ship unsigned while signing certificates are finalized. Verify the matching `-SHA256SUMS.txt` checksum first, then approve the one-time OS prompt:
+Early `0.0.5` installers ship unsigned while signing certificates are finalized. Verify the matching `-SHA256SUMS.txt` checksum first, then approve the one-time OS prompt:
 
 - **macOS (`arm64`):**
   ```sh
-  shasum -a 256 -c OpenPlasmid-0.0.4-macOS-arm64-SHA256SUMS.txt
+  shasum -a 256 -c OpenPlasmid-0.0.5-macOS-arm64-SHA256SUMS.txt
   ```
   Drag **OpenPlasmid** to **Applications** and open it once; if blocked, click **Done** *(not Move to Trash)*, then open **System Settings → Privacy &amp; Security → Open Anyway**.
 - **Windows (`x64`):**
   ```powershell
-  Get-FileHash .\OpenPlasmid-0.0.4-Windows-x64-Setup.exe -Algorithm SHA256
+  Get-FileHash .\OpenPlasmid-0.0.5-Windows-x64-Setup.exe -Algorithm SHA256
   ```
-  Compare against `OpenPlasmid-0.0.4-Windows-x64-Setup-SHA256SUMS.txt`, then click **More info → Run anyway** in SmartScreen.
+  Compare against `OpenPlasmid-0.0.5-Windows-x64-Setup-SHA256SUMS.txt`, then click **More info → Run anyway** in SmartScreen.
 - **Upgrading &amp; backups:** Quit OpenPlasmid and back up each project folder before upgrading. Local settings stay intact automatically. See the [Installation Guide](docs/installation/README.md).
 
 </details>

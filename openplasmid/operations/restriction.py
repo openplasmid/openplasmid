@@ -1192,6 +1192,7 @@ def _digestScan(
                 preserveAnnotationIntegrity=engineVersion not in ("1", "2", "3"),
                 preserveCircularAnnotationContinuity=engineVersion not in ("1", "2", "3", "4"),
                 propagateMethylation=int(engineVersion) >= 9,
+                trackCutSplitOrigin=int(engineVersion) >= 10,
                 isCanceled=isCanceled, cancelError=InterruptedError,
             )
         except UnsupportedFragmentGeometry as error:

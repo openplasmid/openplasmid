@@ -7,6 +7,7 @@ from heapq import heappop, heappush
 from math import ceil, isfinite
 from operator import itemgetter
 
+from openplasmid.domain.cds_annotations import CDS_ENDS, PARTIAL_ENDS
 from openplasmid.domain.features import SequenceFeature
 from openplasmid.domain.sequence import MoleculeType
 from openplasmid.operations.conversion import CdsTranslation, CodonPlacement, FrameTranslation
@@ -66,6 +67,16 @@ class LayerOptions:
     showQualityScores: bool = True
 
 
+def hasIntact3PrimeTip(feature: SequenceFeature, partIndex: int) -> bool:
+    """Return True only for the biological 3' terminal part when its 3' end is not truncated."""
+    if partIndex != len(feature.parts) - 1:
+        return False
+    return (
+        "3prime" not in feature.qualifierValues(CDS_ENDS)
+        and "3prime" not in feature.qualifierValues(PARTIAL_ENDS)
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class RowFeatureSpan:
     """One exact feature segment clipped to a single sequence row and assigned a lane."""
@@ -82,6 +93,7 @@ class RowFeatureSpan:
     strand: int | None
     lane: int
     color: str
+    has3PrimeTip: bool = True
 
     @property
     def startsHere(self) -> bool:
@@ -449,6 +461,7 @@ class SequenceRowIndex:
                 strand=partStrand if partStrand is not None else feature.strand,
                 lane=lane,
                 color=color,
+                has3PrimeTip=hasIntact3PrimeTip(feature, partIndex),
             ))
         result = tuple(spans)
         self._rowFeatures[row] = result

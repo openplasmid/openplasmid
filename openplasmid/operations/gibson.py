@@ -342,6 +342,14 @@ class GibsonDesignResult:
         return self.status == "completed" and self.product is not None
 
 
+_GIBSON_SPACER_PRESETS: dict[str, tuple[str, str, str, tuple[tuple[str, tuple[str, ...]], ...]]] = {
+    "GGTGGTAGC": ("GSG linker", "misc_feature", "GSG flexible peptide linker", ()),
+    "GGTGGCGGTGGCTCT": ("GGGGS linker", "misc_feature", "GGGGS flexible peptide linker", ()),
+    "CATCACCATCACCATCAC": ("6xHis", "misc_feature", "6xHis affinity tag", ()),
+    "GCCACC": ("Kozak", "regulatory", "Kozak consensus sequence", (("regulatory_class", ("other",)),)),
+}
+
+
 @dataclass(slots=True)
 class _ResolvedCore:
     spec: GibsonPartSpec
@@ -354,6 +362,7 @@ class _ResolvedCore:
     leftFivePrimeOverhangBp: int = 0
     rightFivePrimeOverhangBp: int = 0
     needsDpnI: bool = False
+    originOffsetInCore: int | None = None
     sourceSpanSummary: str = ""
     warnings: list[str] | None = None
 
@@ -510,6 +519,7 @@ def _sliceRevisionWithFeatures(
     *,
     circular: bool,
     label: str,
+    partialValue: str = "digest",
 ) -> SequenceRevision:
     """Create a linear sub-revision carrying surviving annotations for mapAssemblyAnnotations."""
     return _sharedSliceRevisionWithFeatures(
@@ -518,6 +528,7 @@ def _sliceRevisionWithFeatures(
         end,
         circular=circular,
         label=label,
+        partialValue=partialValue,
     )
 
 
@@ -575,7 +586,7 @@ def _resolveDigestCore(
                     warnings.append(
                         f"{spec.label} ({sideLabel} {ovLen}-nt 3′ overhang): Classic Gibson Master Mix "
                         "cannot efficiently chew or clip unmatched 3′ restriction overhangs; switch to "
-                        "HiFi 2X or set site policy to Regenerate."
+                        "HiFi 2X or set Overhangs policy to Keep overhang."
                     )
                 elif ovLen > 6:
                     warnings.append(
@@ -604,6 +615,17 @@ def _resolveDigestCore(
     subSnapshot = _sliceRevisionWithFeatures(
         fragment.revision, coreStart, coreEnd, circular=False, label=spec.label,
     )
+    originOffsetInCore: int | None = None
+    if spec.sourceRevision.topology == "circular" and fragment.sourceOriginOffsets and len(coreSeq) > 0:
+        for rawOff in fragment.sourceOriginOffsets:
+            if coreStart <= rawOff <= coreEnd:
+                mappedOff = (coreEnd - rawOff) if spec.orientation == "reverse" else (rawOff - coreStart)
+                if 0 <= mappedOff < len(coreSeq):
+                    originOffsetInCore = mappedOff
+                    break
+                if mappedOff == len(coreSeq):
+                    originOffsetInCore = 0
+                    break
     if len(coreSeq) < SHORT_DSDNA_CHEWBACK_BP:
         warnings.append(
             f"{spec.label} ({len(coreSeq)} bp) is shorter than {SHORT_DSDNA_CHEWBACK_BP} bp and risks "
@@ -621,6 +643,7 @@ def _resolveDigestCore(
         leftFivePrimeOverhangBp=leftFivePrimeOv,
         rightFivePrimeOverhangBp=rightFivePrimeOv,
         needsDpnI=False,
+        originOffsetInCore=originOffsetInCore,
         sourceSpanSummary=spanSummary,
         warnings=warnings,
     )
@@ -662,8 +685,23 @@ def _resolvePartCore(
         end = len(seq) if spec.targetEnd is None else spec.targetEnd
         coreSeq = _extractSpan(seq, start, end, circular=circular)
         subSnapshot = _sliceRevisionWithFeatures(
-            source, start, end, circular=circular, label=spec.label,
+            source, start, end, circular=circular, label=spec.label, partialValue="pcr",
         )
+        originOffsetInCore: int | None = None
+        if circular and len(coreSeq) > 0:
+            sMod = start % len(seq)
+            eMod = end % len(seq)
+            rawOrig: int | None = None
+            if sMod == 0:
+                rawOrig = 0
+            elif (start > end and end > 0) or (sMod > eMod and eMod > 0):
+                rawOrig = len(seq) - sMod
+            if rawOrig is not None and 0 <= rawOrig < len(coreSeq):
+                originOffsetInCore = (
+                    (len(coreSeq) - rawOrig) % len(coreSeq)
+                    if spec.orientation == "reverse"
+                    else rawOrig
+                )
         if spec.orientation == "reverse":
             coreSeq = reverseComplementBases(coreSeq, "DNA")
         needsDpnI = circular
@@ -688,6 +726,7 @@ def _resolvePartCore(
             leftEndKind="blunt",
             rightEndKind="blunt",
             needsDpnI=needsDpnI,
+            originOffsetInCore=originOffsetInCore,
             sourceSpanSummary=spanSummary,
             warnings=warnings,
         )
@@ -813,6 +852,37 @@ def _validateGibsonParts(
     return None
 
 
+def _tryReuseUnilateralExistingOverlap(
+    leftCore: _ResolvedCore,
+    rightCore: _ResolvedCore,
+    chewBp: int,
+    opts: GibsonDesignSettings,
+) -> str:
+    """Return an existing shared terminal homology between a tail-capable part and an existing-overlap partner."""
+    if not leftCore.coreSequence or not rightCore.coreSequence:
+        return ""
+    cap = min(
+        MAX_EXISTING_OVERLAP_BP,
+        len(leftCore.coreSequence) // 2,
+        len(rightCore.coreSequence) // 2,
+    )
+    if cap < opts.minOverlapBp:
+        return ""
+    existing = _findExistingTerminalOverlap(
+        leftCore.coreSequence,
+        rightCore.coreSequence,
+        maxOverlapBp=cap,
+    )
+    if (
+        len(existing) >= opts.minOverlapBp
+        and (len(existing) - chewBp) >= MIN_EXISTING_OVERLAP_BP
+        and not (set(existing) - DEFINITE_DNA_BASES)
+        and len(set(existing)) >= 2
+    ):
+        return existing
+    return ""
+
+
 def _planGibsonJunctions(
     cores: Sequence[_ResolvedCore],
     spacerMap: dict[int, str],
@@ -851,6 +921,7 @@ def _planGibsonJunctions(
             rightExt[leftIdx] = spacer + arm
             overlapSeq = arm
             leftTailLen, rightTailLen = len(spacer) + len(arm), 0
+            overlapOffset = len(spacer)
             status: GibsonJunctionStatus = "compatible" if len(arm) >= MIN_EXISTING_OVERLAP_BP else "incompatible"
             reason = f"ssDNA bridge 3′ arm ({len(arm)} bp homology to {rightCore.spec.label})"
         elif rightCore.spec.mode == "ssdna_bridge":
@@ -865,6 +936,7 @@ def _planGibsonJunctions(
             leftExt[rightIdx] = arm + spacer
             overlapSeq = arm
             leftTailLen, rightTailLen = 0, len(arm) + len(spacer)
+            overlapOffset = -len(arm)
             status = "compatible" if len(arm) >= MIN_EXISTING_OVERLAP_BP else "incompatible"
             reason = f"ssDNA bridge 5′ arm ({len(arm)} bp homology to {leftCore.spec.label})"
         else:
@@ -884,12 +956,26 @@ def _planGibsonJunctions(
                     overlapSeq = rightTailOfLeft[-sharedLen:] if sharedLen > 0 else spacer
                     leftTailLen = len(rightTailOfLeft)
                     rightTailLen = len(leftTailOfRight)
+                    overlapOffset = (len(rightTailOfLeft) - sharedLen) if sharedLen > 0 else 0
                     status = "compatible" if len(overlapSeq) >= MIN_EXISTING_OVERLAP_BP else "incompatible"
                     reason = f"Split long spacer ({len(spacer)} bp spacer shared across {len(overlapSeq)} bp central overlap)"
                 else:
+                    capBoth = (
+                        0
+                        if (partCount == 1 and leftIdx == rightIdx)
+                        else min(
+                            MAX_EXISTING_OVERLAP_BP,
+                            len(leftCore.coreSequence) // 2,
+                            len(rightCore.coreSequence) // 2,
+                        )
+                    )
                     existing = (
-                        _findExistingTerminalOverlap(leftCore.coreSequence, rightCore.coreSequence)
-                        if (not spacer and not (partCount == 1 and leftIdx == rightIdx))
+                        _findExistingTerminalOverlap(
+                            leftCore.coreSequence,
+                            rightCore.coreSequence,
+                            maxOverlapBp=capBoth,
+                        )
+                        if (not spacer and capBoth >= opts.minOverlapBp)
                         else ""
                     )
                     if (
@@ -900,6 +986,7 @@ def _planGibsonJunctions(
                         overlapSeq = existing
                         existingTrim[j] = len(existing)
                         leftTailLen, rightTailLen = 0, 0
+                        overlapOffset = 0 if closesCircle else -len(existing)
                         status = "compatible"
                         reason = f"Reused existing terminal homology ({len(existing)} bp)"
                         jWarnings.append(
@@ -920,55 +1007,94 @@ def _planGibsonJunctions(
                         overlapSeq = leftArm + spacer + rightArm
                         leftTailLen = len(rightExt[leftIdx])
                         rightTailLen = len(leftExt[rightIdx])
+                        overlapOffset = -len(leftArm)
                         status = "compatible" if len(overlapSeq) >= MIN_EXISTING_OVERLAP_BP else "incompatible"
                         reason = f"Split overlap ({len(leftArm)} bp left + {len(spacer)} bp spacer + {len(rightArm)} bp right)"
             elif leftCanTail and not rightCanTail:
                 chewBp = rightCore.leftFivePrimeOverhangBp
-                arm = _growHomologyArm(
-                    rightCore.coreSequence,
-                    fromEnd=False,
-                    minOverlap=opts.minOverlapBp,
-                    maxOverlap=opts.maxOverlapBp,
-                    targetTmC=opts.targetOverlapTmC,
-                    chewBackBp=chewBp,
+                reusedExisting = (
+                    _tryReuseUnilateralExistingOverlap(leftCore, rightCore, chewBp, opts)
+                    if (not spacer and not (partCount == 1 and leftIdx == rightIdx))
+                    else ""
                 )
-                rightExt[leftIdx] = spacer + arm
-                overlapSeq = arm
-                leftTailLen, rightTailLen = len(rightExt[leftIdx]), 0
-                effectiveArmLen = len(arm) - chewBp if chewBp > 0 else len(arm)
-                status = "compatible" if effectiveArmLen >= MIN_EXISTING_OVERLAP_BP else "incompatible"
-                chewNote = f" (+{chewBp} bp compensating T5 5′ chew-back)" if chewBp > 0 else ""
-                reason = f"Unilateral overlap on {leftCore.spec.label} ({len(arm)} bp matching {rightCore.spec.label}{chewNote})"
+                if reusedExisting:
+                    overlapSeq = reusedExisting
+                    existingTrim[j] = len(reusedExisting)
+                    leftTailLen, rightTailLen = 0, 0
+                    overlapOffset = 0 if closesCircle else -len(reusedExisting)
+                    status = "compatible"
+                    reason = f"Reused existing terminal homology ({len(reusedExisting)} bp)"
+                    jWarnings.append(
+                        f"J{j + 1}: reused {len(reusedExisting)} bp existing terminal homology between "
+                        f"{leftCore.spec.label} and {rightCore.spec.label} without duplicating primer tails."
+                    )
+                else:
+                    arm = _growHomologyArm(
+                        rightCore.coreSequence,
+                        fromEnd=False,
+                        minOverlap=opts.minOverlapBp,
+                        maxOverlap=opts.maxOverlapBp,
+                        targetTmC=opts.targetOverlapTmC,
+                        chewBackBp=chewBp,
+                    )
+                    rightExt[leftIdx] = spacer + arm
+                    overlapSeq = arm
+                    leftTailLen, rightTailLen = len(rightExt[leftIdx]), 0
+                    overlapOffset = len(spacer)
+                    effectiveArmLen = len(arm) - chewBp if chewBp > 0 else len(arm)
+                    status = "compatible" if effectiveArmLen >= MIN_EXISTING_OVERLAP_BP else "incompatible"
+                    chewNote = f" (+{chewBp} bp compensating T5 5′ chew-back)" if chewBp > 0 else ""
+                    reason = f"Unilateral overlap on {leftCore.spec.label} ({len(arm)} bp matching {rightCore.spec.label}{chewNote})"
             elif rightCanTail and not leftCanTail:
                 chewBp = leftCore.rightFivePrimeOverhangBp
-                arm = _growHomologyArm(
-                    leftCore.coreSequence,
-                    fromEnd=True,
-                    minOverlap=opts.minOverlapBp,
-                    maxOverlap=opts.maxOverlapBp,
-                    targetTmC=opts.targetOverlapTmC,
-                    chewBackBp=chewBp,
+                reusedExisting = (
+                    _tryReuseUnilateralExistingOverlap(leftCore, rightCore, chewBp, opts)
+                    if (not spacer and not (partCount == 1 and leftIdx == rightIdx))
+                    else ""
                 )
-                leftExt[rightIdx] = arm + spacer
-                overlapSeq = arm
-                leftTailLen, rightTailLen = 0, len(leftExt[rightIdx])
-                effectiveArmLen = len(arm) - chewBp if chewBp > 0 else len(arm)
-                status = "compatible" if effectiveArmLen >= MIN_EXISTING_OVERLAP_BP else "incompatible"
-                chewNote = f" (+{chewBp} bp compensating T5 5′ chew-back)" if chewBp > 0 else ""
-                reason = f"Unilateral overlap on {rightCore.spec.label} ({len(arm)} bp matching {leftCore.spec.label}{chewNote})"
+                if reusedExisting:
+                    overlapSeq = reusedExisting
+                    existingTrim[j] = len(reusedExisting)
+                    leftTailLen, rightTailLen = 0, 0
+                    overlapOffset = 0 if closesCircle else -len(reusedExisting)
+                    status = "compatible"
+                    reason = f"Reused existing terminal homology ({len(reusedExisting)} bp)"
+                    jWarnings.append(
+                        f"J{j + 1}: reused {len(reusedExisting)} bp existing terminal homology between "
+                        f"{leftCore.spec.label} and {rightCore.spec.label} without duplicating primer tails."
+                    )
+                else:
+                    arm = _growHomologyArm(
+                        leftCore.coreSequence,
+                        fromEnd=True,
+                        minOverlap=opts.minOverlapBp,
+                        maxOverlap=opts.maxOverlapBp,
+                        targetTmC=opts.targetOverlapTmC,
+                        chewBackBp=chewBp,
+                    )
+                    leftExt[rightIdx] = arm + spacer
+                    overlapSeq = arm
+                    leftTailLen, rightTailLen = 0, len(leftExt[rightIdx])
+                    overlapOffset = -len(arm)
+                    effectiveArmLen = len(arm) - chewBp if chewBp > 0 else len(arm)
+                    status = "compatible" if effectiveArmLen >= MIN_EXISTING_OVERLAP_BP else "incompatible"
+                    chewNote = f" (+{chewBp} bp compensating T5 5′ chew-back)" if chewBp > 0 else ""
+                    reason = f"Unilateral overlap on {rightCore.spec.label} ({len(arm)} bp matching {leftCore.spec.label}{chewNote})"
             elif spacer:
                 overlapSeq = ""
                 leftTailLen, rightTailLen = 0, 0
+                overlapOffset = 0
                 status = "incompatible"
                 reason = (
                     "Cannot insert custom spacer bases between two fixed dsDNA fragments without PCR, "
                     "synthesis homology arms, or an ssDNA bridge."
                 )
             else:
-                maxExisting = (
-                    max(0, len(leftCore.coreSequence) - 1)
+                maxExisting = max(
+                    0,
+                    len(leftCore.coreSequence) - 1
                     if (partCount == 1 and leftIdx == rightIdx)
-                    else None
+                    else min(len(leftCore.coreSequence) - 1, len(rightCore.coreSequence) - 1),
                 )
                 found = _findExistingTerminalOverlap(
                     leftCore.coreSequence,
@@ -978,6 +1104,7 @@ def _planGibsonJunctions(
                 overlapSeq = found
                 existingTrim[j] = len(found)
                 leftTailLen, rightTailLen = 0, 0
+                overlapOffset = (0 if closesCircle else -len(found)) if found else 0
                 if found:
                     status = "compatible"
                     reason = f"Existing terminal homology ({len(found)} bp)"
@@ -1054,6 +1181,7 @@ def _planGibsonJunctions(
             "spacerBases": spacer,
             "leftTailLengthBp": leftTailLen,
             "rightTailLengthBp": rightTailLen,
+            "overlapOffsetFromBoundary": overlapOffset,
             "metrics": metrics,
             "hpCheck": hpCheck,
             "reason": reason,
@@ -1361,6 +1489,148 @@ def _screenCrossJunctionSpecificity(
                     jWarnings.append(msg)
 
 
+def _rotatedLinearLocation(
+    start0: int,
+    end0: int,
+    originOffset: int,
+    productLength: int,
+    *,
+    circular: bool,
+    strand: int = 1,
+) -> SimpleLocation | CompoundLocation:
+    spanLen = end0 - start0
+    if not circular or originOffset == 0 or productLength <= 0:
+        return SimpleLocation(start0, end0, strand=strand)
+    rotStart = (start0 - originOffset) % productLength
+    rotEnd = rotStart + spanLen
+    if rotEnd <= productLength:
+        return SimpleLocation(rotStart, rotEnd, strand=strand)
+    wrapEnd = rotEnd - productLength
+    if strand == -1:
+        parts = [SimpleLocation(0, wrapEnd, strand=-1), SimpleLocation(rotStart, productLength, strand=-1)]
+    else:
+        parts = [SimpleLocation(rotStart, productLength, strand=strand), SimpleLocation(0, wrapEnd, strand=strand)]
+    return CompoundLocation(parts, operator="join")
+
+
+def _preserveSharedHomologyTrimFeatures(
+    cores: Sequence[_ResolvedCore],
+    trimRecords: Sequence[tuple[int, int, int, int]],
+    placements: Sequence[AssemblyOccurrencePlacement],
+    record: SeqRecord,
+    productSeq: str,
+    *,
+    originOffset: int,
+    circular: bool,
+    operationId: str,
+) -> None:
+    """Restore intact features spanning identical shared-homology trim arms when not already present."""
+    prodLen = len(productSeq)
+    if prodLen <= 0:
+        return
+    unrotatedSeq = (
+        productSeq[prodLen - originOffset:] + productSeq[:prodLen - originOffset]
+        if circular and originOffset > 0
+        else productSeq
+    )
+    placementByOcc = {p.occurrenceId: p for p in placements}
+    from openplasmid.domain.cds_annotations import PARTIAL_QUALIFIER
+    from openplasmid.domain.fragment_annotations import _MERGE_IGNORED_QUALIFIERS
+
+    for idx, core in enumerate(cores):
+        partStart, _partEnd, trimPrefix, trimSuffix = trimRecords[idx]
+        if core.sourceSnapshot is None or (trimPrefix == 0 and trimSuffix == 0):
+            continue
+        if trimPrefix > 0:
+            leftSlice = _extractCircularSlice(
+                unrotatedSeq, (partStart - trimPrefix) % prodLen if circular else max(0, partStart - trimPrefix),
+                trimPrefix,
+            ) if (circular or partStart >= trimPrefix) else ""
+            if leftSlice != core.coreSequence[:trimPrefix].upper():
+                continue
+        if trimSuffix > 0:
+            tailPos = partStart + len(core.coreSequence) - trimPrefix - trimSuffix
+            rightSlice = _extractCircularSlice(
+                unrotatedSeq, tailPos % prodLen if circular else tailPos, trimSuffix,
+            ) if (circular or tailPos + trimSuffix <= prodLen) else ""
+            if rightSlice != core.coreSequence[len(core.coreSequence) - trimSuffix:].upper():
+                continue
+
+        # Project full untrimmed sourceSnapshot against unrotated offset = partStart - trimPrefix.
+        fullOffset = (partStart - trimPrefix) % prodLen if circular else (partStart - trimPrefix)
+        if not circular and fullOffset < 0:
+            continue
+        fullPlacement = AssemblyOccurrencePlacement(
+            occurrenceId=core.spec.partId,
+            inputRevision=core.sourceSnapshot,
+            orientation=1 if core.spec.orientation == "forward" else -1,
+            unrotatedOffset=fullOffset,
+        )
+        fullProbeRec = SeqRecord(Seq(productSeq), id="probe")
+        fullMappings, _ = mapAssemblyAnnotations(
+            (fullPlacement,),
+            fullProbeRec,
+            productLength=prodLen,
+            originOffset=originOffset,
+            makeFeatureId=lambda occId, featId, ordinal: f"probe_{occId}_{featId}_{ordinal}",
+            circular=circular,
+            rejoinCutSplitFeatures=False,
+        )
+        trimmedOccPrefix = f"{{{operationId}}}"
+        del trimmedOccPrefix
+        # Compare each full feature that crossed into the trimmed prefix/suffix.
+        trimmedPlacement = placementByOcc.get(core.spec.partId)
+        for fullFeat, fullMap in zip(fullProbeRec.features, fullMappings, strict=True):
+            srcFeat = core.sourceSnapshot.findFeature(fullMap.sourceFeatureId)
+            if srcFeat is None:
+                continue
+            srcLenTotal = sum((int(p.end) - int(p.start)) for p in srcFeat.parts if p.isSelectable and p.start is not None and p.end is not None)
+            if trimmedPlacement is not None:
+                subFeat = next(
+                    (f for f in trimmedPlacement.inputRevision.features if f.displayLabel == srcFeat.displayLabel and f.type == srcFeat.type and PARTIAL_QUALIFIER in dict(f.qualifiers)),
+                    None,
+                )
+            else:
+                subFeat = None
+            fullLen = len(fullFeat.location) if fullFeat.location is not None else 0
+            if fullLen <= 0 or fullLen < srcLenTotal:
+                continue
+            if subFeat is None:
+                continue
+            # Ensure no full copy of this feature (same type, strand, label) already covers fullLen on record.
+            fullStrand = fullFeat.location.strand
+            fullLabels = fullFeat.qualifiers.get("label")
+            fullLocParts = {(int(p.start), int(p.end)) for p in fullFeat.location.parts}
+            alreadyComplete = False
+            partialChildIndices: list[int] = []
+            for rIdx, recFeat in enumerate(record.features):
+                if recFeat.type != fullFeat.type or recFeat.location is None or recFeat.location.strand != fullStrand:
+                    continue
+                if recFeat.qualifiers.get("label") != fullLabels:
+                    continue
+                recBaseCount = len(recFeat.location)
+                recParts = {(int(p.start), int(p.end)) for p in recFeat.location.parts}
+                recClean = {k: v for k, v in recFeat.qualifiers.items() if k not in _MERGE_IGNORED_QUALIFIERS}
+                fullClean = {k: v for k, v in fullFeat.qualifiers.items() if k not in _MERGE_IGNORED_QUALIFIERS}
+                if recClean != fullClean:
+                    continue
+                if recBaseCount >= fullLen and recParts == fullLocParts:
+                    alreadyComplete = True
+                    break
+                if recParts <= fullLocParts or any(
+                    max(a0, b0) < min(a1, b1)
+                    for a0, a1 in recParts
+                    for b0, b1 in fullLocParts
+                ):
+                    if recBaseCount < fullLen:
+                        partialChildIndices.append(rIdx)
+            if alreadyComplete or not partialChildIndices:
+                continue
+            for rIdx in sorted(partialChildIndices, reverse=True):
+                del record.features[rIdx]
+            record.features.append(fullFeat)
+
+
 def _assembleGibsonProduct(
     cores: Sequence[_ResolvedCore],
     existingTrim: Sequence[int],
@@ -1375,9 +1645,13 @@ def _assembleGibsonProduct(
     junctionCount = len(existingTrim)
     seqChunks: list[str] = []
     placements: list[AssemblyOccurrencePlacement] = []
-    partSpans: list[tuple[str, int, int]] = []
+    unrotatedPartSpans: list[tuple[str, int, int]] = []
+    trimRecords: list[tuple[int, int, int, int]] = []
+    spacerIntervals: list[tuple[int, int, int, str]] = []
     junctionBounds: list[tuple[int, int, int]] = []
     cursor = 0
+    hasExplicitBackbone = any(c.spec.role == "backbone" for c in cores)
+    candidateOriginOffset: int | None = None
 
     for idx, core in enumerate(cores):
         trimPrefix = existingTrim[idx - 1] if idx > 0 else 0
@@ -1393,16 +1667,26 @@ def _assembleGibsonProduct(
             (len(core.coreSequence) == 0 and core.spec.mode != "ssdna_bridge")
             or (len(core.coreSequence) > 0 and trimPrefix + trimSuffix >= len(core.coreSequence))
         ):
-            allWarnings.append(
+            allWarnings.insert(0, (
                 f"{core.spec.label}: combined terminal overlap trim ({trimPrefix + trimSuffix} bp) "
                 f"exceeds fragment length ({len(core.coreSequence)} bp)."
-            )
+            ))
             return None, [], [], True
         contrib = core.coreSequence[trimPrefix : len(core.coreSequence) - trimSuffix if trimSuffix else None]
         partStart = cursor
         seqChunks.append(contrib)
         cursor += len(contrib)
-        partSpans.append((core.spec.partId, partStart, cursor))
+        unrotatedPartSpans.append((core.spec.partId, partStart, cursor))
+        trimRecords.append((partStart, cursor, trimPrefix, trimSuffix))
+
+        if (
+            candidateOriginOffset is None
+            and opts.targetTopology == "circular"
+            and (core.spec.role == "backbone" or (idx == 0 and not hasExplicitBackbone))
+            and core.originOffsetInCore is not None
+            and trimPrefix <= core.originOffsetInCore < len(core.coreSequence) - trimSuffix
+        ):
+            candidateOriginOffset = partStart + (core.originOffsetInCore - trimPrefix)
 
         if core.sourceSnapshot is not None and len(contrib) > 0:
             if trimPrefix or trimSuffix:
@@ -1418,6 +1702,7 @@ def _assembleGibsonProduct(
                     snapEnd,
                     circular=False,
                     label=core.spec.label,
+                    partialValue="pcr" if core.spec.mode == "pcr" else "digest",
                 )
             else:
                 sub = core.sourceSnapshot
@@ -1431,13 +1716,34 @@ def _assembleGibsonProduct(
         if idx < junctionCount:
             spacer = spacerMap.get(idx + 1, "")
             if spacer:
+                spacerStart = cursor
                 seqChunks.append(spacer)
                 cursor += len(spacer)
+                spacerIntervals.append((idx + 1, spacerStart, cursor, spacer))
 
     productSeq = "".join(seqChunks)
     if not productSeq:
-        allWarnings.append("Assembled sequence would be empty.")
-        return None, partSpans, junctionBounds, True
+        allWarnings.insert(0, "Assembled sequence would be empty.")
+        return None, unrotatedPartSpans, junctionBounds, True
+
+    prodLen = len(productSeq)
+    isCircular = opts.targetTopology == "circular"
+    originOffset = (candidateOriginOffset % prodLen) if (isCircular and candidateOriginOffset is not None) else 0
+    if originOffset > 0:
+        productSeq = productSeq[originOffset:] + productSeq[:originOffset]
+
+    partSpans: list[tuple[str, int, int]] = []
+    for pid, ps, pe in unrotatedPartSpans:
+        if originOffset == 0 or not isCircular or pe <= ps:
+            partSpans.append((pid, ps, pe))
+        else:
+            rs = (ps - originOffset) % prodLen
+            re = rs + (pe - ps)
+            if re <= prodLen:
+                partSpans.append((pid, rs, re))
+            else:
+                partSpans.append((pid, rs, prodLen))
+                partSpans.append((pid, 0, re - prodLen))
 
     cleanConstructName = sanitizeGibsonDisplayName(constructName, "Gibson construct")
     constructId = sanitizeGibsonIdentifier(cleanConstructName, "Gibson_construct")
@@ -1452,17 +1758,22 @@ def _assembleGibsonProduct(
         _, mapWarnings = mapAssemblyAnnotations(
             tuple(placements),
             record,
-            productLength=len(productSeq),
-            originOffset=0,
+            productLength=prodLen,
+            originOffset=originOffset,
             makeFeatureId=lambda occId, featId, ordinal: _derivedId(operationId, occId, featId, str(ordinal)),
-            circular=opts.targetTopology == "circular",
+            circular=isCircular,
+            rejoinCutSplitFeatures=True,
         )
         allWarnings.extend(mapWarnings)
+        _preserveSharedHomologyTrimFeatures(
+            cores, trimRecords, placements, record, productSeq,
+            originOffset=originOffset, circular=isCircular, operationId=operationId,
+        )
 
-    for core, (_, pStart, pEnd) in zip(cores, partSpans, strict=True):
+    for core, (_, pStart, pEnd) in zip(cores, unrotatedPartSpans, strict=True):
         if core.spec.mode == "ssdna_bridge" and pEnd > pStart:
             record.features.append(SeqFeature(
-                location=SimpleLocation(pStart, pEnd, strand=1),
+                location=_rotatedLinearLocation(pStart, pEnd, originOffset, prodLen, circular=isCircular, strand=1),
                 type="misc_feature",
                 qualifiers={
                     "label": [core.spec.label],
@@ -1470,31 +1781,50 @@ def _assembleGibsonProduct(
                 },
             ))
 
-    prodLen = len(productSeq)
+    for jIdxOne, spStart, spEnd, spacerSeq in spacerIntervals:
+        preset = _GIBSON_SPACER_PRESETS.get(spacerSeq.upper())
+        if preset is not None and spEnd > spStart:
+            spLabel, spType, spNote, extraQuals = preset
+            quals: dict[str, list[str]] = {
+                "label": [spLabel],
+                "note": [f"Gibson J{jIdxOne} spacer ({spNote}; {len(spacerSeq)} bp)"],
+            }
+            for qKey, qVals in extraQuals:
+                quals[qKey] = list(qVals)
+            record.features.append(SeqFeature(
+                location=_rotatedLinearLocation(spStart, spEnd, originOffset, prodLen, circular=isCircular, strand=1),
+                type=spType,
+                qualifiers=quals,
+            ))
+
     for j, meta in enumerate(junctionMeta):
         leftIdx = int(meta["leftIdx"])
-        _, _, boundaryPos = partSpans[leftIdx]
+        _, _, unrotBoundary = unrotatedPartSpans[leftIdx]
+        boundaryPos = (unrotBoundary - originOffset) % prodLen if isCircular else unrotBoundary
         overlapSeq = str(meta["overlapSequence"])
         ovLen = len(overlapSeq)
-        jStart = boundaryPos % prodLen if opts.targetTopology == "circular" else boundaryPos
+        jStart = boundaryPos % prodLen if isCircular else boundaryPos
         if ovLen > 0:
-            spacerStr = str(meta["spacerBases"])
-            leftTailLen = int(meta["leftTailLengthBp"])
-            if cores[leftIdx].spec.mode == "ssdna_bridge" or leftTailLen == ovLen + len(spacerStr):
-                candStartRaw = boundaryPos + len(spacerStr)
+            if "overlapOffsetFromBoundary" in meta:
+                candStartRaw = boundaryPos + int(meta["overlapOffsetFromBoundary"])
             else:
-                leftArmGuess = max(0, ovLen - leftTailLen)
-                candStartRaw = boundaryPos - leftArmGuess
-            candStart = candStartRaw % prodLen if opts.targetTopology == "circular" else max(0, candStartRaw)
+                spacerStr = str(meta["spacerBases"])
+                leftTailLen = int(meta["leftTailLengthBp"])
+                if cores[leftIdx].spec.mode == "ssdna_bridge" or leftTailLen == ovLen + len(spacerStr):
+                    candStartRaw = boundaryPos + len(spacerStr)
+                else:
+                    leftArmGuess = max(0, ovLen - leftTailLen)
+                    candStartRaw = boundaryPos - leftArmGuess
+            candStart = candStartRaw % prodLen if isCircular else max(0, candStartRaw)
             if _extractCircularSlice(productSeq, candStart, ovLen) != overlapSeq:
-                windowStart = (boundaryPos - ovLen - 20) % prodLen if opts.targetTopology == "circular" else max(0, boundaryPos - ovLen - 20)
+                windowStart = (boundaryPos - ovLen - 20) % prodLen if isCircular else max(0, boundaryPos - ovLen - 20)
                 window = _extractCircularSlice(productSeq, windowStart, min(prodLen, ovLen * 2 + 40))
                 rel = window.find(overlapSeq)
                 if rel >= 0:
-                    candStart = (windowStart + rel) % prodLen if opts.targetTopology == "circular" else (windowStart + rel)
+                    candStart = (windowStart + rel) % prodLen if isCircular else (windowStart + rel)
             jStart = candStart
             rawEnd = jStart + ovLen
-            jEnd = (rawEnd % prodLen) if opts.targetTopology == "circular" else min(prodLen, rawEnd)
+            jEnd = (rawEnd % prodLen) if isCircular else min(prodLen, rawEnd)
         else:
             rawEnd = jStart
             jEnd = jStart
@@ -1503,12 +1833,12 @@ def _assembleGibsonProduct(
         junctionBounds.append((j + 1, jStart, jEnd))
 
         if opts.annotateJunctions and ovLen > 0:
-            if opts.targetTopology == "circular" and rawEnd > prodLen:
+            if isCircular and rawEnd > prodLen:
                 loc = CompoundLocation([
                     SimpleLocation(jStart, prodLen, strand=1),
                     SimpleLocation(0, jEnd, strand=1),
                 ])
-            elif opts.targetTopology == "circular" and rawEnd == prodLen:
+            elif isCircular and rawEnd == prodLen:
                 loc = SimpleLocation(jStart, prodLen, strand=1)
             else:
                 loc = SimpleLocation(jStart, max(jStart + 1, jEnd), strand=1)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from itertools import product
 from typing import Literal
@@ -49,6 +49,7 @@ from openplasmid.operations.assembly import (
     ASSEMBLY_LINEAR_ORIGIN_CONVENTION,
     AssemblyInputSpec,
     AssemblyPlan,
+    AssemblyRun,
     assemblePlan,
 )
 from openplasmid.operations.conversion import reverseComplementBases
@@ -72,10 +73,13 @@ from openplasmid.operations.golden_gate_stoichiometry import (
 )
 from openplasmid.operations.ligase_fidelity import (
     AssemblyFidelityReport,
+    FIDELITY_METRIC_LABEL,
+    JunctionFidelityReport,
     JunctionOverhangSpec,
     LigaseFidelityCatalogue,
     LigaseFidelitySnapshot,
     evaluateAssemblyFidelity,
+    resolveEnzymeFidelityMapping,
     selectOptimalOverhang,
 )
 from openplasmid.operations.primer_structures import assessPrimerStructures
@@ -225,7 +229,7 @@ class GoldenGatePartSpec:
             raise ValueError(f"Unsupported Golden Gate rightFusionMode: {self.rightFusionMode!r}.")
         if self.mode == "digested_plasmid_or_fragment" and self.revision is None:
             raise ValueError(f"{self.label}: digested_plasmid_or_fragment requires a source SequenceRevision.")
-        if self.mode == "pcr" and self.revision is None and not self.inlineSequence.strip():
+        if self.mode == "pcr" and self.revision is None:
             raise ValueError(f"{self.label}: PCR mode requires a template SequenceRevision.")
 
 
@@ -380,6 +384,7 @@ class GoldenGatePreparedPart:
     methylationWarnings: tuple[str, ...]
     orderItems: tuple[GoldenGateOrderItem, ...]
     warnings: tuple[str, ...]
+    productSpans: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -679,6 +684,30 @@ def _canonicalGrammarCandidates(
     return grammarStandard
 
 
+def _mapPayloadSubspanToSource(
+    spec: GoldenGatePartSpec,
+    payloadLen: int,
+    subStart: int,
+    subEnd: int,
+) -> tuple[int, int]:
+    """Map [subStart, subEnd) within an oriented payload back onto spec.revision source coordinates."""
+    if spec.revision is None:
+        raise ValueError(f"{spec.label}: source revision is required to map payload coordinates.")
+    srcLen = len(spec.revision)
+    circular = spec.revision.topology == "circular"
+    baseStart = int(spec.start)
+    if spec.reverseComplement:
+        fwdA, fwdB = payloadLen - subEnd, payloadLen - subStart
+    else:
+        fwdA, fwdB = subStart, subEnd
+    if not circular:
+        return baseStart + fwdA, baseStart + fwdB
+    newStart = (baseStart + fwdA) % srcLen
+    rawEnd = (baseStart + fwdB) % srcLen
+    newEnd = srcLen if rawEnd == 0 else rawEnd
+    return newStart, newEnd
+
+
 def _extractPartPayloadSequence(spec: GoldenGatePartSpec) -> tuple[SequenceRevision | None, str]:
     """Extract oriented payload revision (for features) and definite ACGT string for a part spec."""
     if spec.mode in ("oligo_duplex", "dsdna_synthesis") and spec.revision is None:
@@ -694,7 +723,8 @@ def _extractPartPayloadSequence(spec: GoldenGatePartSpec) -> tuple[SequenceRevis
         rev = SequenceRevision.fromSeqRecord(rec, moleculeType="DNA")
         return rev, rawSeq
 
-    assert spec.revision is not None
+    if spec.revision is None:
+        raise ValueError(f"{spec.label}: mode {spec.mode!r} requires a source SequenceRevision.")
     src = spec.revision
     seqLen = len(src)
     if seqLen == 0:
@@ -706,18 +736,16 @@ def _extractPartPayloadSequence(spec: GoldenGatePartSpec) -> tuple[SequenceRevis
 
     endVal = seqLen if spec.end is None else int(spec.end)
     startVal = int(spec.start)
-    if src.topology == "circular" and startVal == 0 and endVal == seqLen:
-        sliced = src
-        payload = src.sequence.upper()
-    else:
-        sliced = sliceRevisionWithFeatures(
-            src,
-            startVal,
-            endVal,
-            circular=(src.topology == "circular"),
-            label=spec.label,
-        )
-        payload = extractSpan(src.sequence.upper(), startVal, endVal, circular=(src.topology == "circular"))
+    partialKind = "pcr" if spec.mode == "pcr" else "digest"
+    sliced = sliceRevisionWithFeatures(
+        src,
+        startVal,
+        endVal,
+        circular=(src.topology == "circular" and not (startVal == 0 and endVal == seqLen)),
+        label=spec.label,
+        partialValue=partialKind,
+    )
+    payload = extractSpan(src.sequence.upper(), startVal, endVal, circular=(src.topology == "circular"))
     validateDefiniteDna(payload, spec.label)
     if spec.reverseComplement:
         payload = reverseComplementBases(payload, "DNA")
@@ -745,6 +773,19 @@ def _extractPartPayloadSequence(spec: GoldenGatePartSpec) -> tuple[SequenceRevis
             features.append(SeqFeature(loc, type=feat.type, qualifiers={k: list(v) for k, v in feat.qualifiers}))
         rcRec.features = features
         sliced = SequenceRevision.fromSeqRecord(rcRec, moleculeType="DNA")
+    if spec.mode == "dsdna_synthesis" and spec.inlineSequence.strip():
+        domPayload = validateDefiniteDna(spec.inlineSequence, spec.label)
+        if len(domPayload) == len(payload):
+            domRec = sliced.toSeqRecord()
+            domRec.seq = Seq(domPayload)
+            return SequenceRevision.fromSeqRecord(domRec, moleculeType="DNA"), domPayload
+        domRec = SeqRecord(
+            Seq(domPayload),
+            id=sliced.recordId,
+            name=sliced.name,
+            annotations={"molecule_type": "DNA", "topology": "linear"},
+        )
+        return SequenceRevision.fromSeqRecord(domRec, moleculeType="DNA"), domPayload
     return sliced, payload
 
 
@@ -911,7 +952,7 @@ def _computeBodySliceAfterOverhangFusion(
             resolvedLeft = "prepend"
     elif (
         leftFusionMode == "start_codon_aatg"
-        or (leftFusionMode == "auto" and leftOverhang == "AATG" and work.startswith("ATG"))
+        or (leftFusionMode == "auto" and leftOverhang in ("AATG", "TATG") and work.startswith("ATG"))
     ) and leftOverhang.endswith("ATG") and work.startswith("ATG"):
         work = work[3:]
         resolvedLeft = "start_codon_aatg"
@@ -1291,6 +1332,66 @@ def _enumerateSynonymousSingleEdits(
     return edits, None
 
 
+def _singleDomesticationEdit(
+    payloadRev: SequenceRevision,
+    payloadSeq: str,
+    hit: MotifOccurrence,
+    enzyme: TypeIisEnzymeSpec,
+    secondaryEnzymes: Sequence[TypeIisEnzymeSpec],
+) -> tuple[list[DomesticationBaseDiff], str, str | None]:
+    """Enumerate valid synonymous or non-coding single-base edits for one internal Type IIS motif."""
+    coveringCds = _coveringCdsFeatures(payloadRev, hit.start, hit.end, hit.wrapsOrigin)
+    if len(coveringCds) > 1:
+        labels = ", ".join(f.displayLabel for f in coveringCds)
+        return [], "", (
+            f"Automatic codon domestication blocked: overlapping CDS reading frames ({labels}) cover "
+            f"{enzyme.displayName} site at {hit.start + 1}..{hit.end}."
+        )
+
+    seqUpper = payloadSeq.upper()
+    if len(coveringCds) == 1:
+        cds = coveringCds[0]
+        edits, blockReason = _enumerateSynonymousSingleEdits(payloadRev, seqUpper, hit, cds, enzyme, secondaryEnzymes)
+        if blockReason is not None:
+            return [], "", blockReason
+        return edits, "Synonymous codon domestication (AA sequence preserved; expression effects unassessed)", None
+
+    # Intergenic / non-coding region: propose single-base point edit with clear regulatory warning if overlapping promoter/ori.
+    disclosureLabel = "Non-coding point substitution (outside CDS; verify regulatory elements)"
+    forbidden = [enzyme.recognitionMotif, reverseComplementBases(enzyme.recognitionMotif, "DNA")]
+    for sec in secondaryEnzymes:
+        forbidden.extend((sec.recognitionMotif, reverseComplementBases(sec.recognitionMotif, "DNA")))
+    ncPositions = (
+        list(range(hit.start, hit.end))
+        if not hit.wrapsOrigin
+        else (list(range(hit.start, len(seqUpper))) + list(range(0, hit.end)))
+    )
+    isCircularPayload = payloadRev.topology == "circular"
+    edits: list[DomesticationBaseDiff] = []
+    for pos in ncPositions:
+        orig = seqUpper[pos]
+        for alt in ("A", "C", "G", "T"):
+            if alt == orig:
+                continue
+            if _localWindowContainsForbidden(
+                seqUpper, pos, alt, forbidden, circular=(isCircularPayload or hit.wrapsOrigin),
+            ):
+                continue
+            edits.append(DomesticationBaseDiff(
+                position0=pos,
+                originalBase=orig,
+                domesticatedBase=alt,
+                codonBefore=None,
+                codonAfter=None,
+                aminoAcid=None,
+                featureLabel=None,
+                note=f"Non-coding base change pos {pos + 1} ({orig}->{alt})",
+            ))
+    if not edits:
+        return [], "", f"Unable to remove non-coding {enzyme.displayName} motif without creating a new site."
+    return edits, disclosureLabel, None
+
+
 def proposeDomesticationRemedies(
     spec: GoldenGatePartSpec,
     payloadRev: SequenceRevision,
@@ -1303,60 +1404,16 @@ def proposeDomesticationRemedies(
     leftOverhang: str = "",
     rightOverhang: str = "",
     ligaseCatalogue: LigaseFidelityCatalogue | None = None,
+    additionalHits: Sequence[MotifOccurrence] = (),
 ) -> tuple[tuple[DomesticationRemedyOption, ...], str | None]:
     """Propose non-mutating PCR sub-amplicon split and domesticated synthetic dsDNA block remedies."""
-    coveringCds = _coveringCdsFeatures(payloadRev, hit.start, hit.end, hit.wrapsOrigin)
-    if len(coveringCds) > 1:
-        labels = ", ".join(f.displayLabel for f in coveringCds)
-        return (), (
-            f"Automatic codon domestication blocked: overlapping CDS reading frames ({labels}) cover "
-            f"{enzyme.displayName} site at {hit.start + 1}..{hit.end}."
-        )
-
     seqUpper = payloadSeq.upper()
     k = enzyme.overhangLength
-    edits: list[DomesticationBaseDiff] = []
-    disclosureLabel: str
-
-    if len(coveringCds) == 1:
-        cds = coveringCds[0]
-        edits, blockReason = _enumerateSynonymousSingleEdits(payloadRev, seqUpper, hit, cds, enzyme, secondaryEnzymes)
-        if blockReason is not None:
-            return (), blockReason
-        disclosureLabel = "Synonymous codon domestication (AA sequence preserved; expression effects unassessed)"
-    else:
-        # Intergenic / non-coding region: propose single-base point edit with clear regulatory warning if overlapping promoter/ori.
-        disclosureLabel = "Non-coding point substitution (outside CDS; verify regulatory elements)"
-        forbidden = [enzyme.recognitionMotif, reverseComplementBases(enzyme.recognitionMotif, "DNA")]
-        for sec in secondaryEnzymes:
-            forbidden.extend((sec.recognitionMotif, reverseComplementBases(sec.recognitionMotif, "DNA")))
-        ncPositions = (
-            list(range(hit.start, hit.end))
-            if not hit.wrapsOrigin
-            else (list(range(hit.start, len(seqUpper))) + list(range(0, hit.end)))
-        )
-        isCircularPayload = payloadRev.topology == "circular"
-        for pos in ncPositions:
-            orig = seqUpper[pos]
-            for alt in ("A", "C", "G", "T"):
-                if alt == orig:
-                    continue
-                if _localWindowContainsForbidden(
-                    seqUpper, pos, alt, forbidden, circular=(isCircularPayload or hit.wrapsOrigin),
-                ):
-                    continue
-                edits.append(DomesticationBaseDiff(
-                    position0=pos,
-                    originalBase=orig,
-                    domesticatedBase=alt,
-                    codonBefore=None,
-                    codonAfter=None,
-                    aminoAcid=None,
-                    featureLabel=None,
-                    note=f"Non-coding base change pos {pos + 1} ({orig}->{alt})",
-                ))
-        if not edits:
-            return (), f"Unable to remove non-coding {enzyme.displayName} motif without creating a new site."
+    edits, disclosureLabel, blockReason = _singleDomesticationEdit(
+        payloadRev, seqUpper, hit, enzyme, secondaryEnzymes,
+    )
+    if blockReason is not None:
+        return (), blockReason
 
     # Option 1: PCR sub-amplicon split placing the mutated base inside BOTH primers' junction overhang!
     remedies: list[DomesticationRemedyOption] = []
@@ -1393,36 +1450,41 @@ def proposeDomesticationRemedies(
 
     if bestSplit is not None and spec.mode in ("pcr", "digested_plasmid_or_fragment", "dsdna_synthesis"):
         _, splitDiff, splitOh, wStart, predF = bestSplit
-        mutSeq = seqUpper[: splitDiff.position0] + splitDiff.domesticatedBase + seqUpper[splitDiff.position0 + 1 :]
-        # Sub-amplicon 1 covers [0 .. wStart + k), ending at splitOh (Right overhang = splitOh, scarless!).
-        # Wait: splitDiff.position0 is inside [wStart, wStart + k), so [0 .. wStart) is unmutated template,
-        # OR sub-amplicon 1 uses source [0 .. wStart) and Reverse primer tail supplies rc(splitOh) encoding the mutation!
-        # Sub-amplicon 2 uses source [wStart + k .. len) and Forward primer tail supplies splitOh encoding the mutation!
-        # Even better: emit standalone PCR sub-amplicons targeting source slices BEFORE and AFTER [wStart, wStart + k)
-        # so the PCR primers bind unmutated 3' template downstream/upstream of the mutation, while carrying the mutation
-        # inside their 5' Type IIS overhang!
-        srcLeft = sliceRevisionWithFeatures(
-            payloadRev,
-            0,
-            wStart,
-            circular=False,
-            label=f"{spec.label}_dom1",
-        )
-        srcRight = sliceRevisionWithFeatures(
-            payloadRev,
-            wStart + k,
-            len(seqUpper),
-            circular=False,
-            label=f"{spec.label}_dom2",
-        )
+        if spec.revision is not None and not spec.inlineSequence.strip():
+            s1, e1 = _mapPayloadSubspanToSource(spec, len(seqUpper), 0, wStart)
+            s2, e2 = _mapPayloadSubspanToSource(spec, len(seqUpper), wStart + k, len(seqUpper))
+            revLeft: SequenceRevision = spec.revision
+            revRight: SequenceRevision = spec.revision
+            rcFlag = spec.reverseComplement
+        else:
+            revLeft = sliceRevisionWithFeatures(
+                payloadRev,
+                0,
+                wStart,
+                circular=False,
+                label=f"{spec.label}_dom1",
+                partialValue="pcr",
+            )
+            revRight = sliceRevisionWithFeatures(
+                payloadRev,
+                wStart + k,
+                len(seqUpper),
+                circular=False,
+                label=f"{spec.label}_dom2",
+                partialValue="pcr",
+            )
+            s1, e1 = 0, len(revLeft)
+            s2, e2 = 0, len(revRight)
+            rcFlag = False
         part1 = GoldenGatePartSpec(
             partId=f"{spec.partId}_dom1",
             role=spec.role,
             mode="pcr",
             label=f"{spec.label} (Domesticated 1/2)",
-            revision=srcLeft,
-            start=0,
-            end=len(srcLeft),
+            revision=revLeft,
+            start=s1,
+            end=e1,
+            reverseComplement=rcFlag,
             leftOverhangOverride=leftOverhang,
             rightOverhangOverride=splitOh,
             leftFusionMode=spec.leftFusionMode,
@@ -1435,9 +1497,10 @@ def proposeDomesticationRemedies(
             role="insert",
             mode="pcr",
             label=f"{spec.label} (Domesticated 2/2)",
-            revision=srcRight,
-            start=0,
-            end=len(srcRight),
+            revision=revRight,
+            start=s2,
+            end=e2,
+            reverseComplement=rcFlag,
             leftOverhangOverride=splitOh,
             rightOverhangOverride=rightOverhang,
             leftFusionMode="prepend",
@@ -1465,40 +1528,59 @@ def proposeDomesticationRemedies(
             ),
         ))
 
-    # Option 2: Domesticated synthetic dsDNA gene block (edits[0] or best diff applied to standalone inline block).
+    # Option 2: Domesticated synthetic dsDNA gene block (combined across additionalHits when valid).
     blockDiff = bestSplit[1] if bestSplit is not None else edits[0]
+    blockDiffs: list[DomesticationBaseDiff] = [blockDiff]
     blockPayload = seqUpper[: blockDiff.position0] + blockDiff.domesticatedBase + seqUpper[blockDiff.position0 + 1 :]
-    synthSpec = GoldenGatePartSpec(
-        partId=f"{spec.partId}_synth",
-        role=spec.role,
-        mode="dsdna_synthesis",
-        label=f"{spec.label} (Domesticated Gene Block)",
-        revision=None,
-        inlineSequence=blockPayload,
-        leftOverhangOverride=leftOverhang,
-        rightOverhangOverride=rightOverhang,
-        leftFusionMode=spec.leftFusionMode,
-        rightFusionMode=spec.rightFusionMode,
-        stockNgPerUl=spec.stockNgPerUl,
-        molarRatioOverride=spec.molarRatioOverride,
-    )
-    remedies.append(DomesticationRemedyOption(
-        remedyKind="synthetic_dsdna_block",
-        partId=spec.partId,
-        partLabel=spec.label,
-        siteStart0=hit.start,
-        siteEnd0=hit.end,
-        siteStrand=hit.strand,
-        disclosureLabel=disclosureLabel,
-        baseDiffs=(blockDiff,),
-        splitOverhang=None,
-        splitFidelity=None,
-        splitSubParts=(),
-        syntheticBlockPart=synthSpec,
-        summary=(
-            f"Replace {spec.label} with a domesticated synthetic dsDNA block ({len(blockPayload):,} bp payload; {blockDiff.note})."
-        ),
-    ))
+    blockCanCombine = True
+    for extraHit in additionalHits:
+        if extraHit.start == hit.start and extraHit.end == hit.end and extraHit.strand == hit.strand:
+            continue
+        extraEdits, _extraDesc, extraBlock = _singleDomesticationEdit(
+            payloadRev, blockPayload, extraHit, enzyme, secondaryEnzymes,
+        )
+        if extraBlock is not None or not extraEdits:
+            blockCanCombine = False
+            break
+        extraDiff = extraEdits[0]
+        blockPayload = blockPayload[: extraDiff.position0] + extraDiff.domesticatedBase + blockPayload[extraDiff.position0 + 1 :]
+        blockDiffs.append(extraDiff)
+    if blockCanCombine:
+        synthSpec = GoldenGatePartSpec(
+            partId=f"{spec.partId}_synth",
+            role=spec.role,
+            mode="dsdna_synthesis",
+            label=f"{spec.label} (Domesticated Gene Block)",
+            revision=spec.revision,
+            start=spec.start,
+            end=spec.end,
+            reverseComplement=spec.reverseComplement,
+            inlineSequence=blockPayload,
+            leftOverhangOverride=leftOverhang,
+            rightOverhangOverride=rightOverhang,
+            leftFusionMode=spec.leftFusionMode,
+            rightFusionMode=spec.rightFusionMode,
+            stockNgPerUl=spec.stockNgPerUl,
+            molarRatioOverride=spec.molarRatioOverride,
+        )
+        siteCountNote = f" · {len(blockDiffs)} sites combined" if len(blockDiffs) > 1 else ""
+        remedies.append(DomesticationRemedyOption(
+            remedyKind="synthetic_dsdna_block",
+            partId=spec.partId,
+            partLabel=spec.label,
+            siteStart0=hit.start,
+            siteEnd0=hit.end,
+            siteStrand=hit.strand,
+            disclosureLabel=disclosureLabel,
+            baseDiffs=tuple(blockDiffs),
+            splitOverhang=None,
+            splitFidelity=None,
+            splitSubParts=(),
+            syntheticBlockPart=synthSpec,
+            summary=(
+                f"Replace {spec.label} with a domesticated synthetic dsDNA block ({len(blockPayload):,} bp payload{siteCountNote}; {blockDiff.note})."
+            ),
+        ))
 
     return tuple(remedies), None
 
@@ -1577,8 +1659,18 @@ def designGoldenGateAssembly(
 
         partCount = len(parts)
         junctionCount = partCount if opts.circular else max(0, partCount - 1)
+        backboneIndices = [i for i, spec in enumerate(parts) if spec.role == "backbone"]
         if not opts.circular and partCount < 2:
             blockingErrors.append("Linear Golden Gate assembly requires at least 2 parts.")
+        if opts.circular:
+            if len(backboneIndices) == 0:
+                blockingErrors.append(
+                    "Circular Golden Gate assembly requires a Backbone part; add a backbone or set one part's Role to Backbone."
+                )
+            elif len(backboneIndices) > 1:
+                blockingErrors.append(
+                    "Circular Golden Gate assembly allows only one Backbone part; set extra backbones to Insert."
+                )
 
         # 1. Pre-resolve digested plasmid/fragment parts and extracted payloads.
         rawPayloads: list[tuple[SequenceRevision | None, str, dict[str, object] | None]] = []
@@ -1765,6 +1857,21 @@ def designGoldenGateAssembly(
                 rOh = spec.rightOverhangOverride.strip().upper() or defaultRight
             partOverhangs.append((lOh, rOh))
 
+        # Prevent silent 4-bp deletion when both adjacent ends would absorb the same auto-fusion overhang.
+        effectiveLeftModes = [spec.leftFusionMode for spec in parts]
+        effectiveRightModes = [spec.rightFusionMode for spec in parts]
+        for j in range(junctionCount):
+            lIdx = j
+            rIdx = (j + 1) % partCount
+            oh = assignedJunctionOh[j] or ""
+            if oh and parts[lIdx].mode in ("pcr", "dsdna_synthesis") and parts[rIdx].mode in ("pcr", "dsdna_synthesis"):
+                lSeq = rawPayloads[lIdx][1]
+                rSeq = rawPayloads[rIdx][1]
+                leftWouldAbsorb = (effectiveRightModes[lIdx] == "auto" and len(lSeq) > len(oh) and lSeq.endswith(oh))
+                rightWouldAbsorb = (effectiveLeftModes[rIdx] == "auto" and len(rSeq) > len(oh) and rSeq.startswith(oh))
+                if leftWouldAbsorb and rightWouldAbsorb:
+                    effectiveRightModes[lIdx] = "prepend"
+
         # Validate overhang lengths on every synthesized/digested junction end.
         for idx, spec in enumerate(parts):
             lOh, rOh = partOverhangs[idx]
@@ -1927,7 +2034,7 @@ def designGoldenGateAssembly(
             elif spec.mode == "pcr":
                 assert payloadRev is not None
                 bodySeq, resolvedLMode, _rMode = _computeBodySliceAfterOverhangFusion(
-                    payloadSeq, lOh, rOh, spec.leftFusionMode, spec.rightFusionMode,
+                    payloadSeq, lOh, rOh, effectiveLeftModes[idx], effectiveRightModes[idx],
                 )
                 if len(bodySeq) < 18:
                     blockingErrors.append(
@@ -2132,7 +2239,7 @@ def designGoldenGateAssembly(
             else:  # dsdna_synthesis
                 assert payloadRev is not None
                 bodySeq, resolvedLMode, _rMode = _computeBodySliceAfterOverhangFusion(
-                    payloadSeq, lOh, rOh, spec.leftFusionMode, spec.rightFusionMode,
+                    payloadSeq, lOh, rOh, effectiveLeftModes[idx], effectiveRightModes[idx],
                 )
                 ampliconBody = f"{lOh}{bodySeq}{rOh}" if (lOh or rOh) else payloadSeq
                 if lOh:
@@ -2266,6 +2373,7 @@ def designGoldenGateAssembly(
                         leftOverhang=lOh,
                         rightOverhang=rOh,
                         ligaseCatalogue=activeLigase,
+                        additionalHits=tuple(h for h in primaryHits if h != hit),
                     )
                     internalDiags.append(InternalSiteDiagnostic(
                         partId=spec.partId,
@@ -2332,12 +2440,48 @@ def designGoldenGateAssembly(
                 warnings=tuple(dict.fromkeys(partWarns)),
             ))
             reactiveRevisions.append(reactiveRev)
+            originOffsets: tuple[int, ...] = ()
+            if (
+                spec.mode == "digested_plasmid_or_fragment"
+                and spec.revision is not None
+                and spec.revision.topology == "circular"
+                and digestInfo is not None
+            ):
+                chosenForOrigin = digestInfo["chosenFrag"]  # type: ignore[assignment]
+                originOffsets = chosenForOrigin.sourceOriginOffsets
+            elif (
+                spec.mode == "pcr"
+                and spec.role == "backbone"
+                and spec.revision is not None
+                and spec.revision.topology == "circular"
+            ):
+                srcLen = len(spec.revision)
+                sVal = int(spec.start) % srcLen
+                eVal = srcLen if spec.end is None else int(spec.end)
+                eMod = eVal % srcLen
+                rawOrig: int | None = None
+                if sVal == 0:
+                    rawOrig = 0
+                elif spec.end is not None and sVal > eMod and eMod > 0:
+                    rawOrig = srcLen - sVal
+                if rawOrig is not None:
+                    if spec.reverseComplement:
+                        rawOrig = payloadLen - rawOrig
+                    offInFrag = (
+                        0
+                        if resolvedLMode == "scarless"
+                        else (len(lOh) - 3 if resolvedLMode == "start_codon_aatg" else len(lOh))
+                    )
+                    candOrig = offInFrag + rawOrig
+                    if 0 <= candOrig < len(reactiveRev):
+                        originOffsets = (candOrig,)
             assemblyInputs.append(AssemblyInputSpec(
                 occurrenceId=f"slot_{idx}_{spec.partId}",
                 role="backbone" if idx == 0 else "insert",
                 orientation=partOrientations[idx],
                 inputRevision=reactiveRev,
                 sourceRevisionId=reactiveRev.revisionId,
+                sourceOriginOffsets=originOffsets,
             ))
             allOrderItems.extend(partOrders)
             allWarnings.extend(methWarns)
@@ -2357,14 +2501,54 @@ def designGoldenGateAssembly(
             )
             for j in range(junctionCount)
         )
-        fidelityReport = evaluateAssemblyFidelity(
-            enzyme.displayName,
-            junctionSpecs,
-            partLabels=tuple(p.label for p in parts),
-            extraCompetitorOverhangs=extraCompetitors,
-            catalogue=activeLigase,
-            cataloguePath=ligaseCataloguePath,
+        allValidOverhangs = (
+            all(
+                len(spec.overhang5to3.strip()) == k and not (set(spec.overhang5to3.strip().upper()) - DEFINITE_DNA_BASES)
+                for spec in junctionSpecs
+            )
+            and all(
+                len(oh.strip()) == k and not (set(oh.strip().upper()) - DEFINITE_DNA_BASES)
+                for oh in extraCompetitors
+            )
         )
+        if not allValidOverhangs:
+            fidMap = resolveEnzymeFidelityMapping(enzyme.displayName)
+            jReportsFallback = tuple(
+                JunctionFidelityReport(
+                    junctionIndex=js.junctionIndex,
+                    overhang=js.overhang5to3.strip().upper(),
+                    reverseComplement="",
+                    isPalindromic=False,
+                    collides=False,
+                    fidelity=None,
+                    topOffTarget=None,
+                    statusLabel="Invalid overhang",
+                )
+                for js in junctionSpecs
+            )
+            fidelityReport = AssemblyFidelityReport(
+                metricLabel=FIDELITY_METRIC_LABEL,
+                enzymeName=fidMap.displayName,
+                conditionId=fidMap.conditionId,
+                isProxy=fidMap.isProxy,
+                proxyDisclosure=fidMap.proxyDisclosure,
+                overallFidelity=None,
+                statusKind="empty",
+                statusMessage=f"{FIDELITY_METRIC_LABEL}: — (fix invalid or incomplete overhangs)",
+                palindromicJunctions=(),
+                collisions=(),
+                junctionReports=jReportsFallback,
+                crossLigationWarnings=(),
+            )
+        else:
+            fidelityReport = evaluateAssemblyFidelity(
+                enzyme.displayName,
+                junctionSpecs,
+                partLabels=tuple(p.label for p in parts),
+                extraCompetitorOverhangs=extraCompetitors,
+                catalogue=activeLigase,
+                cataloguePath=ligaseCataloguePath,
+            )
         if fidelityReport.statusKind == "palindromic_hazard":
             palLabels = ", ".join(
                 ("free terminal end" if j == 0 else f"J{j}")
@@ -2402,8 +2586,16 @@ def designGoldenGateAssembly(
             )
         ):
             targetTop: Literal["circular", "linear"] = "circular" if opts.circular else "linear"
+            orderedInputs = tuple(assemblyInputs)
+            if opts.circular and len(backboneIndices) == 1:
+                bbIdx = backboneIndices[0]
+                rotated = (*assemblyInputs[bbIdx:], *assemblyInputs[:bbIdx])
+                orderedInputs = tuple(
+                    replace(inp, role="backbone" if rIdx == 0 else "insert")
+                    for rIdx, inp in enumerate(rotated)
+                )
             plan = AssemblyPlan(
-                occurrences=tuple(assemblyInputs),
+                occurrences=orderedInputs,
                 targetTopology=targetTop,
                 originConvention=ASSEMBLY_ORIGIN_CONVENTION if opts.circular else ASSEMBLY_LINEAR_ORIGIN_CONVENTION,
                 modelVersion=ASSEMBLY_MODEL_VERSION,
@@ -2451,6 +2643,13 @@ def designGoldenGateAssembly(
                             prodLen,
                             circular=opts.circular,
                         )
+                    _coalesceDomesticatedSplitFeatures(
+                        prodRecord,
+                        parts,
+                        assignedJunctionOh,
+                        asmRun,
+                        circular=opts.circular,
+                    )
                     productRev = SequenceRevision.fromSeqRecord(
                         prodRecord,
                         moleculeType="DNA",
@@ -2481,6 +2680,12 @@ def designGoldenGateAssembly(
                             "after heat-inactivation."
                         )
 
+                for idx in range(partCount):
+                    occId = f"slot_{idx}_{parts[idx].partId}"
+                    spans = tuple(seg.productSpan for seg in asmRun.segmentMappings if seg.occurrenceId == occId)
+                    if spans:
+                        preparedParts[idx] = replace(preparedParts[idx], productSpans=spans)
+
                 fByIdx = {jr.junctionIndex: jr for jr in fidelityReport.junctionReports}
                 jBounds: list[tuple[int, int, int]] = []
                 for jIdx in range(junctionCount):
@@ -2499,6 +2704,7 @@ def designGoldenGateAssembly(
                         jPos,
                         jEndPos,
                     )
+                    allWarnings.extend(f"J{jIdx + 1}: {w}" for w in frameWarns)
                     frameDisplay = _FRAME_DISPLAY_LABELS.get(frameStatus, frameStatus)
                     recreatesMotif = any(
                         _spanOverlapsJunction(h, jPos, max(1, len(oh)), len(productRev), opts.circular)
@@ -2572,7 +2778,8 @@ def designGoldenGateAssembly(
                         for sp in rawSanger
                     )
                 if opts.computeDiagnosticDigests:
-                    refBackbone = parts[0].revision
+                    refIdx = backboneIndices[0] if (opts.circular and len(backboneIndices) == 1) else 0
+                    refBackbone = parts[refIdx].revision
                     diagnosticDigests = suggestDiagnosticDigests(
                         productRev,
                         refBackbone,
@@ -2686,6 +2893,135 @@ def _appendPayloadFeaturesToProduct(
         prodRecord.features.append(
             SeqFeature(loc, type=feat.type, qualifiers={k: list(v) for k, v in feat.qualifiers})
         )
+
+
+def _coalesceDomesticatedSplitFeatures(
+    prodRecord: SeqRecord,
+    parts: tuple[GoldenGatePartSpec, ...],
+    assignedJunctionOh: list[str | None],
+    asmRun: AssemblyRun,
+    *,
+    circular: bool,
+) -> None:
+    """Reconstitute clipped features across a 4-bp PCR sub-amplicon domestication split junction."""
+    prodLen = len(prodRecord)
+    if prodLen <= 0 or len(parts) < 2:
+        return
+    segsByOcc: dict[str, list] = {}
+    for seg in asmRun.segmentMappings:
+        segsByOcc.setdefault(seg.occurrenceId, []).append(seg)
+
+    for jIdx in range(len(parts) - 1):
+        leftPart = parts[jIdx]
+        rightPart = parts[jIdx + 1]
+        if not (
+            leftPart.partId.endswith("_dom1")
+            and rightPart.partId.startswith(leftPart.partId[:-5] + "_dom2")
+        ):
+            continue
+        oh = assignedJunctionOh[jIdx] or ""
+        k = len(oh)
+        if k <= 0:
+            continue
+        leftOccId = f"slot_{jIdx}_{leftPart.partId}"
+        leftSegs = segsByOcc.get(leftOccId, [])
+        if not leftSegs:
+            continue
+        lastSeg = max(leftSegs, key=lambda s: s.sourceSpan[1])
+        jPos = lastSeg.productSpan[1] % prodLen if circular else lastSeg.productSpan[1]
+        jEndPos = (jPos + k) % prodLen if circular else min(prodLen, jPos + k)
+
+        from openplasmid.domain.cds_annotations import (
+            CDS_ENDS, CUT_SPLIT_ORIGIN, PARTIAL_ENDS, PARTIAL_QUALIFIER,
+        )
+        from openplasmid.domain.fragment_annotations import _coalesceParts
+
+        features = list(prodRecord.features)
+        consumed: set[int] = set()
+        additions: list[SeqFeature] = []
+        for idxA, featA in enumerate(features):
+            if idxA in consumed or featA.location is None:
+                continue
+            strand = featA.location.strand
+            if strand not in (1, -1):
+                continue
+            aParts = list(featA.location.parts)
+            aTouches = (
+                (strand == 1 and int(aParts[-1].end) == jPos)
+                or (strand == -1 and int(aParts[0].end) == jPos)
+            )
+            if not aTouches:
+                continue
+            aOrigin = featA.qualifiers.get(CUT_SPLIT_ORIGIN)
+            aLabels = featA.qualifiers.get("label")
+            for idxB, featB in enumerate(features):
+                if idxB == idxA or idxB in consumed or featB.location is None:
+                    continue
+                if featB.type != featA.type or featB.location.strand != strand:
+                    continue
+                bOrigin = featB.qualifiers.get(CUT_SPLIT_ORIGIN)
+                if (aOrigin or bOrigin) and aOrigin != bOrigin:
+                    continue
+                if not aOrigin and featB.qualifiers.get("label") != aLabels:
+                    continue
+                bParts = list(featB.location.parts)
+                bTouches = (
+                    (strand == 1 and int(bParts[0].start) == jEndPos)
+                    or (strand == -1 and int(bParts[-1].start) == jEndPos)
+                )
+                if not bTouches:
+                    continue
+                if jPos + k <= prodLen:
+                    bridgeParts = [SimpleLocation(jPos, jPos + k, strand=strand)]
+                else:
+                    tailLen = prodLen - jPos
+                    headLen = k - tailLen
+                    if strand == 1:
+                        bridgeParts = [
+                            SimpleLocation(jPos, prodLen, strand=1),
+                            SimpleLocation(0, headLen, strand=1),
+                        ]
+                    else:
+                        bridgeParts = [
+                            SimpleLocation(0, headLen, strand=-1),
+                            SimpleLocation(jPos, prodLen, strand=-1),
+                        ]
+                if strand == 1:
+                    combined = _coalesceParts([*aParts, *bridgeParts, *bParts], 1)
+                    headFeat, tailFeat = featA, featB
+                else:
+                    combined = _coalesceParts([*bParts, *bridgeParts, *aParts], -1)
+                    headFeat, tailFeat = featB, featA
+                loc = (
+                    combined[0]
+                    if len(combined) == 1
+                    else CompoundLocation(combined, operator="join")
+                )
+                mergedQuals = {key: list(vals) for key, vals in headFeat.qualifiers.items()}
+                for endsKey in (CDS_ENDS, PARTIAL_ENDS):
+                    hEnds = {str(v) for v in headFeat.qualifiers.get(endsKey, ())}
+                    tEnds = {str(v) for v in tailFeat.qualifiers.get(endsKey, ())}
+                    rem = [
+                        tag
+                        for tag in ("5prime", "3prime")
+                        if (tag == "5prime" and "5prime" in hEnds)
+                        or (tag == "3prime" and "3prime" in tEnds)
+                    ]
+                    if rem:
+                        mergedQuals[endsKey] = rem
+                    else:
+                        mergedQuals.pop(endsKey, None)
+                if not mergedQuals.get(CDS_ENDS) and not mergedQuals.get(PARTIAL_ENDS):
+                    mergedQuals.pop(PARTIAL_QUALIFIER, None)
+                    mergedQuals.pop(CUT_SPLIT_ORIGIN, None)
+                consumed.add(idxA)
+                consumed.add(idxB)
+                additions.append(SeqFeature(loc, type=featA.type, qualifiers=mergedQuals))
+                break
+        if consumed:
+            prodRecord.features = [
+                f for idxF, f in enumerate(features) if idxF not in consumed
+            ] + additions
 
 
 def _spanOverlapsJunction(

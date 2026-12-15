@@ -154,6 +154,7 @@ def sliceRevisionWithFeatures(
     *,
     circular: bool,
     label: str,
+    partialValue: str = "digest",
 ) -> SequenceRevision:
     """Create a linear sub-revision carrying surviving annotations for mapAssemblyAnnotations."""
     seq = source.sequence.upper()
@@ -198,6 +199,8 @@ def sliceRevisionWithFeatures(
         geometry,
         isUncut=isUncut,
         makeFeatureId=lambda fid, idx: f"{fid}_{idx}",
+        partialValue=partialValue,
+        trackCutSplitOrigin=True,
     )
 
     if circular or source.topology == "circular":

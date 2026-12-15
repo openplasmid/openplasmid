@@ -19,9 +19,11 @@ from uuid import uuid4
 
 from Bio import SeqIO
 from Bio.Align import PairwiseAligner
+from Bio.Data import CodonTable
 from Bio.SeqFeature import CompoundLocation, SeqFeature, SimpleLocation, UnknownPosition
 
 from openplasmid.data import DATABASE_DIRECTORY
+from openplasmid.domain.cds_annotations import CDS_ENDS
 from openplasmid.domain.features import (
     ANNOTATION_CURATION_QUALIFIER,
     OFFLINE_MOTIF_CURATION,
@@ -52,9 +54,24 @@ from openplasmid.storage.sqlite_uri import checkSqliteSidecars, sqliteFileUri
 DEFAULT_PLASMID_FEATURE_LIBRARY = DATABASE_DIRECTORY / "plasmid_features" / "plasmid_features.sqlite3"
 _SHORT_KMER_SIZE = 9
 _HOMOLOG_KMER_SIZE = 11
+_AA_KMER_SIZE = 5
 _MAX_SHORT_PROBES_PER_ENTRY = 16
 _MAX_LONG_PROBES_PER_ENTRY = 24
+_MAX_AA_PROBES_PER_ENTRY = 20
 _COMPILED_CACHE_LIMIT = 4
+_STANDARD_CODON_TO_AA: dict[str, str] = {
+    **{codon.upper(): aa for codon, aa in CodonTable.unambiguous_dna_by_id[11].forward_table.items()},
+    **{codon.upper(): "*" for codon in CodonTable.unambiguous_dna_by_id[11].stop_codons},
+}
+
+
+def _translateFrameFast(dna: str, offset: int = 0) -> str:
+    """Translate one DNA reading frame quickly using sense codons without Seq allocations."""
+    limit = len(dna) - 2
+    if offset >= limit:
+        return ""
+    table = _STANDARD_CODON_TO_AA
+    return "".join(table.get(dna[pos : pos + 3], "X") for pos in range(offset, limit, 3))
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +106,7 @@ class PlasmidFeatureHit:
     note: str
     parts: tuple[tuple[int, int], ...] = ()
     family: str = ""
+    extraQualifiers: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +130,10 @@ class _CompiledEntry:
     anchorSize: int
     fwdProbes: tuple[tuple[int, str], ...]
     rcProbes: tuple[tuple[int, str], ...]
+    aaSeq: str = ""
+    aaLen: int = 0
+    aaHasTerminalStop: bool = False
+    aaProbes: tuple[tuple[int, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +142,7 @@ class _CompiledLibrary:
     maxEntryLen: int
     shortAnchors9: frozenset[str]
     kmers11: frozenset[str]
+    aaKmers5: frozenset[str] = frozenset()
 
 
 _COMPILED_LIBRARY_CACHE: OrderedDict[tuple[str, int, int], _CompiledLibrary] = OrderedDict()
@@ -226,6 +249,7 @@ def _getCompiledLibrary(path: Path) -> _CompiledLibrary:
     compiledList: list[_CompiledEntry] = []
     shortSet9: set[str] = set()
     kmerSet11: set[str] = set()
+    aaKmerSet5: set[str] = set()
     maxLen = 0
     for entry in entries:
         fwdSeq = entry.sequence.upper()
@@ -260,6 +284,20 @@ def _getCompiledLibrary(path: Path) -> _CompiledLibrary:
         else:
             fwdProbes = ()
             rcProbes = ()
+        aaSeq = ""
+        aaLen = 0
+        aaHasTerminalStop = False
+        aaProbes: tuple[tuple[int, str], ...] = ()
+        if entry.featureType == "CDS" and entry.matchMode != "exact" and qLen >= 90 and qLen % 3 == 0:
+            rawAa = _translateFrameFast(fwdSeq, 0)
+            aaHasTerminalStop = rawAa.endswith("*")
+            aaCandidate = rawAa[:-1] if aaHasTerminalStop else rawAa
+            if len(aaCandidate) >= 30 and "*" not in aaCandidate and "X" not in aaCandidate:
+                aaSeq = aaCandidate
+                aaLen = len(aaCandidate)
+                aaProbes = _sampleProbes(aaSeq, _AA_KMER_SIZE, _MAX_AA_PROBES_PER_ENTRY)
+                for _qPos, aaKmer in aaProbes:
+                    aaKmerSet5.add(aaKmer)
         compiledList.append(_CompiledEntry(
             entry=entry,
             fwdSeq=fwdSeq,
@@ -270,9 +308,13 @@ def _getCompiledLibrary(path: Path) -> _CompiledLibrary:
             anchorSize=anchorSize,
             fwdProbes=fwdProbes,
             rcProbes=rcProbes,
+            aaSeq=aaSeq,
+            aaLen=aaLen,
+            aaHasTerminalStop=aaHasTerminalStop,
+            aaProbes=aaProbes,
         ))
     compiled = _CompiledLibrary(
-        tuple(compiledList), maxLen, frozenset(shortSet9), frozenset(kmerSet11),
+        tuple(compiledList), maxLen, frozenset(shortSet9), frozenset(kmerSet11), frozenset(aaKmerSet5),
     )
     with _COMPILED_CACHE_LOCK:
         _COMPILED_LIBRARY_CACHE[cacheKey] = compiled
@@ -499,6 +541,9 @@ def _scanHomologEntryStrandHits(
         return []
 
     maxDrift = max(24, int(qLen * 0.05))
+    circularSearch = len(searchSeq) > origLen
+    if circularSearch:
+        rawSeeds = [((off % origLen), qp) for off, qp in rawSeeds]
     rawSeeds.sort()
     clusters: list[tuple[int, int, int]] = []  # (count, modalOffset, qSpan)
     cStart = 0
@@ -532,11 +577,22 @@ def _scanHomologEntryStrandHits(
         minProbeSpan = int(qLen * 0.45)
     else:
         minProbeSpan = 0
-    ranked = [
-        (modalOffset, cCount)
-        for cCount, modalOffset, qSpan in sorted(clusters, key=lambda item: item[0], reverse=True)
-        if cCount >= minBucketSeeds and qSpan >= minProbeSpan
-    ][:3]
+    strongClusterSpan = int(qLen * 0.35)
+    ranked: list[tuple[int, int]] = []
+    for cCount, modalOffset, qSpan in sorted(clusters, key=lambda item: item[0], reverse=True):
+        if cCount < minBucketSeeds:
+            continue
+        if qSpan < minProbeSpan and not (cCount >= 4 and qSpan >= strongClusterSpan):
+            continue
+        # Wrap circular boundary neighbors near 0 / origLen into one candidate cluster.
+        if circularSearch and any(
+            min(abs(modalOffset - prevOff), origLen - abs(modalOffset - prevOff)) <= maxDrift
+            for prevOff, _ in ranked
+        ):
+            continue
+        ranked.append((modalOffset, cCount))
+        if len(ranked) >= 64:
+            break
     if not ranked:
         return []
 
@@ -631,6 +687,66 @@ def _scanHomologEntryStrandHits(
             continue
         absStart = winStart + rStart
         absEnd = winStart + rEnd
+        extraQuals: tuple[tuple[str, tuple[str, ...]], ...] = ()
+        if entry.featureType == "CDS" and (qStart > 0 or qEnd < qLen):
+            qRightClip = qLen - qEnd
+            extendedFull = False
+            if qStart <= 15 and qRightClip <= 15:
+                fullStart = absStart - qStart
+                fullEnd = absEnd + qRightClip
+                if circularSearch and fullStart < 0:
+                    fullStart %= origLen
+                    fullEnd = fullStart + (fullEnd - (absStart - qStart))
+                if (
+                    0 <= fullStart < origLen
+                    and fullEnd <= searchLen
+                    and fullStart + qStart >= 0
+                ):
+                    extLeft = (
+                        searchSeq[fullStart : fullStart + qStart]
+                        if qStart > 0
+                        else ""
+                    )
+                    extRight = (
+                        searchSeq[absEnd : absEnd + qRightClip]
+                        if qRightClip > 0
+                        else ""
+                    )
+                    if len(extLeft) == qStart and len(extRight) == qRightClip:
+                        fullSlice = searchSeq[fullStart:fullEnd]
+                        leftMatches = sum(map(str.__eq__, extLeft, query[:qStart]))
+                        rightMatches = sum(map(str.__eq__, extRight, query[qEnd:]))
+                        extDenom = max(qLen, (rEnd - rStart) + qStart + qRightClip)
+                        extIdentity = (leftMatches + matches + rightMatches) / extDenom
+                        coding = fullSlice if strand == 1 else reverseComplementBases(fullSlice, "DNA")
+                        if (
+                            extIdentity >= effectiveMinId
+                            and len(coding) >= 6
+                            and len(coding) % 3 == 0
+                            and coding[:3] in ("ATG", "GTG", "TTG")
+                            and coding[-3:] in ("TAA", "TAG", "TGA")
+                            and not any(
+                                coding[pos : pos + 3] in ("TAA", "TAG", "TGA")
+                                for pos in range(3, len(coding) - 3, 3)
+                            )
+                        ):
+                            absStart = fullStart
+                            absEnd = fullEnd
+                            identity = extIdentity
+                            extendedFull = True
+            if not extendedFull:
+                clipped5 = qStart if strand == 1 else qRightClip
+                clipped3 = qRightClip if strand == 1 else qStart
+                ends: list[str] = []
+                if clipped5 > 0:
+                    ends.append("5prime")
+                if clipped3 > 0:
+                    ends.append("3prime")
+                codonStart = ((3 - (clipped5 % 3)) % 3) + 1
+                qualList: list[tuple[str, tuple[str, ...]]] = [("codon_start", (str(codonStart),))]
+                if ends:
+                    qualList.append((CDS_ENDS, tuple(ends)))
+                extraQuals = tuple(qualList)
         if absStart >= origLen:
             continue
         wraps = absEnd > origLen
@@ -655,6 +771,7 @@ def _scanHomologEntryStrandHits(
             source=entry.sourceAttribution,
             note=f"Auto-annotated ({entry.category}; {identity * 100.0:.1f}% identity; {entry.license})",
             family=entry.family,
+            extraQualifiers=extraQuals,
         )
         replaced = False
         keep = True
@@ -672,6 +789,311 @@ def _scanHomologEntryStrandHits(
         if keep and not replaced:
             homologHits.append(cand)
     return homologHits
+
+
+def _buildAaKmerIndex(frameAa: str, aaKmers5: frozenset[str]) -> dict[str, list[int]]:
+    positions: dict[str, list[int]] = {}
+    if not aaKmers5 or len(frameAa) < _AA_KMER_SIZE:
+        return positions
+    limit = len(frameAa) - _AA_KMER_SIZE + 1
+    for i in range(limit):
+        kmer = frameAa[i : i + _AA_KMER_SIZE]
+        if kmer in aaKmers5:
+            bucket = positions.get(kmer)
+            if bucket is None:
+                positions[kmer] = [i]
+            elif len(bucket) < 128:
+                bucket.append(i)
+    return positions
+
+
+def _aaDiagonalClusters(
+    probes: tuple[tuple[int, str], ...],
+    kmerIndex: dict[str, list[int]],
+    minSupport: int,
+) -> list[tuple[int, int]]:
+    offsetCounts: dict[int, int] = {}
+    for qPos, kmer in probes:
+        hits = kmerIndex.get(kmer)
+        if not hits:
+            continue
+        for rPos in hits:
+            offset = rPos - qPos
+            offsetCounts[offset] = offsetCounts.get(offset, 0) + 1
+    if not offsetCounts:
+        return []
+    clusters: list[tuple[int, int]] = []
+    used: set[int] = set()
+    for offset, _count in sorted(offsetCounts.items(), key=lambda kv: kv[1], reverse=True):
+        if offset in used:
+            continue
+        bestOffset = offset
+        bestScore = 0
+        total = 0
+        for delta in range(-3, 4):
+            candOff = offset + delta
+            if candOff in offsetCounts:
+                used.add(candOff)
+                cnt = offsetCounts[candOff]
+                total += cnt
+                if cnt > bestScore:
+                    bestScore = cnt
+                    bestOffset = candOff
+        if total >= minSupport and all(abs(bestOffset - prevOff) > 10 for prevOff, _ in clusters):
+            clusters.append((bestOffset, total))
+            if len(clusters) >= 16:
+                break
+    return clusters
+
+
+def _scanProteinHomologHits(
+    searchSeq: str,
+    origLen: int,
+    compiled: _CompiledLibrary,
+    rawLibraryHits: Sequence[PlasmidFeatureHit],
+    *,
+    strands: tuple[int, ...],
+    minIdentity: float,
+    isCanceled: Callable[[], bool],
+) -> list[PlasmidFeatureHit]:
+    """Fallback translated protein homology search for codon-optimized CDS entries."""
+    if not compiled.aaKmers5:
+        return []
+    searchLen = len(searchSeq)
+    if searchLen < 90:
+        return []
+
+    coveredCdsByStrand: dict[int, list[tuple[int, int, bool]]] = {1: [], -1: []}
+    for existing in rawLibraryHits:
+        if existing.featureType == "CDS" and existing.strand in coveredCdsByStrand:
+            coveredCdsByStrand[existing.strand].append(
+                (existing.start, existing.end, existing.wrapsOrigin)
+            )
+
+    def _isCdsCoveredOnStrand(strand: int, start: int, endNorm: int, wraps: bool) -> bool:
+        return any(
+            _overlapsSignificantly(
+                exS, exE, exW, start, endNorm, wraps, origLen, threshold=0.50,
+            )
+            for exS, exE, exW in coveredCdsByStrand[strand]
+        )
+
+    rcSearchSeq = reverseComplementBases(searchSeq, "DNA") if -1 in strands else ""
+    frames: list[tuple[int, int, str, str, dict[str, list[int]]]] = []
+    for strand in strands:
+        strandDna = searchSeq if strand == 1 else rcSearchSeq
+        for offset in (0, 1, 2):
+            frameAa = _translateFrameFast(strandDna, offset)
+            if len(frameAa) < _AA_KMER_SIZE:
+                continue
+            aaIdx = _buildAaKmerIndex(frameAa, compiled.aaKmers5)
+            if aaIdx:
+                frames.append((strand, offset, strandDna, frameAa, aaIdx))
+    if not frames:
+        return []
+
+    aaAligner = PairwiseAligner()
+    aaAligner.mode = "local"
+    aaAligner.match_score = 2.0
+    aaAligner.mismatch_score = -1.0
+    aaAligner.open_gap_score = -4.0
+    aaAligner.extend_gap_score = -1.0
+
+    proteinHits: list[PlasmidFeatureHit] = []
+    for compiledEntry in compiled.entries:
+        if isCanceled():
+            raise InterruptedError("Plasmid annotation canceled.")
+        aaSeq = compiledEntry.aaSeq
+        aaLen = compiledEntry.aaLen
+        if aaLen < 30 or not compiledEntry.aaProbes:
+            continue
+        entry = compiledEntry.entry
+        baseThreshold = min(minIdentity, entry.minIdentity)
+        minAaId = max(0.85, min(0.90, baseThreshold - 0.05))
+        minAaSupport = 1 if aaLen < 60 else 2
+        marginAa = max(8, int(aaLen * 0.08))
+        minScoreFloor = (2.0 * minAaId - 1.5 * (1.0 - minAaId)) * aaLen * 0.85
+        entryHits: list[PlasmidFeatureHit] = []
+
+        for strand, frameOffset, strandDna, frameAa, aaIdx in frames:
+            frameAaLen = len(frameAa)
+            if frameAaLen < int(aaLen * 0.85):
+                continue
+            clusters = _aaDiagonalClusters(compiledEntry.aaProbes, aaIdx, minAaSupport)
+            if not clusters:
+                continue
+            for offsetAa, _support in clusters:
+                estStartDna = frameOffset + 3 * max(0, offsetAa)
+                estEndDna = frameOffset + 3 * min(frameAaLen, offsetAa + aaLen)
+                if strand == 1:
+                    estAbsStart, estAbsEnd = estStartDna, estEndDna
+                else:
+                    estAbsStart = searchLen - estEndDna
+                    estAbsEnd = searchLen - estStartDna
+                if estAbsStart >= origLen or estAbsEnd - estAbsStart > origLen:
+                    continue
+                estWraps = estAbsEnd > origLen
+                estEndNorm = estAbsEnd % origLen if estWraps else estAbsEnd
+                if _isCdsCoveredOnStrand(strand, estAbsStart, estEndNorm, estWraps):
+                    continue
+
+                absRStartAa: int | None = None
+                absREndAa: int | None = None
+                qStartAa = 0
+                qEndAa = aaLen
+                aaIdentity = 0.0
+
+                # Fast ungapped protein identity path.
+                if 0 <= offsetAa and offsetAa + aaLen <= frameAaLen:
+                    sliceAa = frameAa[offsetAa : offsetAa + aaLen]
+                    if "*" not in sliceAa and "X" not in sliceAa:
+                        matches = sum(map(str.__eq__, sliceAa, aaSeq))
+                        if (
+                            aaSeq[0] == "M"
+                            and sliceAa[0] in ("V", "L")
+                            and strandDna[frameOffset + 3 * offsetAa : frameOffset + 3 * offsetAa + 3] in ("GTG", "TTG")
+                        ):
+                            matches += 1
+                        ungappedId = matches / aaLen
+                        if ungappedId >= minAaId:
+                            absRStartAa = offsetAa
+                            absREndAa = offsetAa + aaLen
+                            aaIdentity = ungappedId
+
+                if absRStartAa is None:
+                    winStartAa = max(0, offsetAa - marginAa)
+                    winEndAa = min(frameAaLen, offsetAa + aaLen + marginAa)
+                    if winEndAa - winStartAa < int(aaLen * 0.85):
+                        continue
+                    windowAa = frameAa[winStartAa:winEndAa]
+                    if aaAligner.score(windowAa, aaSeq) < minScoreFloor:
+                        continue
+                    aln = next(iter(aaAligner.align(windowAa, aaSeq)), None)
+                    if aln is None:
+                        continue
+                    alignedRef, alignedQry = aln.aligned
+                    if len(alignedRef) == 0:
+                        continue
+                    rStart = int(alignedRef[0][0])
+                    rEnd = int(alignedRef[-1][1])
+                    qStart = int(alignedQry[0][0])
+                    qEnd = int(alignedQry[-1][1])
+                    if (qEnd - qStart) / aaLen < 0.85:
+                        continue
+                    alignedWindowSlice = windowAa[rStart:rEnd]
+                    if "*" in alignedWindowSlice or "X" in alignedWindowSlice:
+                        continue
+                    matches = 0
+                    for (rs, re), (qs, qe) in zip(alignedRef, alignedQry, strict=True):
+                        segLen = min(re - rs, qe - qs)
+                        matches += sum(1 for k in range(segLen) if windowAa[rs + k] == aaSeq[qs + k])
+                    candId = matches / max(aaLen, rEnd - rStart)
+                    if candId < minAaId:
+                        continue
+                    absRStartAa = winStartAa + rStart
+                    absREndAa = winStartAa + rEnd
+                    qStartAa = qStart
+                    qEndAa = qEnd
+                    aaIdentity = candId
+                    # Extend cleanly by up to 5 terminal codons when flush and free of stops.
+                    qRightClip = aaLen - qEndAa
+                    if 0 < qStartAa <= 5 and absRStartAa >= qStartAa:
+                        extLeft = frameAa[absRStartAa - qStartAa : absRStartAa]
+                        if "*" not in extLeft and "X" not in extLeft:
+                            extMatches = sum(map(str.__eq__, extLeft, aaSeq[:qStartAa]))
+                            if (
+                                aaSeq[0] == "M"
+                                and extLeft[0] in ("V", "L")
+                                and strandDna[
+                                    frameOffset + 3 * (absRStartAa - qStartAa)
+                                    : frameOffset + 3 * (absRStartAa - qStartAa) + 3
+                                ] in ("GTG", "TTG")
+                            ):
+                                extMatches += 1
+                            extDenom = max(aaLen, (absREndAa - absRStartAa) + qStartAa)
+                            if (matches + extMatches) / extDenom >= minAaId:
+                                matches += extMatches
+                                absRStartAa -= qStartAa
+                                qStartAa = 0
+                                aaIdentity = matches / extDenom
+                    if 0 < qRightClip <= 5 and absREndAa + qRightClip <= frameAaLen:
+                        extRight = frameAa[absREndAa : absREndAa + qRightClip]
+                        if "*" not in extRight and "X" not in extRight:
+                            extMatches = sum(map(str.__eq__, extRight, aaSeq[qEndAa:]))
+                            extDenom = max(aaLen, (absREndAa - absRStartAa) + qRightClip)
+                            if (matches + extMatches) / extDenom >= minAaId:
+                                matches += extMatches
+                                absREndAa += qRightClip
+                                qEndAa = aaLen
+                                aaIdentity = matches / extDenom
+
+                assert absRStartAa is not None and absREndAa is not None
+                dnaLocalStart = frameOffset + 3 * absRStartAa
+                dnaLocalEnd = frameOffset + 3 * absREndAa
+                if (
+                    compiledEntry.aaHasTerminalStop
+                    and qEndAa == aaLen
+                    and dnaLocalEnd + 3 <= searchLen
+                    and strandDna[dnaLocalEnd : dnaLocalEnd + 3] in ("TAA", "TAG", "TGA")
+                ):
+                    dnaLocalEnd += 3
+
+                if strand == 1:
+                    absStart, absEnd = dnaLocalStart, dnaLocalEnd
+                else:
+                    absStart = searchLen - dnaLocalEnd
+                    absEnd = searchLen - dnaLocalStart
+
+                if absStart < 0 or absStart >= origLen or absEnd - absStart > origLen:
+                    continue
+                wraps = absEnd > origLen
+                endNorm = absEnd % origLen if wraps else absEnd
+                if _isCdsCoveredOnStrand(strand, absStart, endNorm, wraps):
+                    continue
+
+                extraQuals: tuple[tuple[str, tuple[str, ...]], ...] = ()
+                if qStartAa > 0 or qEndAa < aaLen:
+                    ends: list[str] = []
+                    if qStartAa > 0:
+                        ends.append("5prime")
+                    if qEndAa < aaLen:
+                        ends.append("3prime")
+                    extraQuals = (("codon_start", ("1",)), (CDS_ENDS, tuple(ends)))
+
+                cand = PlasmidFeatureHit(
+                    name=entry.name,
+                    featureType="CDS",
+                    category=entry.category,
+                    start=absStart,
+                    end=endNorm,
+                    strand=strand,
+                    identity=aaIdentity,
+                    wrapsOrigin=wraps,
+                    source=entry.sourceAttribution,
+                    note=f"Auto-annotated by protein homology ({entry.category}; {aaIdentity * 100.0:.1f}% AA identity; {entry.license})",
+                    family=entry.family,
+                    extraQualifiers=extraQuals,
+                )
+                replaced = False
+                keep = True
+                for idx, prev in enumerate(entryHits):
+                    if (
+                        prev.strand == strand
+                        and _overlapsSignificantly(
+                            prev.start, prev.end, prev.wrapsOrigin,
+                            absStart, endNorm, wraps, origLen, threshold=0.50,
+                        )
+                    ):
+                        if cand.identity > prev.identity:
+                            entryHits[idx] = cand
+                            replaced = True
+                        else:
+                            keep = False
+                        break
+                if keep and not replaced:
+                    entryHits.append(cand)
+        proteinHits.extend(entryHits)
+    return proteinHits
 
 
 def _isShortTagOrSignal(hit: PlasmidFeatureHit, span: int) -> bool:
@@ -768,6 +1190,68 @@ def _exactLocationKey(
         except TypeError:
             return None
     return (featureType, tuple(coords), location.strand)
+
+
+def _normalizeAnnotationLabel(label: str) -> str:
+    return "".join(ch for ch in label.casefold() if ch.isalnum())
+
+
+def _isDuplicateOfExistingAnnotation(
+    hit: PlasmidFeatureHit,
+    revision: SequenceRevision,
+    origLen: int,
+) -> bool:
+    """Return True if a candidate hit substantially duplicates an existing non-source feature."""
+    hitIntervals = _hitIntervals(hit.start, hit.end, hit.wrapsOrigin, origLen, hit.parts)
+    if not hitIntervals:
+        return False
+    hitLen = sum(pe - ps for ps, pe in hitIntervals)
+    if hitLen <= 0:
+        return False
+    hitLabelNorm = _normalizeAnnotationLabel(hit.name)
+    for feat in revision.features:
+        if feat.type.casefold() == "source":
+            continue
+        if revision.hasUnverifiedFeatureTraversal(feat):
+            continue
+        if (
+            hit.strand in (1, -1)
+            and feat.strand in (1, -1)
+            and hit.strand != feat.strand
+        ):
+            continue
+        featParts = [
+            (int(p.start), int(p.end))
+            for p in feat.parts
+            if p.isSelectable and p.start is not None and p.end is not None
+        ]
+        if not featParts:
+            continue
+        featLen = sum(pe - ps for ps, pe in featParts)
+        if featLen <= 0:
+            continue
+        inter = 0
+        for ps, pe in hitIntervals:
+            for qs, qe in featParts:
+                ov = min(pe, qe) - max(ps, qs)
+                if ov > 0:
+                    inter += ov
+        if inter <= 0:
+            continue
+        featLabelNorm = _normalizeAnnotationLabel(feat.displayLabel)
+        sameLabel = bool(hitLabelNorm and hitLabelNorm == featLabelNorm)
+        compatibleType = (
+            hit.featureType == feat.type
+            or {hit.featureType, feat.type} <= {"CDS", "gene"}
+            or sameLabel
+        )
+        if not compatibleType:
+            continue
+        if hit.category == "orf" and feat.type in ("CDS", "gene") and (inter / hitLen) >= 0.70:
+            return True
+        if (inter / max(hitLen, featLen)) >= 0.80:
+            return True
+    return False
 
 
 def _tryPlannotateCli(
@@ -909,6 +1393,8 @@ def annotatePlasmid(
     libraryPath: Path = DEFAULT_PLASMID_FEATURE_LIBRARY,
     savedPrimers: Sequence[SavedPrimerPair] = (),
     minIdentity: float = 0.90,
+    includeLibrary: bool = True,
+    includeMotifs: bool = True,
     includeOrfs: bool = True,
     usePlannotate: bool = False,
     isCanceled: Callable[[], bool] | None = None,
@@ -946,164 +1432,198 @@ def annotatePlasmid(
     isSingleStrand = revision.strandState == "single"
     strands = (1,) if isSingleStrand else (1, -1)
 
-    compiled = _getCompiledLibrary(libraryPath)
-    maxEntryLen = compiled.maxEntryLen
-    searchSeq = (seq + seq[: min(origLen, maxEntryLen)]) if circular else seq
-    kmerPositions9, kmerPositions11 = _buildKmerIndex(
-        searchSeq, compiled.shortAnchors9, compiled.kmers11,
-    )
-
-    aligner = PairwiseAligner()
-    aligner.mode = "local"
-    aligner.match_score = 2.0
-    aligner.mismatch_score = -2.0
-    aligner.open_gap_score = -4.0
-    aligner.extend_gap_score = -1.0
-
     rawLibraryHits: list[PlasmidFeatureHit] = []
-    exactRangesByKey: dict[tuple[str, int], list[tuple[int, int]]] = {}
-    exactSpansByGroup: dict[str, list[tuple[int, int, int]]] = {}
-    for compiledEntry in compiled.entries:
-        if canceled():
-            raise InterruptedError("Plasmid annotation canceled.")
-        entry = compiledEntry.entry
-        qLen = compiledEntry.qLen
-        isLayerIsolated = (
-            entry.featureType == "primer_bind"
-            or (entry.featureType in ("regulatory", "protein_bind", "RBS") and qLen < 80)
-            or ((entry.category == "tag" or entry.featureType == "sig_peptide") and qLen < 150)
+    if includeLibrary:
+        compiled = _getCompiledLibrary(libraryPath)
+        maxEntryLen = compiled.maxEntryLen
+        searchSeq = (seq + seq[: min(origLen, maxEntryLen)]) if circular else seq
+        kmerPositions9, kmerPositions11 = _buildKmerIndex(
+            searchSeq, compiled.shortAnchors9, compiled.kmers11,
         )
-        for strand in strands:
-            exHits, exRanges = _scanExactEntryStrandHits(
-                searchSeq,
-                origLen,
-                compiledEntry,
-                kmerPositions9,
-                kmerPositions11,
-                strand=strand,
-            )
-            if exHits:
-                rawLibraryHits.extend(exHits)
-                exactRangesByKey[(entry.featureKey, strand)] = exRanges
-                for exS, exE in exRanges:
-                    spanTuple = (exS, exE, exE - exS)
-                    if entry.family:
-                        exactSpansByGroup.setdefault(f"fam:{entry.family}", []).append(spanTuple)
-                    if not isLayerIsolated:
-                        exactSpansByGroup.setdefault(f"cat:{entry.category}", []).append(spanTuple)
-                        if entry.featureType == "CDS" and qLen >= 150:
-                            exactSpansByGroup.setdefault("cds", []).append(spanTuple)
 
-    for compiledEntry in compiled.entries:
-        if canceled():
-            raise InterruptedError("Plasmid annotation canceled.")
-        if compiledEntry.entry.matchMode == "exact" or compiledEntry.qLen < 25:
-            continue
-        for strand in strands:
-            rawLibraryHits.extend(_scanHomologEntryStrandHits(
-                searchSeq,
-                origLen,
-                compiledEntry,
-                kmerPositions11,
-                exactRangesByKey.get((compiledEntry.entry.featureKey, strand), ()),
-                exactSpansByGroup,
-                strand=strand,
-                minIdentity=minIdentity,
-                aligner=aligner,
-            ))
+        aligner = PairwiseAligner()
+        aligner.mode = "local"
+        aligner.match_score = 2.0
+        aligner.mismatch_score = -2.0
+        aligner.open_gap_score = -4.0
+        aligner.extend_gap_score = -1.0
+
+        exactRangesByKey: dict[tuple[str, int], list[tuple[int, int]]] = {}
+        exactSpansByGroup: dict[str, list[tuple[int, int, int]]] = {}
+        for compiledEntry in compiled.entries:
+            if canceled():
+                raise InterruptedError("Plasmid annotation canceled.")
+            entry = compiledEntry.entry
+            qLen = compiledEntry.qLen
+            isLayerIsolated = (
+                entry.featureType == "primer_bind"
+                or (entry.featureType in ("regulatory", "protein_bind", "RBS") and qLen < 80)
+                or ((entry.category == "tag" or entry.featureType == "sig_peptide") and qLen < 150)
+            )
+            for strand in strands:
+                exHits, exRanges = _scanExactEntryStrandHits(
+                    searchSeq,
+                    origLen,
+                    compiledEntry,
+                    kmerPositions9,
+                    kmerPositions11,
+                    strand=strand,
+                )
+                if exHits:
+                    rawLibraryHits.extend(exHits)
+                    exactRangesByKey[(entry.featureKey, strand)] = exRanges
+                    for exS, exE in exRanges:
+                        spanTuple = (exS, exE, exE - exS)
+                        if entry.family:
+                            exactSpansByGroup.setdefault(f"fam:{entry.family}", []).append(spanTuple)
+                        if not isLayerIsolated:
+                            exactSpansByGroup.setdefault(f"cat:{entry.category}", []).append(spanTuple)
+                            if entry.featureType == "CDS" and qLen >= 150:
+                                exactSpansByGroup.setdefault("cds", []).append(spanTuple)
+
+        for compiledEntry in compiled.entries:
+            if canceled():
+                raise InterruptedError("Plasmid annotation canceled.")
+            if compiledEntry.entry.matchMode == "exact" or compiledEntry.qLen < 25:
+                continue
+            for strand in strands:
+                rawLibraryHits.extend(_scanHomologEntryStrandHits(
+                    searchSeq,
+                    origLen,
+                    compiledEntry,
+                    kmerPositions11,
+                    exactRangesByKey.get((compiledEntry.entry.featureKey, strand), ()),
+                    exactSpansByGroup,
+                    strand=strand,
+                    minIdentity=minIdentity,
+                    aligner=aligner,
+                ))
+
+        rawLibraryHits.extend(_scanProteinHomologHits(
+            searchSeq,
+            origLen,
+            compiled,
+            rawLibraryHits,
+            strands=strands,
+            minIdentity=minIdentity,
+            isCanceled=canceled,
+        ))
 
     acceptedHits = _deduplicateLibraryHits(rawLibraryHits, origLen)
 
     if canceled():
         raise InterruptedError("Plasmid annotation canceled.")
     precomputedOrfs: tuple = ()
-    try:
-        precomputedOrfs = scanOrfs(
-            revision,
-            options=OrfOptions(minimumAa=20, includeNoStop=True),
-            isCanceled=canceled,
-        ).candidates
-    except (ValueError, RuntimeError) as error:
-        logging.getLogger("openplasmid").warning("ORF scan skipped during plasmid annotation: %s", error)
-        warnings.append(f"ORF scan skipped: {error}")
+    if includeMotifs or includeOrfs:
+        try:
+            precomputedOrfs = scanOrfs(
+                revision,
+                options=OrfOptions(minimumAa=20, includeNoStop=True),
+                isCanceled=canceled,
+            ).candidates
+        except (ValueError, RuntimeError) as error:
+            logging.getLogger("openplasmid").warning("ORF scan skipped during plasmid annotation: %s", error)
+            warnings.append(f"ORF scan skipped: {error}")
 
-    # Supplement with offline motif scanner (epitope tags, recombination sites, saved primers).
-    if canceled():
-        raise InterruptedError("Plasmid annotation canceled.")
-    useDefaultLib = Path(libraryPath).resolve() == DEFAULT_PLASMID_FEATURE_LIBRARY.resolve()
-    try:
-        motifHits = scanOfflineMotifs(
-            revision,
-            savedPrimerPairs=tuple(savedPrimers),
-            includeDnaMotifs=not useDefaultLib,
-            precomputedOrfs=precomputedOrfs,
-            isCanceled=canceled,
-        ).hits
-    except (ValueError, RuntimeError) as error:
-        logging.getLogger("openplasmid").warning("Offline motif scan skipped during plasmid annotation: %s", error)
-        warnings.append(f"Offline motif scan skipped: {error}")
-        motifHits = ()
-    for mHit in motifHits:
-        if not mHit.parts:
-            continue
-        mStart, mEnd, mWrap = _normalizePartsSpan(mHit.parts, origLen)
-        mStrand = mHit.strand if mHit.strand in (1, -1) else 1
-        if isSingleStrand and mStrand == -1:
-            continue
-        mParts = tuple(mHit.parts) if len(mHit.parts) > 2 or (len(mHit.parts) == 2 and not mWrap) else ()
-        if mHit.category == "peptide_tag" or mHit.featureType == "sig_peptide":
-            overlapsExisting = any(
-                (
-                    ex.category == "peptide_tag"
-                    or ex.featureType == "sig_peptide"
-                    or (ex.category == "tag" and _hitSpanLength(ex, origLen) < 150)
+    # Supplement with offline motif scanner (epitope tags, recombination sites, saved primers, DNA motifs).
+    if includeMotifs:
+        if canceled():
+            raise InterruptedError("Plasmid annotation canceled.")
+        try:
+            motifHits = scanOfflineMotifs(
+                revision,
+                savedPrimerPairs=tuple(savedPrimers),
+                includeDnaMotifs=True,
+                precomputedOrfs=precomputedOrfs,
+                isCanceled=canceled,
+            ).hits
+        except (ValueError, RuntimeError) as error:
+            logging.getLogger("openplasmid").warning("Offline motif scan skipped during plasmid annotation: %s", error)
+            warnings.append(f"Offline motif scan skipped: {error}")
+            motifHits = ()
+        for mHit in motifHits:
+            if not mHit.parts:
+                continue
+            mStart, mEnd, mWrap = _normalizePartsSpan(mHit.parts, origLen)
+            mStrand = mHit.strand if mHit.strand in (1, -1) else 1
+            if isSingleStrand and mStrand == -1:
+                continue
+            mParts = tuple(mHit.parts) if len(mHit.parts) > 2 or (len(mHit.parts) == 2 and not mWrap) else ()
+            if mHit.category == "peptide_tag" or mHit.featureType == "sig_peptide":
+                overlapsExisting = any(
+                    (
+                        ex.category == "peptide_tag"
+                        or ex.featureType == "sig_peptide"
+                        or (ex.category == "tag" and _hitSpanLength(ex, origLen) < 150)
+                    )
+                    and _overlapsSignificantly(
+                        ex.start, ex.end, ex.wrapsOrigin, mStart, mEnd, mWrap, origLen,
+                        aParts=ex.parts, bParts=tuple(mHit.parts), threshold=0.60,
+                    )
+                    for ex in acceptedHits
                 )
-                and _overlapsSignificantly(
-                    ex.start, ex.end, ex.wrapsOrigin, mStart, mEnd, mWrap, origLen,
-                    aParts=ex.parts, bParts=tuple(mHit.parts), threshold=0.60,
+            elif mHit.featureType == "primer_bind":
+                overlapsExisting = any(
+                    ex.featureType == "primer_bind"
+                    and ex.strand == mStrand
+                    and _overlapsSignificantly(
+                        ex.start, ex.end, ex.wrapsOrigin, mStart, mEnd, mWrap, origLen,
+                        aParts=ex.parts, bParts=tuple(mHit.parts), threshold=0.70,
+                    )
+                    for ex in acceptedHits
                 )
-                for ex in acceptedHits
-            )
-        elif mHit.featureType == "primer_bind":
-            overlapsExisting = any(
-                ex.featureType == "primer_bind"
-                and ex.strand == mStrand
-                and _overlapsSignificantly(
-                    ex.start, ex.end, ex.wrapsOrigin, mStart, mEnd, mWrap, origLen,
-                    aParts=ex.parts, bParts=tuple(mHit.parts), threshold=0.70,
+            elif mHit.category == "dna_motif":
+                overlapsExisting = any(
+                    (
+                        ex.strand == mStrand
+                        or ex.strand not in (1, -1)
+                        or mStrand not in (1, -1)
+                    )
+                    and (
+                        ex.featureType == mHit.featureType
+                        or {ex.featureType, mHit.featureType} <= {
+                            "promoter", "regulatory", "protein_bind", "misc_recomb", "polyA_signal",
+                        }
+                    )
+                    and _overlapsSignificantly(
+                        ex.start, ex.end, ex.wrapsOrigin, mStart, mEnd, mWrap, origLen,
+                        aParts=ex.parts, bParts=tuple(mHit.parts), threshold=0.70,
+                    )
+                    for ex in acceptedHits
                 )
-                for ex in acceptedHits
-            )
-        else:
-            overlapsExisting = any(
-                _overlapsSignificantly(
-                    ex.start, ex.end, ex.wrapsOrigin, mStart, mEnd, mWrap, origLen,
-                    aParts=ex.parts, bParts=tuple(mHit.parts), threshold=0.70,
+            else:
+                overlapsExisting = any(
+                    _overlapsSignificantly(
+                        ex.start, ex.end, ex.wrapsOrigin, mStart, mEnd, mWrap, origLen,
+                        aParts=ex.parts, bParts=tuple(mHit.parts), threshold=0.70,
+                    )
+                    for ex in acceptedHits
                 )
-                for ex in acceptedHits
-            )
-        if not overlapsExisting:
-            acceptedHits.append(PlasmidFeatureHit(
-                name=mHit.label,
-                featureType=mHit.featureType,
-                category=mHit.category,
-                start=mStart,
-                end=mEnd,
-                strand=mStrand,
-                identity=1.0,
-                wrapsOrigin=mWrap,
-                source="OpenPlasmid offline motifs",
-                note=f"Offline motif match ({mHit.category})",
-                parts=mParts,
-            ))
+            if not overlapsExisting:
+                acceptedHits.append(PlasmidFeatureHit(
+                    name=mHit.label,
+                    featureType=mHit.featureType,
+                    category=mHit.category,
+                    start=mStart,
+                    end=mEnd,
+                    strand=mStrand,
+                    identity=1.0,
+                    wrapsOrigin=mWrap,
+                    source="OpenPlasmid offline motifs",
+                    note=f"Offline motif match ({mHit.category})",
+                    parts=mParts,
+                    extraQualifiers=mHit.extraQualifiers,
+                ))
 
-    # Fallback: add non-overlapping coding ORFs >= 300 bp (>= 100 aa).
+    # Fallback: add non-overlapping single-lap coding ORFs >= 300 bp (>= 100 aa).
     if canceled():
         raise InterruptedError("Plasmid annotation canceled.")
     if includeOrfs:
         orfs = tuple(orf for orf in precomputedOrfs if orf.lengthAa >= 100)
         for orfIdx, orf in enumerate(orfs, 1):
             if isSingleStrand and orf.strand == -1:
+                continue
+            if sum(pe - ps for ps, pe in orf.parts) > origLen:
                 continue
             oStart, oEnd, oWrap = _normalizePartsSpan(orf.parts, origLen)
             if any(
@@ -1128,6 +1648,13 @@ def annotatePlasmid(
                 note=f"Predicted open reading frame ({orf.lengthAa} aa)",
                 parts=tuple(orf.parts) if len(orf.parts) > 2 or (len(orf.parts) == 2 and not oWrap) else (),
             ))
+
+    if revision.features:
+        acceptedHits = [
+            hit
+            for hit in acceptedHits
+            if not _isDuplicateOfExistingAnnotation(hit, revision, origLen)
+        ]
 
     if canceled():
         raise InterruptedError("Plasmid annotation canceled.")
@@ -1173,6 +1700,8 @@ def annotatePlasmid(
             ANNOTATION_CURATION_QUALIFIER: [curationKind],
             "note": [hit.note],
         }
+        for qKey, qValues in hit.extraQualifiers:
+            qualifiers[qKey] = list(qValues)
         if circular and hit.strand == -1 and len(loc.parts) > 1:
             qualifiers[ANNOTATION_TRAVERSAL_QUALIFIER] = [VALIDATED_ANNOTATION_TRAVERSAL]
         baseRec.features.append(SeqFeature(
@@ -1202,25 +1731,22 @@ def annotatePlasmid(
     )
 
 
-def autoAnnotatePlasmidEdit(
+def acceptPlasmidFeatureHits(
     revision: SequenceRevision,
+    expectedRevisionId: str,
+    hits: Sequence[PlasmidFeatureHit],
+    selectedIndices: frozenset[int],
     *,
     recordId: str | None = None,
-    libraryPath: Path = DEFAULT_PLASMID_FEATURE_LIBRARY,
-    savedPrimers: Sequence[SavedPrimerPair] = (),
-    includeOrfs: bool = False,
-    isCanceled: Callable[[], bool] | None = None,
+    warnings: tuple[str, ...] = (),
 ) -> AnnotationEdit:
-    """Compute an undoable AnnotationEdit adding newly discovered offline plasmid features."""
-    result = annotatePlasmid(
-        revision,
-        libraryPath=libraryPath,
-        savedPrimers=savedPrimers,
-        includeOrfs=includeOrfs,
-        isCanceled=isCanceled,
-    )
-    if not result.hits:
+    """Apply selected PlasmidFeatureHit entries as one undoable AnnotationEdit."""
+    if revision.revisionId != expectedRevisionId:
+        raise ValueError("The sequence changed. Scan for features again.")
+    if not selectedIndices:
         return AnnotationEdit(revision)
+    if any(type(index) is not int or not 0 <= index < len(hits) for index in selectedIndices):
+        raise ValueError("Choose plasmid features from the current scan.")
 
     origLen = len(revision)
     circular = revision.topology == "circular"
@@ -1233,7 +1759,8 @@ def autoAnnotatePlasmidEdit(
     featureIds = revisionFeatureIds(revision)
     firstId: str | None = None
 
-    for hit in sorted(result.hits, key=lambda h: (h.start, h.name)):
+    chosen = sorted((hits[index] for index in selectedIndices), key=lambda h: (h.start, h.name))
+    for hit in chosen:
         if len(hit.parts) >= 2:
             parts = hit.parts
         elif hit.wrapsOrigin and circular:
@@ -1255,14 +1782,19 @@ def autoAnnotatePlasmidEdit(
         existingKeys.add(key)
 
         featureId = str(uuid4())
+        editQualifiers: dict[str, list[str]] = {
+            "label": [validatedLabel],
+            ANNOTATION_CURATION_QUALIFIER: [
+                ORF_PREDICTION_CURATION if hit.category == "orf" else OFFLINE_MOTIF_CURATION
+            ],
+            "note": [hit.note],
+        }
+        for qKey, qValues in hit.extraQualifiers:
+            editQualifiers[qKey] = list(qValues)
         payload.features.append(SeqFeature(
             location=loc,
             type=validatedType,
-            qualifiers={
-                "label": [validatedLabel],
-                ANNOTATION_CURATION_QUALIFIER: [OFFLINE_MOTIF_CURATION],
-                "note": [hit.note],
-            },
+            qualifiers=editQualifiers,
         ))
         featureIds.append(featureId)
         if firstId is None:
@@ -1276,5 +1808,34 @@ def autoAnnotatePlasmidEdit(
         featureIds,
         recordId=recordId,
         featureId=firstId,
+        warnings=warnings,
+    )
+
+
+def autoAnnotatePlasmidEdit(
+    revision: SequenceRevision,
+    *,
+    recordId: str | None = None,
+    libraryPath: Path = DEFAULT_PLASMID_FEATURE_LIBRARY,
+    savedPrimers: Sequence[SavedPrimerPair] = (),
+    includeOrfs: bool = False,
+    isCanceled: Callable[[], bool] | None = None,
+) -> AnnotationEdit:
+    """Compute an undoable AnnotationEdit adding newly discovered offline plasmid features."""
+    result = annotatePlasmid(
+        revision,
+        libraryPath=libraryPath,
+        savedPrimers=savedPrimers,
+        includeOrfs=includeOrfs,
+        isCanceled=isCanceled,
+    )
+    if not result.hits:
+        return AnnotationEdit(revision)
+    return acceptPlasmidFeatureHits(
+        revision,
+        revision.revisionId,
+        result.hits,
+        frozenset(range(len(result.hits))),
+        recordId=recordId,
         warnings=result.warnings,
     )

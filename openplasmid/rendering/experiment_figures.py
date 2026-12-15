@@ -479,19 +479,22 @@ def gibsonDesignMapSvg(result: GibsonDesignResult) -> str:
     """Show the assembled Gibson / HiFi construct with part contributions and overlap seams."""
     if result.product is None:
         raise ValueError("A Gibson construct map requires a completed assembly product.")
-    spanLookup = {partId: (start, end) for partId, start, end in result.productPartSpans if end > start}
+    spansByPart: dict[str, list[tuple[int, int]]] = {}
+    for partId, start, end in result.productPartSpans:
+        if end > start:
+            spansByPart.setdefault(partId, []).append((start, end))
     parts = []
     insertCount = max(0, len(result.preparedParts) - 1)
     for index, item in enumerate(result.preparedParts):
-        span = spanLookup.get(item.partId)
-        if span is not None:
+        spans = spansByPart.get(item.partId)
+        if spans:
             role = formatAssemblyRoleLabel(
                 item.role, index, isLinear=result.settings.targetTopology == "linear",
                 insertCount=insertCount,
             )
             parts.append(_spanKey(
                 f"P{index + 1}", f"{role} · {item.label}", "part",
-                colors.PART_PROVENANCE_COLORS[index % len(colors.PART_PROVENANCE_COLORS)], (span,),
+                colors.PART_PROVENANCE_COLORS[index % len(colors.PART_PROVENANCE_COLORS)], tuple(spans),
             ))
     if not parts:
         return constructMapSvg(result.product, compact=True)
@@ -508,20 +511,34 @@ def goldenGateDesignMapSvg(result: GoldenGateDesignResult) -> str:
     totalLen = len(product)
     insertCount = sum(1 for item in result.preparedParts if item.role == "insert")
     isLinear = product.topology == "linear"
-    for index, item in enumerate(result.preparedParts):
-        partLen = min(max(0, item.payloadLengthBp), max(0, totalLen - cursor))
-        if partLen > 0:
+    hasProductSpans = any(item.productSpans for item in result.preparedParts)
+    if hasProductSpans:
+        for index, item in enumerate(result.preparedParts):
+            if not item.productSpans:
+                continue
             role = formatAssemblyRoleLabel(
                 item.role, index, isLinear=isLinear, insertCount=insertCount,
             )
             parts.append(_spanKey(
                 f"P{index + 1}", f"{role} · {item.label}", "part",
                 colors.PART_PROVENANCE_COLORS[index % len(colors.PART_PROVENANCE_COLORS)],
-                ((cursor, cursor + partLen),),
+                item.productSpans,
             ))
-            cursor += max(0, item.payloadLengthBp - len(item.rightOverhang)) if len(result.preparedParts) > 1 else partLen
-            if cursor >= totalLen:
-                break
+    else:
+        for index, item in enumerate(result.preparedParts):
+            partLen = min(max(0, item.payloadLengthBp), max(0, totalLen - cursor))
+            if partLen > 0:
+                role = formatAssemblyRoleLabel(
+                    item.role, index, isLinear=isLinear, insertCount=insertCount,
+                )
+                parts.append(_spanKey(
+                    f"P{index + 1}", f"{role} · {item.label}", "part",
+                    colors.PART_PROVENANCE_COLORS[index % len(colors.PART_PROVENANCE_COLORS)],
+                    ((cursor, cursor + partLen),),
+                ))
+                cursor += max(0, item.payloadLengthBp - len(item.rightOverhang)) if len(result.preparedParts) > 1 else partLen
+                if cursor >= totalLen:
+                    break
     if not parts:
         return constructMapSvg(product, compact=True)
     return _contributionMap(product, tuple(parts), compact=not product.features)
